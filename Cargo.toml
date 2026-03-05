@@ -1,0 +1,45 @@
+[package]
+name = "myo-mouse"
+version = "0.1.0"
+edition = "2021"
+description = "Myo armband → Linux virtual mouse via BLE GATT + uinput"
+license = "MIT"
+
+[[bin]]
+name = "myo-mouse"
+path = "src/main.rs"
+
+[dependencies]
+# BLE: official BlueZ Rust bindings (Linux GATT via D-Bus)
+bluer = { version = "0.17", features = ["full"] }
+
+# Virtual input device (uinput)
+evdev = "0.12"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+
+# UUID construction for 128-bit GATT UUIDs
+uuid = { version = "1", features = ["v4"] }
+
+# Big-endian struct parsing (Myo uses big-endian wire format)
+byteorder = "1"
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive"] }
+
+# Config file (TOML)
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Structured logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+[dev-dependencies]
+tokio-test = "0.4"

@@ -1,0 +1,409 @@
+/// Protocol definitions derived from myohw.h (thalmiclabs/myo-bluetooth, Apache-2.0).
+///
+/// All UUIDs are 128-bit using the Myo base UUID:
+///   d506XXXX-a904-deb9-4748-2c7f4a124842
+/// where XXXX is the 16-bit short UUID substituted at bytes 13–14.
+use byteorder::{BigEndian, ReadBytesExt};
+use std::io::Cursor;
+use thiserror::Error;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// UUID helpers
+// ---------------------------------------------------------------------------
+
+/// Construct a full 128-bit Myo UUID from a 16-bit short UUID.
+/// Base: d506XXXX-a904-deb9-4748-2c7f4a124842
+pub fn myo_uuid(short: u16) -> Uuid {
+    // Base as u128, big-endian:
+    // d5 06 00 00 a9 04 de b9 47 48 2c 7f 4a 12 48 42
+    // We substitute bytes 2–3 (index 2,3 in big-endian order) with the short UUID.
+    let base: u128 = 0xd506_0000_a904_deb9_4748_2c7f_4a12_4842;
+    let uuid_u128 = (base & !(0xffff << 96)) | ((short as u128) << 96);
+    Uuid::from_u128(uuid_u128)
+}
+
+// Service UUIDs
+pub fn svc_control() -> Uuid {
+    myo_uuid(0x0001)
+}
+pub fn svc_imu() -> Uuid {
+    myo_uuid(0x0002)
+}
+pub fn svc_classifier() -> Uuid {
+    myo_uuid(0x0003)
+}
+pub fn svc_emg() -> Uuid {
+    myo_uuid(0x0005)
+}
+
+// Characteristic UUIDs
+pub fn char_myo_info() -> Uuid {
+    myo_uuid(0x0101)
+} // Read: fw_info
+pub fn char_firmware_version() -> Uuid {
+    myo_uuid(0x0201)
+} // Read: fw_version
+pub fn char_command() -> Uuid {
+    myo_uuid(0x0401)
+} // Write: commands
+pub fn char_imu_data() -> Uuid {
+    myo_uuid(0x0402)
+} // Notify: IMU at 50 Hz
+pub fn char_motion_event() -> Uuid {
+    myo_uuid(0x0502)
+} // Indicate: tap events
+pub fn char_classifier_event() -> Uuid {
+    myo_uuid(0x0103)
+} // Indicate: pose events
+pub fn char_emg_data_0() -> Uuid {
+    myo_uuid(0x0105)
+}
+pub fn char_emg_data_1() -> Uuid {
+    myo_uuid(0x0205)
+}
+pub fn char_emg_data_2() -> Uuid {
+    myo_uuid(0x0305)
+}
+pub fn char_emg_data_3() -> Uuid {
+    myo_uuid(0x0405)
+}
+
+/// The advertisement/info UUID used to identify a Myo during scanning.
+/// Byte 13 is 0x01 instead of 0x00.
+pub fn myo_service_info_uuid() -> Uuid {
+    // d5060100-a904-deb9-4748-2c7f4a124842
+    Uuid::from_u128(0xd506_0100_a904_deb9_4748_2c7f_4a12_4842)
+}
+
+// ---------------------------------------------------------------------------
+// Parse errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Error)]
+pub enum ParseError {
+    #[error("packet too short: expected {expected} bytes, got {got}")]
+    TooShort { expected: usize, got: usize },
+    #[error("unknown pose value: {0:#06x}")]
+    UnknownPose(u16),
+    #[error("unknown classifier event type: {0:#04x}")]
+    UnknownClassifierEvent(u8),
+    #[error("unknown arm value: {0:#04x}")]
+    UnknownArm(u8),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+// ---------------------------------------------------------------------------
+// IMU data (20 bytes, big-endian)
+// ---------------------------------------------------------------------------
+
+/// Scale factors from myohw.h
+pub const ORIENTATION_SCALE: f32 = 16384.0;
+pub const ACCELEROMETER_SCALE: f32 = 2048.0;
+pub const GYROSCOPE_SCALE: f32 = 16.0;
+
+/// Parsed IMU frame. All values are in physical units.
+#[derive(Debug, Clone)]
+pub struct ImuData {
+    /// Unit quaternion [w, x, y, z]
+    pub orientation: [f32; 4],
+    /// Acceleration in g [-16..+16]
+    pub accelerometer: [f32; 3],
+    /// Angular velocity in deg/s [-2000..+2000]
+    pub gyroscope: [f32; 3],
+}
+
+/// Parse a 20-byte IMU notification payload.
+pub fn parse_imu(data: &[u8]) -> Result<ImuData, ParseError> {
+    if data.len() < 20 {
+        return Err(ParseError::TooShort {
+            expected: 20,
+            got: data.len(),
+        });
+    }
+    let mut cur = Cursor::new(data);
+
+    let w = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
+    let x = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
+    let y = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
+    let z = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
+
+    let ax = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
+    let ay = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
+    let az = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
+
+    let gx = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
+    let gy = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
+    let gz = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
+
+    Ok(ImuData {
+        orientation: [w, x, y, z],
+        accelerometer: [ax, ay, az],
+        gyroscope: [gx, gy, gz],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Classifier event (3 bytes, big-endian)
+// ---------------------------------------------------------------------------
+
+/// myohw_pose_t
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pose {
+    Rest,
+    Fist,
+    WaveIn,
+    WaveOut,
+    FingersSpread,
+    DoubleTap,
+    Unknown,
+}
+
+impl TryFrom<u16> for Pose {
+    type Error = ParseError;
+    fn try_from(v: u16) -> Result<Self, ParseError> {
+        match v {
+            0x0000 => Ok(Pose::Rest),
+            0x0001 => Ok(Pose::Fist),
+            0x0002 => Ok(Pose::WaveIn),
+            0x0003 => Ok(Pose::WaveOut),
+            0x0004 => Ok(Pose::FingersSpread),
+            0x0005 => Ok(Pose::DoubleTap),
+            0xffff => Ok(Pose::Unknown),
+            v => Err(ParseError::UnknownPose(v)),
+        }
+    }
+}
+
+/// myohw_arm_t
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    Right,
+    Left,
+    Unknown,
+}
+
+impl TryFrom<u8> for Arm {
+    type Error = ParseError;
+    fn try_from(v: u8) -> Result<Self, ParseError> {
+        match v {
+            0x01 => Ok(Arm::Right),
+            0x02 => Ok(Arm::Left),
+            0xff => Ok(Arm::Unknown),
+            v => Err(ParseError::UnknownArm(v)),
+        }
+    }
+}
+
+/// myohw_x_direction_t
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XDirection {
+    TowardWrist,
+    TowardElbow,
+    Unknown,
+}
+
+/// myohw_classifier_event_type_t + payload
+#[derive(Debug, Clone)]
+pub enum ClassifierEvent {
+    ArmSynced { arm: Arm, x_direction: XDirection },
+    ArmUnsynced,
+    Pose(Pose),
+    Unlocked,
+    Locked,
+    SyncFailed,
+}
+
+/// Parse a 3-byte classifier event notification payload.
+pub fn parse_classifier_event(data: &[u8]) -> Result<ClassifierEvent, ParseError> {
+    if data.len() < 3 {
+        return Err(ParseError::TooShort {
+            expected: 3,
+            got: data.len(),
+        });
+    }
+    let event_type = data[0];
+    match event_type {
+        0x01 => {
+            // arm_synced
+            let arm = Arm::try_from(data[1])?;
+            let x_direction = match data[2] {
+                0x01 => XDirection::TowardWrist,
+                0x02 => XDirection::TowardElbow,
+                _ => XDirection::Unknown,
+            };
+            Ok(ClassifierEvent::ArmSynced { arm, x_direction })
+        }
+        0x02 => Ok(ClassifierEvent::ArmUnsynced),
+        0x03 => {
+            let pose_raw = u16::from_be_bytes([data[1], data[2]]);
+            let pose = Pose::try_from(pose_raw)?;
+            Ok(ClassifierEvent::Pose(pose))
+        }
+        0x04 => Ok(ClassifierEvent::Unlocked),
+        0x05 => Ok(ClassifierEvent::Locked),
+        0x06 => Ok(ClassifierEvent::SyncFailed),
+        v => Err(ParseError::UnknownClassifierEvent(v)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands (write to CommandCharacteristic 0x0401)
+// ---------------------------------------------------------------------------
+
+/// myohw_emg_mode_t
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum EmgMode {
+    None = 0x00,
+    SendEmg = 0x02,
+    SendEmgRaw = 0x03,
+}
+
+/// myohw_imu_mode_t
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum ImuMode {
+    None = 0x00,
+    SendData = 0x01,
+    SendEvents = 0x02,
+    SendAll = 0x03,
+    SendRaw = 0x04,
+}
+
+/// myohw_classifier_mode_t
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum ClassifierMode {
+    Disabled = 0x00,
+    Enabled = 0x01,
+}
+
+/// myohw_vibration_type_t
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VibrationKind {
+    None = 0x00,
+    Short = 0x01,
+    Medium = 0x02,
+    Long = 0x03,
+}
+
+/// myohw_sleep_mode_t
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum SleepMode {
+    Normal = 0x00,
+    NeverSleep = 0x01,
+}
+
+/// myohw_unlock_type_t
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum UnlockType {
+    Lock = 0x00,
+    Timed = 0x01,
+    Hold = 0x02,
+}
+
+/// Build a set_mode command (5 bytes).
+pub fn cmd_set_mode(emg: EmgMode, imu: ImuMode, classifier: ClassifierMode) -> Vec<u8> {
+    vec![0x01, 0x03, emg as u8, imu as u8, classifier as u8]
+}
+
+/// Build a vibrate command (3 bytes).
+pub fn cmd_vibrate(kind: VibrationKind) -> Vec<u8> {
+    vec![0x03, 0x01, kind as u8]
+}
+
+/// Build a set_sleep_mode command (3 bytes).
+pub fn cmd_set_sleep_mode(mode: SleepMode) -> Vec<u8> {
+    vec![0x09, 0x01, mode as u8]
+}
+
+/// Build an unlock command (3 bytes).
+pub fn cmd_unlock(kind: UnlockType) -> Vec<u8> {
+    vec![0x0a, 0x01, kind as u8]
+}
+
+/// Build a user_action command (3 bytes).
+pub fn cmd_user_action() -> Vec<u8> {
+    vec![0x0b, 0x01, 0x00]
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_myo_uuid_control() {
+        // ControlService 0x0001 → d5060001-a904-deb9-4748-2c7f4a124842
+        let uuid = myo_uuid(0x0001);
+        assert_eq!(uuid.to_string(), "d5060001-a904-deb9-4748-2c7f4a124842");
+    }
+
+    #[test]
+    fn test_myo_uuid_imu_data() {
+        // IMUDataCharacteristic 0x0402
+        let uuid = myo_uuid(0x0402);
+        assert_eq!(uuid.to_string(), "d5060402-a904-deb9-4748-2c7f4a124842");
+    }
+
+    #[test]
+    fn test_parse_imu_known_bytes() {
+        // Construct 20 bytes: all zeros except gyro Y = 160 (raw big-endian)
+        // Raw: 10 * 16 = 160 raw units → 10.0 deg/s
+        let mut data = vec![0u8; 20];
+        // gyroscope starts at byte 14 (after 4×2 orientation + 3×2 accel = 14 bytes)
+        // gyro[1] = Y at bytes 16–17
+        data[16] = 0x00;
+        data[17] = 0xa0; // 160 big-endian → 10.0 deg/s
+        let imu = parse_imu(&data).unwrap();
+        assert!((imu.gyroscope[1] - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_parse_classifier_pose_fist() {
+        // type=0x03 (pose), pose=0x0001 (fist)
+        let data = vec![0x03, 0x00, 0x01];
+        let evt = parse_classifier_event(&data).unwrap();
+        assert!(matches!(evt, ClassifierEvent::Pose(Pose::Fist)));
+    }
+
+    #[test]
+    fn test_parse_classifier_arm_synced() {
+        // type=0x01, arm=right(0x01), x_direction=toward_wrist(0x01)
+        let data = vec![0x01, 0x01, 0x01];
+        let evt = parse_classifier_event(&data).unwrap();
+        assert!(matches!(
+            evt,
+            ClassifierEvent::ArmSynced {
+                arm: Arm::Right,
+                x_direction: XDirection::TowardWrist
+            }
+        ));
+    }
+
+    #[test]
+    fn test_cmd_set_mode() {
+        let bytes = cmd_set_mode(EmgMode::None, ImuMode::SendData, ClassifierMode::Enabled);
+        assert_eq!(bytes, vec![0x01, 0x03, 0x00, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn test_cmd_vibrate() {
+        let bytes = cmd_vibrate(VibrationKind::Medium);
+        assert_eq!(bytes, vec![0x03, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn test_cmd_set_sleep_mode() {
+        let bytes = cmd_set_sleep_mode(SleepMode::NeverSleep);
+        assert_eq!(bytes, vec![0x09, 0x01, 0x01]);
+    }
+}

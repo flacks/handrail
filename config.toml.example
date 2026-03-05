@@ -1,0 +1,96 @@
+# myo-mouse configuration file
+# Copy to config.toml and adjust to taste.
+# All fields are optional — omit any to use the built-in default.
+#
+# Run: myo-mouse --config config.toml
+
+# Bluetooth address of your specific Myo armband.
+# If commented out, myo-mouse auto-discovers the first Myo in range.
+# Find your Myo's address with: bluetoothctl → scan on → (note the address)
+#device_address = "C1:A1:02:AB:CD:EF"
+
+# How many seconds to scan for the Myo before giving up.
+scan_timeout_secs = 15
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IMU / cursor movement settings
+# ─────────────────────────────────────────────────────────────────────────────
+[imu]
+
+# Gyroscope deadzone in degrees/second.
+# Wrist movements below this speed are ignored — filters out arm tremor and
+# small involuntary movements. Increase if the cursor drifts when your arm
+# is still; decrease for finer control at the cost of more noise.
+# Range: 2–20 deg/s typical. Default: 8.0
+deadzone_deg_s = 8.0
+
+# Sensitivity multiplier. Applied after deadzone removal and the velocity curve.
+# Higher = cursor moves further per unit of wrist movement.
+# Start around 0.05–0.15 and tune from there.
+# Default: 0.08
+sensitivity = 0.08
+
+# Velocity curve exponent.
+# 1.0 = linear (constant sensitivity regardless of speed)
+# >1.0 = accelerated (slow wrist movements stay precise; fast ones go far)
+# 1.2 is a good balance between precision and speed.
+# Default: 1.2
+curve_exponent = 1.2
+
+# Exponential moving average (EMA) smoothing coefficient (0.0–1.0).
+# Controls how much each new frame influences the output.
+# 1.0 = no smoothing (raw values, most responsive but jittery)
+# 0.0 = no updates (cursor never moves)
+# 0.5–0.7 is ideal at 50 Hz for smooth but responsive control.
+# Default: 0.6
+ema_alpha = 0.6
+
+# Maximum cursor pixel delta per IMU frame (50 Hz = every 20ms).
+# Prevents runaway cursor movement from extreme wrist flicks.
+# Default: 80
+max_delta = 80
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gesture settings
+# ─────────────────────────────────────────────────────────────────────────────
+[gestures]
+
+# Minimum time in milliseconds a pose must be held before its action fires.
+# Prevents accidental triggers when your hand passes through a pose during
+# normal movement (e.g. wrist rotation passing through "wave in" position).
+# Range: 50–200ms typical. Default: 80
+pose_hold_ms = 80
+
+# Whether double-tap is required to activate mouse mode after arm sync.
+# true  = after wearing the armband and syncing, you must double-tap to
+#         enable mouse control (safer — arm movements during normal use
+#         don't move the cursor accidentally).
+# false = mouse is immediately active after arm sync (simpler, but you'll
+#         want to keep the armband off when not using mouse mode).
+# Default: true
+require_unlock = true
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Gesture reference (not config — just documentation)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# After wearing the armband:
+#   1. Perform the Myo sync gesture (wave your arm toward your wrist)
+#      → armband vibrates twice to confirm sync
+#
+# With require_unlock = true:
+#   2. Double-tap to enable mouse mode → short vibration confirms
+#
+# Mouse mode active:
+#   Wrist left/right   → cursor X
+#   Wrist up/down      → cursor Y
+#   Fist (hold)        → left button held
+#   Fingers spread     → right click
+#   Wave in            → scroll up
+#   Wave out           → scroll down
+#   Double-tap         → disable mouse mode (lock) → short vibration
+#
+# If the armband loses sync (arm_unsynced event):
+#   → long vibration warning
+#   → mouse mode disabled automatically
+#   → perform sync gesture again to re-enable
