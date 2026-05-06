@@ -113,13 +113,27 @@ async fn main() -> Result<()> {
 
     info!("myo-mouse starting");
 
-    let mut cfg = match &cli.config {
-        Some(path) => {
+    // Resolve the config path: explicit --config wins, otherwise fall back
+    // to $XDG_CONFIG_HOME/myo-mouse/config.toml. We persist any GUI/TUI
+    // edits back to whichever path resolved, so calibration tweaks survive
+    // a daemon restart without the user having to think about file paths.
+    let resolved_config_path: Option<PathBuf> =
+        cli.config.clone().or_else(config::default_config_path);
+
+    let mut cfg = match &resolved_config_path {
+        Some(path) if path.exists() => {
             info!("Loading config from {}", path.display());
             config::Config::load(path)?
         }
+        Some(path) => {
+            info!(
+                "No config at {}, using defaults (will be created on save)",
+                path.display()
+            );
+            config::Config::default()
+        }
         None => {
-            info!("No config file specified, using defaults");
+            info!("No config-path resolvable; using defaults");
             config::Config::default()
         }
     };
@@ -137,7 +151,7 @@ async fn main() -> Result<()> {
     if cli.enable_mouse {
         cfg.initial_mode = OperatingMode::Mouse;
     }
-    let saved_config_path = cli.config.clone();
+    let saved_config_path = resolved_config_path.clone();
 
     info!(
         "Initial mode: {} (use the GUI/TUI to change at runtime)",
@@ -461,11 +475,12 @@ async fn handle_control(
         ControlMsg::SaveConfig(path) => {
             let target = path
                 .or_else(|| saved_config_path.clone())
+                .or_else(config::default_config_path)
                 .unwrap_or_else(|| PathBuf::from("config.toml"));
             let cfg = live_config.lock().await.clone();
             match cfg.save(&target) {
                 Ok(()) => info!("Saved config to {}", target.display()),
-                Err(e) => error!("Failed to save config: {e:#}"),
+                Err(e) => error!("Failed to save config to {}: {e:#}", target.display()),
             }
         }
         ControlMsg::Vibrate(kind) => {

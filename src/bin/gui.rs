@@ -93,6 +93,12 @@ enum Message {
     StartCalibration,
     CancelCalibration,
     RestartCalibration,
+    /// Clear quadrants + trail so the user can retry the motion test
+    /// (e.g. after toggling an invert flag during stage 3).
+    ResetMotionQuadrants,
+    /// Manually advance the wizard to the next stage. Used at the end
+    /// of the Motion stage which no longer auto-advances.
+    AdvanceCalibration,
 
     // Keyboard accessibility.
     FocusNext,
@@ -432,6 +438,34 @@ impl App {
                 self.motion_trail.clear();
                 Task::none()
             }
+            Message::ResetMotionQuadrants => {
+                if let Some(CalibrationStage::Motion { quadrants }) = self.calibration.as_mut() {
+                    *quadrants = [false; 4];
+                }
+                self.motion_trail.clear();
+                Task::none()
+            }
+            Message::AdvanceCalibration => {
+                self.calibration = match self.calibration.take() {
+                    Some(CalibrationStage::Rest { .. }) => {
+                        Some(CalibrationStage::Engage { frames: 0 })
+                    }
+                    Some(CalibrationStage::Engage { .. }) => Some(CalibrationStage::Motion {
+                        quadrants: [false; 4],
+                    }),
+                    Some(CalibrationStage::Motion { .. }) => {
+                        // Motion → Done: persist the (possibly tweaked)
+                        // axis/invert config to disk so the user's
+                        // calibration outcome survives daemon restart.
+                        let save = self.send(Command::SaveConfig { path: None });
+                        let next = Some(CalibrationStage::Done);
+                        self.calibration = next;
+                        return save;
+                    }
+                    other => other,
+                };
+                Task::none()
+            }
             Message::ToggleAdvanced => {
                 self.show_advanced = !self.show_advanced;
                 Task::none()
@@ -491,6 +525,7 @@ impl App {
                 self.last_imu.as_ref(),
                 &self.last_pose,
                 &self.motion_trail,
+                &self.imu,
             );
         }
         let battery_str = match self.battery {
@@ -1003,6 +1038,10 @@ fn advance_calibration(
             }
             trail.push_back((imu.dx as f32, imu.dy as f32));
             // Mark the quadrant whenever a sample exceeds the threshold.
+            // The Motion stage no longer auto-advances — the user clicks
+            // Continue once they're satisfied (and has flipped any axes
+            // that were inverted along the way). This lets the wizard
+            // double as a live diagnostic for the axis/invert config.
             let dx = imu.dx as f32;
             let dy = imu.dy as f32;
             if dx.abs() > MOTION_QUADRANT_THRESHOLD || dy.abs() > MOTION_QUADRANT_THRESHOLD {
@@ -1013,9 +1052,6 @@ fn advance_calibration(
                     (true, false) => 3,
                 };
                 quadrants[idx] = true;
-            }
-            if quadrants.iter().all(|q| *q) {
-                *stage = CalibrationStage::Done;
             }
         }
         CalibrationStage::Done => {}
@@ -1212,6 +1248,7 @@ fn calibration_view<'a>(
     imu: Option<&ImuTelemetry>,
     last_pose: &str,
     motion_trail: &VecDeque<(f32, f32)>,
+    imu_cfg: &ImuConfig,
 ) -> Element<'a, Message> {
     let header = container(
         column![
@@ -1380,21 +1417,60 @@ fn calibration_view<'a>(
                 quadrants: *quadrants,
             };
             let n_done = quadrants.iter().filter(|q| **q).count();
+            let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
+
+            // Live axis-mapping controls. Toggling these pushes a fresh
+            // ImuConfig to the daemon immediately, so the user sees the
+            // effect on the trail in real time. They persist on the next
+            // SaveConfig (which Continue triggers).
+            let axis_controls = column![
+                text("axis mapping (changes apply immediately)").size(14),
+                row![
+                    text("cursor X ←").width(Length::Fixed(110.0)),
+                    pick_list(axes.clone(), Some(imu_cfg.gyro_x_axis), Message::GyroXAxis),
+                    checkbox(imu_cfg.gyro_invert_x)
+                        .label("invert X")
+                        .on_toggle(Message::ToggleInvertX),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("cursor Y ←").width(Length::Fixed(110.0)),
+                    pick_list(axes, Some(imu_cfg.gyro_y_axis), Message::GyroYAxis),
+                    checkbox(imu_cfg.gyro_invert_y)
+                        .label("invert Y")
+                        .on_toggle(Message::ToggleInvertY),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(6);
+
+            let action_row = row![
+                button(text("↻ reset quadrants")).on_press(Message::ResetMotionQuadrants),
+                button(text("continue →")).on_press(Message::AdvanceCalibration),
+            ]
+            .spacing(8);
+
             column![
                 text("Move your arm slowly through all four quadrants.").size(20),
                 text(
-                    "Pretend you're tracing a circle in the air. Each quadrant lights up green as the cursor reaches it. If a direction is reversed (e.g. arm right but cursor goes left), exit calibration and toggle the matching axis invert in advanced settings."
+                    "Trace a circle. Each quadrant lights up green as the cursor reaches it. If your arm goes one way and the cursor goes the other, flip the matching invert toggle below — the change applies live. When the trail tracks your motion the way you expect, click continue."
                 )
                 .size(13),
                 Space::new().height(Length::Fixed(8.0)),
                 container(
                     canvas(plot)
-                        .width(Length::Fixed(360.0))
-                        .height(Length::Fixed(360.0)),
+                        .width(Length::Fixed(320.0))
+                        .height(Length::Fixed(320.0)),
                 )
                 .center_x(Length::Fill)
                 .padding(8),
                 text(format!("quadrants reached: {} / 4", n_done)).size(14),
+                Space::new().height(Length::Fixed(8.0)),
+                container(axis_controls).padding(8),
+                Space::new().height(Length::Fixed(4.0)),
+                action_row,
             ]
             .spacing(6)
             .into()

@@ -382,6 +382,17 @@ impl Default for Config {
     }
 }
 
+/// XDG-compliant default location for the persisted config.
+/// $XDG_CONFIG_HOME/myo-mouse/config.toml — falls back to
+/// $HOME/.config/myo-mouse/config.toml. Returns None only on truly
+/// stripped-down environments with neither var set.
+pub fn default_config_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("myo-mouse").join("config.toml"))
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -467,5 +478,78 @@ mod defaults {
     }
     pub fn gyro_y_axis() -> super::GyroAxis {
         super::GyroAxis::Z
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_save_load_roundtrips_calibration_tweaks() {
+        // Mimic the calibration flow: tweak invert flags + axis remap +
+        // a custom binding, save to a temp path, reload, verify every
+        // field survived. This is the regression guard for "config
+        // persistence actually works".
+        let mut cfg = Config::default();
+        cfg.imu.gyro_invert_x = true;
+        cfg.imu.gyro_invert_y = true;
+        cfg.imu.gyro_x_axis = GyroAxis::Z;
+        cfg.imu.gyro_y_axis = GyroAxis::X;
+        cfg.imu.sensitivity = 0.42;
+        cfg.gestures.engagement_required = true;
+        cfg.gestures.bindings.custom.push(CustomPoseBinding {
+            raw_hex: 0x0400,
+            name: "thumb_pinch".into(),
+            action: PoseAction::Recenter,
+        });
+
+        let dir = tempdir_for_test();
+        let path = dir.join("config.toml");
+        cfg.save(&path).expect("save should create file");
+        assert!(path.exists(), "config file was not written");
+
+        let loaded = Config::load(&path).expect("load should parse");
+        assert!(loaded.imu.gyro_invert_x);
+        assert!(loaded.imu.gyro_invert_y);
+        assert_eq!(loaded.imu.gyro_x_axis, GyroAxis::Z);
+        assert_eq!(loaded.imu.gyro_y_axis, GyroAxis::X);
+        assert!((loaded.imu.sensitivity - 0.42).abs() < 1e-5);
+        assert!(loaded.gestures.engagement_required);
+        assert_eq!(loaded.gestures.bindings.custom.len(), 1);
+        assert_eq!(loaded.gestures.bindings.custom[0].raw_hex, 0x0400);
+        assert_eq!(loaded.gestures.bindings.custom[0].name, "thumb_pinch");
+        assert!(matches!(
+            loaded.gestures.bindings.custom[0].action,
+            PoseAction::Recenter
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn config_save_creates_parent_dir() {
+        // The XDG default lives at $XDG_CONFIG_HOME/myo-mouse/config.toml,
+        // and that intermediate directory may not exist on first run.
+        let root = tempdir_for_test();
+        let nested = root.join("nested").join("dir").join("config.toml");
+        Config::default()
+            .save(&nested)
+            .expect("save should mkdir -p");
+        assert!(nested.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn tempdir_for_test() -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "myo-mouse-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
     }
 }
