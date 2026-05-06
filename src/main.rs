@@ -326,7 +326,11 @@ async fn handle_ble_event(
             let actions = gesture_proc.lock().await.handle_event(&evt);
 
             let pose_label = match &evt {
-                protocol::ClassifierEvent::Pose(p) => format!("{:?}", p),
+                // Use default_name so custom poses render as their hex literal
+                // (e.g. "pose_0x1024") — this matches the format the user
+                // types when binding a custom pose, so what they see in
+                // telemetry is exactly what they should paste into the editor.
+                protocol::ClassifierEvent::Pose(p) => p.default_name(),
                 protocol::ClassifierEvent::ArmSynced { arm, x_direction } => {
                     format!("ArmSynced({:?}/{:?})", arm, x_direction)
                 }

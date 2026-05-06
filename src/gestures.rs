@@ -203,19 +203,49 @@ impl GestureProcessor {
             match (prev_engage, new_engage) {
                 (false, true) => {
                     self.engaged = true;
-                    // Anchor the pointing reference at the current frame so the
-                    // arm motion that produces the engage pose isn't re-emitted
-                    // as cursor displacement on the very next IMU frame.
+                    tracing::info!(
+                        "engage ON — pose {} matched EngagePointer binding",
+                        pose.default_name()
+                    );
                     actions.push(Action::Recenter);
                     actions.push(Action::Vibrate(VibrationKind::Short));
                 }
                 (true, false) => {
                     self.engaged = false;
-                    // Releasing engage: also release any held LMB so a "drag
-                    // via fist while engaged" doesn't strand a press.
+                    tracing::info!("engage OFF — released to {}", pose.default_name());
                     actions.extend(self.release_all_buttons());
                 }
                 _ => {}
+            }
+        }
+
+        // Diagnostic: if we're in Mouse mode with engagement_required and the
+        // user just made a Custom pose that didn't match any EngagePointer
+        // binding, log it so the user can confirm the wire-format hex matches
+        // what they configured.
+        if self.mode == OperatingMode::Mouse
+            && self.cfg.engagement_required
+            && !self.engaged
+            && let Pose::Custom(raw) = pose
+        {
+            let bound = self
+                .cfg
+                .bindings
+                .custom
+                .iter()
+                .find(|c| c.raw_hex == raw)
+                .map(|c| c.action);
+            match bound {
+                None => tracing::warn!(
+                    "Custom pose {:#06x} has no binding — cursor will stay frozen. Add a binding via GUI/TUI.",
+                    raw
+                ),
+                Some(a) if !matches!(a, PoseAction::EngagePointer) => tracing::debug!(
+                    "Custom pose {:#06x} bound to {:?}, not EngagePointer.",
+                    raw,
+                    a
+                ),
+                Some(_) => {} // EngagePointer — handled above
             }
         }
 
@@ -471,6 +501,32 @@ mod tests {
         assert!(gp.pointer_active(), "engaged → active");
         gp.handle_event(&ClassifierEvent::Pose(Pose::Rest));
         assert!(!gp.pointer_active(), "released → inactive");
+    }
+
+    #[test]
+    fn custom_pose_can_engage_pointer() {
+        // Custom binding 0x1024 → EngagePointer must engage on pose enter
+        // and disengage on pose exit. Mirrors the user's reported
+        // configuration ("0x1024 pose as custom pose doesn't engage pointer").
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        cfg.bindings.custom.push(crate::config::CustomPoseBinding {
+            raw_hex: 0x1024,
+            name: "pinky_thumb".into(),
+            action: PoseAction::EngagePointer,
+        });
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
+        gp.handle_event(&arm_synced());
+        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::Custom(0x1024)));
+        assert!(
+            gp.engaged(),
+            "engaged=false after custom 0x1024 pose, actions={:?}",
+            actions
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Recenter)));
+        assert!(gp.pointer_active());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Rest));
+        assert!(!gp.engaged(), "engaged=true after release");
     }
 
     #[test]

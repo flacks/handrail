@@ -661,6 +661,24 @@ fn draw_bindings(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             h
         )));
     }
+
+    // Warn loudly if engagement is required but no binding maps to
+    // EngagePointer — otherwise the cursor will never move.
+    let any_engage = std::iter::once(state.bindings.fist)
+        .chain(std::iter::once(state.bindings.fingers_spread))
+        .chain(std::iter::once(state.bindings.wave_in))
+        .chain(std::iter::once(state.bindings.wave_out))
+        .chain(state.bindings.custom.iter().map(|c| c.action))
+        .any(|a| matches!(a, PoseAction::EngagePointer));
+    if state.engagement_required && !any_engage {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "⚠  no EngagePointer binding — cursor will not move while engagement is required",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     let p = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)

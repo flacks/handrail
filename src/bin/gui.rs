@@ -10,8 +10,15 @@ use iced::widget::{
     Space, button, checkbox, column, container, pick_list, row, scrollable, slider, text,
     text_input,
 };
-use iced::{Color, Element, Length, Subscription, Task, Theme, futures::SinkExt, stream};
+use iced::{
+    Color, Element, Length, Subscription, Task, Theme,
+    futures::SinkExt,
+    keyboard::{self, Key, key::Named},
+    stream,
+    widget::{focus_next, focus_previous, text_input::Id as InputId},
+};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -71,6 +78,15 @@ enum Message {
     VibrateShort,
     VibrateMedium,
 
+    // Keyboard accessibility.
+    FocusNext,
+    FocusPrevious,
+    CycleEngagement,
+    CyclePointingMode,
+    /// Pre-fill the new-binding hex input from the most recently observed
+    /// firmware pose code (so users don't have to retype what they see).
+    UseLastPoseHex,
+
     Noop,
 }
 
@@ -84,6 +100,11 @@ struct App {
     engagement_required: bool,
     status: String,
     last_pose: String,
+    /// Latest pose hex value the firmware reported. Used to pre-fill the
+    /// custom-binding hex input so users can verify the wire format matches
+    /// what they're trying to bind (e.g. firmware reports 0x2410 but user
+    /// typed 0x1024 → no match).
+    last_pose_hex: Option<u16>,
     last_imu: Option<ImuTelemetry>,
     /// Latest battery level percent (0..=100). None = not yet reported.
     battery: Option<u8>,
@@ -94,6 +115,10 @@ struct App {
     new_action: PoseAction,
 }
 
+// IDs let `focus_next` / `focus_previous` cycle Tab between text inputs.
+static NEW_HEX_ID: LazyLock<InputId> = LazyLock::new(|| InputId::new("new-hex"));
+static NEW_NAME_ID: LazyLock<InputId> = LazyLock::new(|| InputId::new("new-name"));
+
 impl App {
     fn new() -> (Self, Task<Message>) {
         let app = Self {
@@ -103,6 +128,7 @@ impl App {
             bindings: PoseBindings::default(),
             safety_double_tap_disable: false,
             engagement_required: true,
+            last_pose_hex: None,
             status: "disconnected".into(),
             last_pose: "—".into(),
             last_imu: None,
@@ -120,7 +146,20 @@ impl App {
             Message::Telemetry(t) => {
                 match t {
                     Telemetry::Imu(i) => self.last_imu = Some(i),
-                    Telemetry::Pose(p) => self.last_pose = p.pose,
+                    Telemetry::Pose(p) => {
+                        // Look for "pose_0xNNNN" anywhere in the label and
+                        // remember the hex so the user can copy it into a
+                        // custom-binding row with one keystroke.
+                        if let Some(hex_str) = p.pose.split("0x").nth(1)
+                            && let Ok(v) = u16::from_str_radix(
+                                hex_str.trim_end_matches(|c: char| !c.is_ascii_hexdigit()),
+                                16,
+                            )
+                        {
+                            self.last_pose_hex = Some(v);
+                        }
+                        self.last_pose = p.pose;
+                    }
                     Telemetry::Status(StatusTelemetry {
                         connected,
                         address,
@@ -281,6 +320,26 @@ impl App {
             Message::VibrateMedium => self.send(Command::Vibrate {
                 strength: "medium".into(),
             }),
+
+            Message::FocusNext => focus_next(),
+            Message::FocusPrevious => focus_previous(),
+            Message::CycleEngagement => {
+                self.engagement_required = !self.engagement_required;
+                self.push_gesture_config()
+            }
+            Message::CyclePointingMode => {
+                self.imu.pointing_mode = match self.imu.pointing_mode {
+                    PointingMode::Quaternion => PointingMode::Gyro,
+                    PointingMode::Gyro => PointingMode::Quaternion,
+                };
+                self.push_imu_config()
+            }
+            Message::UseLastPoseHex => {
+                if let Some(hex) = self.last_pose_hex {
+                    self.new_hex = format!("{:#06x}", hex);
+                }
+                Task::none()
+            }
 
             Message::Noop => Task::none(),
         }
@@ -464,10 +523,14 @@ impl App {
         custom_rows = custom_rows.push(
             row![
                 text_input("0x0400", &self.new_hex)
+                    .id(NEW_HEX_ID.clone())
                     .on_input(Message::CustomHexEdit)
+                    .on_submit(Message::CustomAdd)
                     .width(Length::Fixed(90.0)),
                 text_input("name (optional)", &self.new_name)
+                    .id(NEW_NAME_ID.clone())
                     .on_input(Message::CustomNameEdit)
+                    .on_submit(Message::CustomAdd)
                     .width(Length::Fixed(200.0)),
                 pick_list(
                     pose_action_options(),
@@ -475,10 +538,39 @@ impl App {
                     Message::CustomActionPick
                 ),
                 button(text("add")).on_press(Message::CustomAdd),
+                button(text(match self.last_pose_hex {
+                    Some(h) => format!("use seen ({:#06x})", h),
+                    None => "use seen (—)".to_string(),
+                }))
+                .on_press_maybe(self.last_pose_hex.map(|_| Message::UseLastPoseHex)),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
         );
+
+        // Sanity check: if engagement is required but no binding is set to
+        // EngagePointer, the cursor will never move. Surface this loudly.
+        let no_engage_binding = self.engagement_required
+            && !std::iter::once(self.bindings.fist)
+                .chain(std::iter::once(self.bindings.fingers_spread))
+                .chain(std::iter::once(self.bindings.wave_in))
+                .chain(std::iter::once(self.bindings.wave_out))
+                .chain(self.bindings.custom.iter().map(|c| c.action))
+                .any(|a| matches!(a, PoseAction::EngagePointer));
+        let engagement_warning: Element<_> = if no_engage_binding {
+            container(
+                text(
+                    "⚠  engagement is required but no pose is bound to EngagePointer — cursor will not move. Bind one of the four named poses or a custom hex to EngagePointer."
+                )
+                .style(|_: &Theme| iced::widget::text::Style {
+                    color: Some(Color::from_rgb(0.95, 0.55, 0.25)),
+                }),
+            )
+            .padding(8)
+            .into()
+        } else {
+            Space::with_height(Length::Fixed(0.0)).into()
+        };
 
         let bindings = column![
             text("pose bindings").size(18),
@@ -527,15 +619,22 @@ impl App {
         ]
         .spacing(8);
 
+        let shortcuts_help = text(
+            "keys:  Tab/Shift+Tab cycle text inputs · Enter submits · Ctrl+M Mouse · Ctrl+D Disabled · Ctrl+R recenter · Ctrl+S save · Ctrl+V vibrate · Ctrl+E toggle engagement · Ctrl+P pointing mode",
+        )
+        .size(11);
+
         let body = column![
             header,
             container(column![mode_label, mode_buttons].spacing(8)).padding(12),
             container(text(telemetry).size(13)).padding(8),
+            engagement_warning,
             container(imu_sliders).padding(12),
             container(gyro_axis_row).padding(12),
             container(bindings).padding(12),
             container(buttons).padding(12),
             Space::with_height(Length::Fixed(8.0)),
+            container(shortcuts_help).padding(8),
             container(text(format!("socket: {}", self.socket_path.display())).size(11)).padding(8),
         ]
         .spacing(0);
@@ -545,7 +644,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let path = self.socket_path.clone();
-        Subscription::run_with_id(
+        let ipc = Subscription::run_with_id(
             "ipc",
             stream::channel(64, move |mut output| async move {
                 loop {
@@ -564,7 +663,28 @@ impl App {
                     }
                 }
             }),
-        )
+        );
+
+        // Tab cycles through text inputs; Shift+Tab reverses. The Ctrl+letter
+        // shortcuts mirror the TUI key map and never collide with text-input
+        // typing because they require the Ctrl modifier.
+        let keys = keyboard::on_key_press(|key, mods| match (key.as_ref(), mods) {
+            (Key::Named(Named::Tab), m) if m.shift() => Some(Message::FocusPrevious),
+            (Key::Named(Named::Tab), _) => Some(Message::FocusNext),
+            (Key::Character(c), m) if m.control() => match c {
+                "m" => Some(Message::SetMode(OperatingMode::Mouse)),
+                "d" => Some(Message::SetMode(OperatingMode::Disabled)),
+                "r" => Some(Message::Recenter),
+                "s" => Some(Message::SaveConfig),
+                "v" => Some(Message::VibrateShort),
+                "e" => Some(Message::CycleEngagement),
+                "p" => Some(Message::CyclePointingMode),
+                _ => None,
+            },
+            _ => None,
+        });
+
+        Subscription::batch([ipc, keys])
     }
 }
 
