@@ -197,26 +197,27 @@ impl GestureProcessor {
             });
         }
 
-        // Only emit engage-state side effects when we're allowed to drive
-        // the cursor (Mouse mode); otherwise it's a no-op state change.
-        if self.mode == OperatingMode::Mouse {
-            match (prev_engage, new_engage) {
-                (false, true) => {
-                    self.engaged = true;
-                    tracing::info!(
-                        "engage ON — pose {} matched EngagePointer binding",
-                        pose.default_name()
-                    );
-                    actions.push(Action::Recenter);
-                    actions.push(Action::Vibrate(VibrationKind::Short));
-                }
-                (true, false) => {
-                    self.engaged = false;
-                    tracing::info!("engage OFF — released to {}", pose.default_name());
-                    actions.extend(self.release_all_buttons());
-                }
-                _ => {}
+        // Engagement is observed in *every* mode — the calibration wizard
+        // runs in Disabled mode and still needs to see `engaged=true` to
+        // validate the pose binding. The mode-gated parts (cursor motion,
+        // pose-fired clicks) live elsewhere; here we just track state and
+        // emit the haptic + recenter so engagement always feels the same.
+        match (prev_engage, new_engage) {
+            (false, true) => {
+                self.engaged = true;
+                tracing::info!(
+                    "engage ON — pose {} matched EngagePointer binding",
+                    pose.default_name()
+                );
+                actions.push(Action::Recenter);
+                actions.push(Action::Vibrate(VibrationKind::Short));
             }
+            (true, false) => {
+                self.engaged = false;
+                tracing::info!("engage OFF — released to {}", pose.default_name());
+                actions.extend(self.release_all_buttons());
+            }
+            _ => {}
         }
 
         // Diagnostic: if we're in Mouse mode with engagement_required and the
@@ -501,6 +502,24 @@ mod tests {
         assert!(gp.pointer_active(), "engaged → active");
         gp.handle_event(&ClassifierEvent::Pose(Pose::Rest));
         assert!(!gp.pointer_active(), "released → inactive");
+    }
+
+    #[test]
+    fn engagement_state_tracks_in_disabled_mode_too() {
+        // Calibration runs the daemon in Disabled mode but still needs
+        // `engaged` to flip when the user holds the engagement pose, so
+        // the GUI can validate the pose binding visually. Pointer still
+        // stays inactive (mode != Mouse).
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Disabled);
+        gp.handle_event(&arm_synced());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        assert!(gp.engaged(), "engaged must reflect pose in Disabled mode");
+        assert!(
+            !gp.pointer_active(),
+            "pointer_active must stay false in Disabled mode"
+        );
     }
 
     #[test]
