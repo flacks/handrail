@@ -98,6 +98,8 @@ struct TuiState {
     /// row so binding a newly-seen pose code is one keypress.
     last_unknown_hex: Option<u16>,
     last_imu: Option<ImuTelemetry>,
+    /// Latest battery percent reported by the band.
+    battery: Option<u8>,
     flash: Option<(String, std::time::Instant)>,
     quit: bool,
 
@@ -124,6 +126,7 @@ impl TuiState {
             last_pose: "—".into(),
             last_unknown_hex: None,
             last_imu: None,
+            battery: None,
             flash: None,
             quit: false,
             imu: ImuConfig::default(),
@@ -185,6 +188,9 @@ async fn run_loop(
                 Telemetry::Mode(m) => {
                     state.mode = m;
                     state.flash(format!("mode → {}", m));
+                }
+                Telemetry::Battery(level) => {
+                    state.battery = Some(level);
                 }
             },
             Ok(Some(TuiEvent::Disconnected)) => {
@@ -442,7 +448,24 @@ fn draw(f: &mut ratatui::Frame, state: &TuiState) {
 }
 
 fn draw_header(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
-    let title = format!("myo-mouse  ·  socket: {}", state.socket_path.display());
+    let battery = match state.battery {
+        Some(level) => {
+            let bar = match level {
+                91..=100 => "▮▮▮▮▮",
+                71..=90 => "▮▮▮▮▯",
+                51..=70 => "▮▮▮▯▯",
+                31..=50 => "▮▮▯▯▯",
+                11..=30 => "▮▯▯▯▯",
+                _ => "▯▯▯▯▯",
+            };
+            format!("{bar} {level}%")
+        }
+        None => "battery —".into(),
+    };
+    let title = format!(
+        "myo-mouse  ·  battery: {battery}  ·  socket: {}",
+        state.socket_path.display()
+    );
     let p = Paragraph::new(title).block(Block::default().borders(Borders::BOTTOM));
     f.render_widget(p, area);
 }

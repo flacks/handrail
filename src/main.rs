@@ -89,6 +89,8 @@ enum ControlMsg {
 struct SharedState {
     mode: OperatingMode,
     last_status: StatusTelemetry,
+    /// Last battery level we heard from the band (None = never read).
+    last_battery: Option<u8>,
 }
 
 #[tokio::main]
@@ -147,6 +149,7 @@ async fn main() -> Result<()> {
             address: None,
             message: "starting".into(),
         },
+        last_battery: None,
     }));
 
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
@@ -328,6 +331,12 @@ async fn handle_ble_event(
             )
             .await;
         }
+
+        ble::MyoEvent::Battery(level) => {
+            info!("Battery: {level}%");
+            state.lock().await.last_battery = Some(level);
+            let _ = telemetry_tx.send(Telemetry::Battery(level));
+        }
     }
 }
 
@@ -434,6 +443,9 @@ async fn handle_control(
             let snap = state.lock().await;
             let _ = telemetry_tx.send(Telemetry::Status(snap.last_status.clone()));
             let _ = telemetry_tx.send(Telemetry::Mode(snap.mode));
+            if let Some(level) = snap.last_battery {
+                let _ = telemetry_tx.send(Telemetry::Battery(level));
+            }
         }
     }
 }

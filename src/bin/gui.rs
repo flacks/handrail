@@ -82,6 +82,8 @@ struct App {
     status: String,
     last_pose: String,
     last_imu: Option<ImuTelemetry>,
+    /// Latest battery level percent (0..=100). None = not yet reported.
+    battery: Option<u8>,
     cmd_tx: Option<mpsc::Sender<Command>>,
     /// Draft fields for "add custom pose" — hex like "0x0400", a name, action.
     new_hex: String,
@@ -100,6 +102,7 @@ impl App {
             status: "disconnected".into(),
             last_pose: "—".into(),
             last_imu: None,
+            battery: None,
             cmd_tx: None,
             new_hex: "0x0400".into(),
             new_name: String::new(),
@@ -126,6 +129,7 @@ impl App {
                         };
                     }
                     Telemetry::Mode(m) => self.mode = m,
+                    Telemetry::Battery(level) => self.battery = Some(level),
                 }
                 Task::none()
             }
@@ -297,10 +301,26 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let battery_str = match self.battery {
+            Some(level) => {
+                // Bucket into a quick visual indicator + percentage.
+                let bar = match level {
+                    91..=100 => "▮▮▮▮▮",
+                    71..=90 => "▮▮▮▮▯",
+                    51..=70 => "▮▮▮▯▯",
+                    31..=50 => "▮▮▯▯▯",
+                    11..=30 => "▮▯▯▯▯",
+                    _ => "▯▯▯▯▯",
+                };
+                format!("{bar}  {level}%")
+            }
+            None => "(no battery info)".into(),
+        };
         let header = container(
             column![
                 text("myo-mouse calibration").size(28),
                 text(format!("status: {}", self.status)).size(14),
+                text(format!("battery: {battery_str}")).size(14),
                 text(format!("last pose: {}", self.last_pose)).size(14),
             ]
             .spacing(4),

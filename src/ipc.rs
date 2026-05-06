@@ -44,6 +44,8 @@ pub enum Telemetry {
     Pose(PoseTelemetry),
     Status(StatusTelemetry),
     Mode(OperatingMode),
+    /// Battery level percentage (0..=100).
+    Battery(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,10 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
             Telemetry::Mode(m) => {
                 let mut b = root.reborrow().init_mode();
                 b.set_mode(m.as_str());
+            }
+            Telemetry::Battery(level) => {
+                let mut b = root.reborrow().init_battery();
+                b.set_level(*level);
             }
         }
     }
@@ -255,6 +261,10 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
             let b = b?;
             let s = b.get_mode()?.to_string()?;
             Telemetry::Mode(OperatingMode::parse(&s).unwrap_or(OperatingMode::Disabled))
+        }
+        Which::Battery(b) => {
+            let b = b?;
+            Telemetry::Battery(b.get_level())
         }
     })
 }

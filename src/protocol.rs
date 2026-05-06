@@ -69,6 +69,19 @@ pub fn char_emg_data_3() -> Uuid {
     myo_uuid(0x0405)
 }
 
+/// Standard Bluetooth SIG Battery Service. The Myo exposes this alongside
+/// its custom services so any generic BLE tool can read battery level.
+/// 16-bit UUID 0x180F → 0000180f-0000-1000-8000-00805f9b34fb (full form).
+pub fn svc_battery() -> Uuid {
+    Uuid::from_u128(0x0000_180f_0000_1000_8000_00805f9b34fb)
+}
+
+/// Standard Battery Level characteristic — reads as a single uint8 (0..=100).
+/// Notifications fire when the band updates its estimate (~minutes apart).
+pub fn char_battery_level() -> Uuid {
+    Uuid::from_u128(0x0000_2a19_0000_1000_8000_00805f9b34fb)
+}
+
 /// The advertisement/info UUID used to identify a Myo during scanning.
 /// Byte 13 is 0x01 instead of 0x00.
 pub fn myo_service_info_uuid() -> Uuid {

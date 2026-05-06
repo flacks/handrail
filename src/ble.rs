@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::protocol::{
     self, ClassifierEvent, ClassifierMode, EmgMode, ImuData, ImuMode, SleepMode, VibrationKind,
-    char_classifier_event, char_command, char_imu_data, myo_service_info_uuid,
+    char_battery_level, char_classifier_event, char_command, char_imu_data, myo_service_info_uuid,
     parse_classifier_event, parse_imu,
 };
 // VibrationKind used in initialize_myo (connection confirmation vibrate)
@@ -32,6 +32,9 @@ pub enum MyoEvent {
     Disconnected,
     Imu(ImuData),
     Classifier(ClassifierEvent),
+    /// Battery level in percent (0..=100). Emitted once on connect and then
+    /// on each notification from the Battery Service.
+    Battery(u8),
 }
 
 /// Commands the main loop sends to the BLE task — for things that need a
@@ -141,6 +144,11 @@ async fn connect_and_run(
         .await?
         .ok_or_else(|| anyhow!("Classifier event characteristic not found"))?;
 
+    // Standard BLE Battery Service. Optional — if the Myo's firmware doesn't
+    // expose it for some reason, we just skip battery telemetry rather than
+    // failing the whole connection.
+    let battery_char = find_characteristic_async(&device, &char_battery_level()).await?;
+
     // Subscribe to notifications FIRST, before set_mode.
     // The Myo starts streaming immediately on set_mode — if CCCD isn't written yet,
     // those early packets are lost and the IMU may go quiet.
@@ -156,12 +164,44 @@ async fn connect_and_run(
         .await
         .context("Failed to subscribe to classifier notifications")?;
 
+    // Read battery once up front so the GUI/TUI doesn't have to wait for the
+    // first notification (which can take minutes), then subscribe for updates.
+    if let Some(bat) = battery_char.as_ref() {
+        match bat.read().await {
+            Ok(bytes) if !bytes.is_empty() => {
+                let level = bytes[0];
+                info!("Battery level: {level}%");
+                let _ = tx.send(MyoEvent::Battery(level)).await;
+            }
+            Ok(_) => warn!("Battery read returned empty payload"),
+            Err(e) => warn!("Battery read failed: {e}"),
+        }
+    } else {
+        warn!("Battery characteristic not found — skipping battery telemetry");
+    }
+
     // Now send init commands — Myo starts streaming into our active subscription
     initialize_myo(&cmd_char).await?;
 
     // Pin the streams so they can be used in tokio::select! (bluer streams are !Unpin)
     tokio::pin!(imu_stream);
     tokio::pin!(cls_stream);
+
+    // Optional battery notification stream. bluer's notification stream is
+    // `!Unpin`, so wrap it in `Box::pin` to keep it in an Option that we can
+    // poll inside `tokio::select!` regardless of band capability.
+    use std::pin::Pin;
+    let mut battery_stream: Option<Pin<Box<dyn futures::Stream<Item = Vec<u8>> + Send>>> =
+        match battery_char.as_ref() {
+            Some(bat) => match bat.notify().await {
+                Ok(s) => Some(Box::pin(s)),
+                Err(e) => {
+                    warn!("Battery notify subscribe failed (read-only band?): {e}");
+                    None
+                }
+            },
+            None => None,
+        };
 
     info!("Subscribed to IMU and classifier streams. Myo is ready.");
 
@@ -210,6 +250,24 @@ async fn connect_and_run(
                         if let Err(e) = cmd_char.write(&protocol::cmd_vibrate(kind)).await {
                             warn!("Vibrate failed: {e}");
                         }
+                    }
+                }
+            }
+
+            // Battery notifications fire infrequently (minutes), so this arm
+            // mostly idles. `is_some()` guard keeps it disabled cleanly when
+            // the band didn't expose the characteristic.
+            Some(data) = async {
+                match battery_stream.as_mut() {
+                    Some(s) => s.next().await,
+                    None => None,
+                }
+            }, if battery_stream.is_some() => {
+                if !data.is_empty() {
+                    let level = data[0];
+                    info!("Battery update: {level}%");
+                    if tx.send(MyoEvent::Battery(level)).await.is_err() {
+                        bail!("Event channel closed");
                     }
                 }
             }

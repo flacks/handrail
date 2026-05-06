@@ -20,7 +20,7 @@
   };
 
   outputs =
-    inputs@{ flake-parts, ... }:
+    inputs@{ flake-parts, self, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
@@ -267,6 +267,19 @@
 
       flake = {
         nixosModules.myo-mouse = import ./nixos/module.nix;
+
+        # ── Hydra CI ─────────────────────────────────────────────────────
+        # Linux x86_64 only — bluer pulls in BlueZ and the GUI runtime libs
+        # (winit / wgpu) are validated only on this target. Each entry is
+        # what Hydra builds and reports on. Constrained the values to a
+        # single system to match.
+        hydraJobs = {
+          daemon.x86_64-linux = self.packages.x86_64-linux.daemon;
+          gui.x86_64-linux = self.packages.x86_64-linux.gui;
+          # Fan the individual `nix flake check` outputs (clippy / fmt /
+          # build / pre-commit) out so Hydra reports each independently.
+          checks.x86_64-linux = self.checks.x86_64-linux;
+        };
       };
     };
 }

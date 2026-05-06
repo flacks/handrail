@@ -40,12 +40,17 @@ struct ModeUpdate {
   mode @0 :Text;                      # serialized OperatingMode ("disabled"|"mouse")
 }
 
+struct BatteryUpdate {
+  level @0 :UInt8;                    # 0..=100 percent
+}
+
 struct Telemetry {
   union {
-    imu    @0 :ImuFrame;
-    pose   @1 :PoseEvent;
-    status @2 :StatusUpdate;
-    mode   @3 :ModeUpdate;
+    imu     @0 :ImuFrame;
+    pose    @1 :PoseEvent;
+    status  @2 :StatusUpdate;
+    mode    @3 :ModeUpdate;
+    battery @4 :BatteryUpdate;
   }
 }
 
