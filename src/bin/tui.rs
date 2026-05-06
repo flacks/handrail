@@ -11,6 +11,7 @@
 ///   r       recenter
 ///   s       save config
 ///   v       vibrate the band (short)
+///   e       toggle engagement-required (typing-safe gating)
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -69,12 +70,11 @@ async fn main() -> Result<()> {
         let event_tx = event_tx.clone();
         std::thread::spawn(move || {
             loop {
-                if event::poll(Duration::from_millis(100)).unwrap_or(false) {
-                    if let Ok(Event::Key(k)) = event::read() {
-                        if k.kind == KeyEventKind::Press {
-                            let _ = event_tx.blocking_send(TuiEvent::Key(k.code, k.modifiers));
-                        }
-                    }
+                if event::poll(Duration::from_millis(100)).unwrap_or(false)
+                    && let Ok(Event::Key(k)) = event::read()
+                    && k.kind == KeyEventKind::Press
+                {
+                    let _ = event_tx.blocking_send(TuiEvent::Key(k.code, k.modifiers));
                 }
             }
         });
@@ -107,6 +107,9 @@ struct TuiState {
     imu: ImuConfig,
     bindings: PoseBindings,
     safety_double_tap_disable: bool,
+    /// Mirror of `GestureConfig.engagement_required`. When true, cursor
+    /// motion is suppressed unless an EngagePointer-bound pose is held.
+    engagement_required: bool,
 
     /// Editor-buffer for adding a custom pose binding.
     editing: bool,
@@ -132,6 +135,7 @@ impl TuiState {
             imu: ImuConfig::default(),
             bindings: PoseBindings::default(),
             safety_double_tap_disable: false,
+            engagement_required: true,
             editing: false,
             edit_field: 0,
             edit_hex: String::new(),
@@ -274,6 +278,15 @@ async fn handle_key(
             push_imu(state, cmd_tx).await;
             state.flash(format!("pointing = {:?}", state.imu.pointing_mode));
         }
+        // Toggle engagement-required (typing-safe gating).
+        (KeyCode::Char('e'), _) => {
+            state.engagement_required = !state.engagement_required;
+            push_gesture(state, cmd_tx).await;
+            state.flash(format!(
+                "engagement_required = {}",
+                state.engagement_required
+            ));
+        }
         // Open the custom-pose editor; pre-fill hex from last unknown pose if any.
         (KeyCode::Char('a'), _) => {
             state.editing = true;
@@ -360,6 +373,7 @@ async fn push_gesture(state: &TuiState, cmd_tx: &mpsc::Sender<Command>) {
         pose_hold_ms: 80,
         require_unlock: false,
         safety_double_tap_disable: state.safety_double_tap_disable,
+        engagement_required: state.engagement_required,
         bindings: state.bindings.clone(),
     };
     let _ = cmd_tx.send(Command::SetGestureConfig(g)).await;
@@ -382,7 +396,8 @@ fn cycle_pose_action(a: PoseAction) -> PoseAction {
         PoseAction::LeftButtonHold => PoseAction::ScrollUp,
         PoseAction::ScrollUp => PoseAction::ScrollDown,
         PoseAction::ScrollDown => PoseAction::Recenter,
-        PoseAction::Recenter => PoseAction::None,
+        PoseAction::Recenter => PoseAction::EngagePointer,
+        PoseAction::EngagePointer => PoseAction::None,
     }
 }
 
@@ -475,12 +490,27 @@ fn draw_mode(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         OperatingMode::Disabled => ("DISABLED", Color::Yellow),
         OperatingMode::Mouse => ("MOUSE", Color::Green),
     };
+    let engaged = state.last_imu.as_ref().is_some_and(|i| i.engaged);
+    let (engage_label, engage_color) = if !state.engagement_required {
+        ("free", Color::DarkGray)
+    } else if engaged {
+        ("ENGAGED", Color::Green)
+    } else {
+        ("idle", Color::DarkGray)
+    };
     let lines = vec![
         Line::from(vec![
             Span::styled("mode: ", Style::default()),
             Span::styled(
                 label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("    pointer: "),
+            Span::styled(
+                engage_label,
+                Style::default()
+                    .fg(engage_color)
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(format!("status: {}", state.status)),
@@ -561,7 +591,7 @@ fn draw_help(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
                 "[m] mouse  [d] disable  [r] recenter  [s] save  [v] vibrate  [p] pointing  [q] quit",
             ),
             Line::from(
-                "[x] cycle gyro X  [y] cycle gyro Y  [i/I] invert X/Y  [a] add custom pose binding",
+                "[x] cycle gyro X  [y] cycle gyro Y  [i/I] invert X/Y  [e] toggle engagement  [a] add custom pose binding",
             ),
         ]
     };

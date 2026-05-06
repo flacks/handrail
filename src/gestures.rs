@@ -53,6 +53,10 @@ pub struct GestureProcessor {
     lmb_pressed: bool,
     rmb_pressed: bool,
     mmb_pressed: bool,
+    /// True while a pose bound to `PoseAction::EngagePointer` is held. When
+    /// `cfg.engagement_required` is on, the daemon gates IMU cursor deltas
+    /// on this flag.
+    engaged: bool,
 }
 
 impl GestureProcessor {
@@ -64,11 +68,25 @@ impl GestureProcessor {
             lmb_pressed: false,
             rmb_pressed: false,
             mmb_pressed: false,
+            engaged: false,
         }
     }
 
     pub fn set_config(&mut self, cfg: GestureConfig) {
         self.cfg = cfg;
+    }
+
+    /// True when cursor motion should be applied to uinput. False means the
+    /// IMU layer can still update its internal reference, but the daemon
+    /// must drop the resulting (dx, dy).
+    pub fn pointer_active(&self) -> bool {
+        self.mode == OperatingMode::Mouse && (!self.cfg.engagement_required || self.engaged)
+    }
+
+    /// Whether the engagement pose is currently held. Surfaced for telemetry
+    /// (UIs render an "ENGAGED" indicator).
+    pub fn engaged(&self) -> bool {
+        self.engaged
     }
 
     /// Apply an externally-chosen operating mode. On a transition out of
@@ -81,6 +99,7 @@ impl GestureProcessor {
         if self.mode == OperatingMode::Mouse {
             actions.extend(self.release_all_buttons());
             self.current_hold = None;
+            self.engaged = false;
         }
         self.mode = mode;
         actions
@@ -102,6 +121,7 @@ impl GestureProcessor {
             ClassifierEvent::ArmSynced { arm, x_direction } => {
                 actions.extend(self.release_all_buttons());
                 self.current_hold = None;
+                self.engaged = false;
                 actions.push(Action::ArmDetected {
                     arm: *arm,
                     x_direction: *x_direction,
@@ -112,6 +132,7 @@ impl GestureProcessor {
             ClassifierEvent::ArmUnsynced => {
                 actions.extend(self.release_all_buttons());
                 self.current_hold = None;
+                self.engaged = false;
                 actions.push(Action::Vibrate(VibrationKind::Long));
             }
 
@@ -151,6 +172,16 @@ impl GestureProcessor {
     fn handle_pose(&mut self, pose: Pose) -> Vec<Action> {
         let mut actions = Vec::new();
 
+        // Engagement is edge-triggered (not hold-timer driven) so the user
+        // feels instant grab/release. Resolve the previous and new pose's
+        // engage-binding before mutating any state.
+        let prev_engage = self
+            .current_hold
+            .as_ref()
+            .map(|h| self.is_engage_pose(h.pose))
+            .unwrap_or(false);
+        let new_engage = self.is_engage_pose(pose);
+
         // Release any held button if we're transitioning to a different pose.
         if let Some(hold) = &self.current_hold
             && hold.pose != pose
@@ -164,6 +195,28 @@ impl GestureProcessor {
                 started_at: Instant::now(),
                 fired: false,
             });
+        }
+
+        // Only emit engage-state side effects when we're allowed to drive
+        // the cursor (Mouse mode); otherwise it's a no-op state change.
+        if self.mode == OperatingMode::Mouse {
+            match (prev_engage, new_engage) {
+                (false, true) => {
+                    self.engaged = true;
+                    // Anchor the pointing reference at the current frame so the
+                    // arm motion that produces the engage pose isn't re-emitted
+                    // as cursor displacement on the very next IMU frame.
+                    actions.push(Action::Recenter);
+                    actions.push(Action::Vibrate(VibrationKind::Short));
+                }
+                (true, false) => {
+                    self.engaged = false;
+                    // Releasing engage: also release any held LMB so a "drag
+                    // via fist while engaged" doesn't strand a press.
+                    actions.extend(self.release_all_buttons());
+                }
+                _ => {}
+            }
         }
 
         // Double-tap: only acts if the user opted in to the safety toggle. From
@@ -236,7 +289,33 @@ impl GestureProcessor {
             PoseAction::ScrollUp => vec![Action::Scroll(3)],
             PoseAction::ScrollDown => vec![Action::Scroll(-3)],
             PoseAction::Recenter => vec![Action::Recenter],
+            // Engagement is edge-triggered in `handle_pose` for
+            // responsiveness; the hold-timer fire path is a no-op.
+            PoseAction::EngagePointer => vec![],
         }
+    }
+
+    /// Is the binding for `pose` configured as `PoseAction::EngagePointer`?
+    fn is_engage_pose(&self, pose: Pose) -> bool {
+        let action = match pose {
+            Pose::Fist => self.cfg.bindings.fist,
+            Pose::FingersSpread => self.cfg.bindings.fingers_spread,
+            Pose::WaveIn => self.cfg.bindings.wave_in,
+            Pose::WaveOut => self.cfg.bindings.wave_out,
+            Pose::Custom(raw) => match self
+                .cfg
+                .bindings
+                .custom
+                .iter()
+                .find(|c| c.raw_hex == raw)
+                .map(|c| c.action)
+            {
+                Some(a) => a,
+                None => return false,
+            },
+            Pose::Rest | Pose::DoubleTap | Pose::Unknown => return false,
+        };
+        matches!(action, PoseAction::EngagePointer)
     }
 
     fn release_all_buttons(&mut self) -> Vec<Action> {
@@ -268,6 +347,7 @@ mod tests {
             pose_hold_ms: 0,
             require_unlock: false,
             safety_double_tap_disable: false,
+            engagement_required: false,
             bindings: PoseBindings::default(),
         }
     }
@@ -364,16 +444,49 @@ mod tests {
     }
 
     #[test]
-    fn fingers_spread_default_is_middle_click() {
+    fn fingers_spread_default_engages_pointer() {
+        // After the engagement-gating redesign, fingers-spread is the
+        // default "engage pointer" gesture. Detecting it should immediately
+        // (edge-triggered, not after the hold timer) flip engaged=true and
+        // emit a Recenter so the engaging arm motion isn't re-emitted.
         let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
         gp.handle_event(&arm_synced());
+        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        assert!(actions.iter().any(|a| matches!(a, Action::Recenter)));
+        assert!(gp.engaged());
+        // Releasing (band reports Rest) disengages.
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Rest));
+        assert!(!gp.engaged());
+    }
+
+    #[test]
+    fn engagement_gates_pointer_active() {
+        // engagement_required=true: pointer_active is gated on engaged.
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
+        assert!(!gp.pointer_active(), "not engaged yet");
+        gp.handle_event(&arm_synced());
         gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
-        let actions = gp.poll();
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, Action::MiddleButton(ButtonState::Pressed)))
-        );
+        assert!(gp.pointer_active(), "engaged → active");
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Rest));
+        assert!(!gp.pointer_active(), "released → inactive");
+    }
+
+    #[test]
+    fn engagement_off_makes_pointer_always_active_in_mouse_mode() {
+        let mut cfg = default_cfg();
+        cfg.engagement_required = false;
+        let gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
+        assert!(gp.pointer_active(), "no gate when not required");
+    }
+
+    #[test]
+    fn disabled_mode_pointer_inactive_regardless_of_engagement() {
+        let mut cfg = default_cfg();
+        cfg.engagement_required = false;
+        let gp = GestureProcessor::new(cfg, OperatingMode::Disabled);
+        assert!(!gp.pointer_active());
     }
 
     #[test]

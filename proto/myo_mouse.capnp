@@ -22,7 +22,8 @@ struct ImuFrame {
   accelerometer @3 :List(Float32);   # [ax, ay, az] g
   dx            @4 :Int32;            # cursor delta this frame (px)
   dy            @5 :Int32;
-  active        @6 :Bool;             # true when daemon is emitting cursor moves
+  active        @6 :Bool;             # daemon's OperatingMode is Mouse
+  engaged       @7 :Bool;             # engagement pose currently held
 }
 
 struct PoseEvent {
@@ -89,6 +90,7 @@ struct GestureConfig {
   poseHoldMs              @0 :UInt64;
   bindings                @1 :PoseBindings;
   safetyDoubleTapDisable  @2 :Bool;
+  engagementRequired      @3 :Bool;
 }
 
 struct Command {

@@ -50,6 +50,7 @@ enum Message {
     BindWaveIn(PoseAction),
     BindWaveOut(PoseAction),
     ToggleSafetyDoubleTap(bool),
+    ToggleEngagementRequired(bool),
 
     // Gyro axis remap.
     GyroXAxis(GyroAxis),
@@ -79,6 +80,8 @@ struct App {
     imu: ImuConfig,
     bindings: PoseBindings,
     safety_double_tap_disable: bool,
+    /// When true, cursor only moves while an EngagePointer-bound pose is held.
+    engagement_required: bool,
     status: String,
     last_pose: String,
     last_imu: Option<ImuTelemetry>,
@@ -99,6 +102,7 @@ impl App {
             imu: ImuConfig::default(),
             bindings: PoseBindings::default(),
             safety_double_tap_disable: false,
+            engagement_required: true,
             status: "disconnected".into(),
             last_pose: "—".into(),
             last_imu: None,
@@ -199,6 +203,10 @@ impl App {
                 self.safety_double_tap_disable = v;
                 self.push_gesture_config()
             }
+            Message::ToggleEngagementRequired(v) => {
+                self.engagement_required = v;
+                self.push_gesture_config()
+            }
 
             Message::GyroXAxis(a) => {
                 self.imu.gyro_x_axis = a;
@@ -287,6 +295,7 @@ impl App {
             pose_hold_ms: 80,
             require_unlock: false,
             safety_double_tap_disable: self.safety_double_tap_disable,
+            engagement_required: self.engagement_required,
             bindings: self.bindings.clone(),
         };
         self.send(Command::SetGestureConfig(g))
@@ -347,13 +356,14 @@ impl App {
 
         let telemetry = match &self.last_imu {
             Some(i) => format!(
-                "gyro [{:>6.1}, {:>6.1}, {:>6.1}] deg/s   |   cursor Δ ({:>3}, {:>3}) px   |   {}",
+                "gyro [{:>6.1}, {:>6.1}, {:>6.1}] deg/s   |   cursor Δ ({:>3}, {:>3}) px   |   {}   |   {}",
                 i.gyroscope[0],
                 i.gyroscope[1],
                 i.gyroscope[2],
                 i.dx,
                 i.dy,
-                if i.mouse_active { "ACTIVE" } else { "inactive" }
+                if i.mouse_active { "ACTIVE" } else { "inactive" },
+                if i.engaged { "ENGAGED" } else { "idle" },
             ),
             None => "(waiting for IMU frames)".into(),
         };
@@ -493,6 +503,17 @@ impl App {
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
+            row![
+                text("engagement required (typing-safe)").width(Length::Fixed(280.0)),
+                button(text(if self.engagement_required {
+                    "ON"
+                } else {
+                    "OFF"
+                }))
+                .on_press(Message::ToggleEngagementRequired(!self.engagement_required))
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
             Space::with_height(Length::Fixed(8.0)),
             custom_rows,
         ]
@@ -626,6 +647,7 @@ fn pose_action_options() -> Vec<PoseAction> {
         PoseAction::ScrollUp,
         PoseAction::ScrollDown,
         PoseAction::Recenter,
+        PoseAction::EngagePointer,
     ]
 }
 

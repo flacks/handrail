@@ -57,6 +57,7 @@ pub struct ImuTelemetry {
     pub dx: i32,
     pub dy: i32,
     pub mouse_active: bool,
+    pub engaged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +97,7 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 b.set_dx(i.dx);
                 b.set_dy(i.dy);
                 b.set_active(i.mouse_active);
+                b.set_engaged(i.engaged);
                 set_f32_list(b.reborrow().init_orientation(4), &i.orientation);
                 set_f32_list(b.reborrow().init_gyroscope(3), &i.gyroscope);
                 set_f32_list(b.reborrow().init_accelerometer(3), &i.accelerometer);
@@ -179,6 +181,7 @@ fn fill_imu_config(mut b: schema::imu_config::Builder, c: &ImuConfig) {
 fn fill_gesture_config(mut b: schema::gesture_config::Builder, c: &GestureConfig) {
     b.set_pose_hold_ms(c.pose_hold_ms);
     b.set_safety_double_tap_disable(c.safety_double_tap_disable);
+    b.set_engagement_required(c.engagement_required);
     let mut bb = b.init_bindings();
     bb.set_fist(pose_action_str(c.bindings.fist));
     bb.set_fingers_spread(pose_action_str(c.bindings.fingers_spread));
@@ -203,6 +206,7 @@ fn pose_action_str(a: PoseAction) -> &'static str {
         PoseAction::ScrollUp => "scroll_up",
         PoseAction::ScrollDown => "scroll_down",
         PoseAction::Recenter => "recenter",
+        PoseAction::EngagePointer => "engage_pointer",
     }
 }
 
@@ -216,6 +220,7 @@ fn parse_pose_action(s: &str) -> PoseAction {
         "scroll_up" => PoseAction::ScrollUp,
         "scroll_down" => PoseAction::ScrollDown,
         "recenter" => PoseAction::Recenter,
+        "engage_pointer" => PoseAction::EngagePointer,
         _ => PoseAction::None,
     }
 }
@@ -235,6 +240,7 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 dx: b.get_dx(),
                 dy: b.get_dy(),
                 mouse_active: b.get_active(),
+                engaged: b.get_engaged(),
             })
         }
         Which::Pose(b) => {
@@ -336,6 +342,7 @@ fn read_gesture_config(b: schema::gesture_config::Reader<'_>) -> Result<GestureC
         pose_hold_ms: b.get_pose_hold_ms(),
         require_unlock: false,
         safety_double_tap_disable: b.get_safety_double_tap_disable(),
+        engagement_required: b.get_engagement_required(),
         bindings: PoseBindings {
             fist: parse_pose_action(bindings.get_fist()?.to_str()?),
             fingers_spread: parse_pose_action(bindings.get_fingers_spread()?.to_str()?),
@@ -413,6 +420,7 @@ mod tests {
             dx: 4,
             dy: -2,
             mouse_active: true,
+            engaged: true,
         });
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
@@ -427,6 +435,7 @@ mod tests {
                 assert_eq!(i.dx, 4);
                 assert_eq!(i.dy, -2);
                 assert!(i.mouse_active);
+                assert!(i.engaged);
                 assert_eq!(i.orientation, [1.0, 0.0, 0.0, 0.0]);
             }
             other => panic!("wrong variant: {:?}", other),
@@ -502,6 +511,7 @@ mod tests {
             pose_hold_ms: 80,
             require_unlock: false,
             safety_double_tap_disable: false,
+            engagement_required: true,
             bindings: PoseBindings {
                 fist: PoseAction::LeftButtonHold,
                 fingers_spread: PoseAction::MiddleClick,

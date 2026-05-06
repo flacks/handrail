@@ -137,9 +137,12 @@ impl ImuProcessor {
 
     /// Process one IMU frame. Returns (dx, dy) pixel deltas.
     pub fn process(&mut self, orientation: [f32; 4], gyroscope: [f32; 3]) -> (i32, i32) {
+        let xi = self.cfg.gyro_x_axis.index();
+        let yi = self.cfg.gyro_y_axis.index();
+
         if self.settle_counter > 0 {
             self.settle_counter -= 1;
-            self.update_bias(gyroscope[1], gyroscope[2]);
+            self.update_bias(gyroscope[xi], gyroscope[yi]);
             self.last_dx_pixels = 0;
             self.last_dy_pixels = 0;
             return (0, 0);
@@ -154,16 +157,29 @@ impl ImuProcessor {
             return (0, 0);
         }
 
-        // Recenter when arm is at rest for long enough — kills accumulated drift.
-        if mag < REST_GYRO_THRESHOLD {
+        // Rest detection — when the arm is genuinely still, output zero and
+        // re-anchor the quaternion reference. Without this gate the firmware's
+        // Madgwick fusion (especially when imu_calibrated:0) leaks slow yaw
+        // drift into the cursor as a stream of small non-zero deltas.
+        let is_resting = mag < REST_GYRO_THRESHOLD;
+        if is_resting {
             self.rest_counter = self.rest_counter.saturating_add(1);
             if self.rest_counter == REST_FRAMES_FOR_RECENTER {
                 tracing::debug!("Auto-recenter: arm at rest");
-                // Re-anchor quaternion-mode reference; bias-track in gyro mode.
                 self.last_yaw = None;
                 self.last_pitch = None;
             }
-            self.update_bias(gyroscope[1], gyroscope[2]);
+            self.update_bias(gyroscope[xi], gyroscope[yi]);
+            // Hard zero the cursor at rest — silently update the quaternion
+            // reference so we don't emit a jump when motion resumes.
+            if let PointingMode::Quaternion = self.cfg.pointing_mode {
+                let (yaw, pitch) = quat_to_yaw_pitch(orientation);
+                self.last_yaw = Some(yaw);
+                self.last_pitch = Some(pitch);
+            }
+            self.last_dx_pixels = 0;
+            self.last_dy_pixels = 0;
+            return (0, 0);
         } else {
             self.rest_counter = 0;
         }
@@ -410,6 +426,63 @@ mod tests {
         let mut p = settled_proc();
         let (dx, dy) = p.process(identity_quat(), [0.0, 0.0, 0.0]);
         assert_eq!((dx, dy), (0, 0));
+    }
+
+    #[test]
+    fn rest_gate_zeroes_quaternion_drift() {
+        // Reproduces the user's diagnostic: gyro is below rest threshold
+        // (typing-with-Myo-on-arm) but the quaternion fusion is slowly
+        // drifting. Without the rest gate this leaks small non-zero deltas
+        // into the cursor; with it, the cursor stays put.
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::Quaternion;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+        // Drifting quaternion: tiny yaw rotations frame-over-frame.
+        for i in 0..50 {
+            let theta = (i as f32) * 0.001; // 0.06°/frame yaw drift
+            let s = (theta * 0.5).sin();
+            let c = (theta * 0.5).cos();
+            let q = [c, 0.0, 0.0, s];
+            // Gyro reads ~zero (band is being held still; firmware drift).
+            let (dx, dy) = p.process(q, [0.0, 0.5, 0.5]);
+            assert_eq!(
+                (dx, dy),
+                (0, 0),
+                "rest gate failed at frame {i}: dx={dx} dy={dy}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_after_rest_does_not_jump() {
+        // After a rest period, the next active frame should produce a small
+        // delta tied to the *new* motion only — not a saturated jump.
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::Quaternion;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+        // Drift through rest for 30 frames.
+        for i in 0..30 {
+            let theta = (i as f32) * 0.01;
+            let s = (theta * 0.5).sin();
+            let c = (theta * 0.5).cos();
+            p.process([c, 0.0, 0.0, s], [0.0, 0.5, 0.5]);
+        }
+        // Now move actively — should produce only the *new* delta, not
+        // the accumulated drift.
+        let theta_active = 0.30_f32; // ~17°
+        let s = (theta_active * 0.5).sin();
+        let c = (theta_active * 0.5).cos();
+        let (dx, _) = p.process([c, 0.0, 0.0, s], [0.0, 50.0, 0.0]);
+        // Without the silent reference update the dx would correspond to
+        // ~17° in one frame (saturating to max_delta=80). With it, dx
+        // corresponds to (0.30 - 0.29) rad = 0.01 rad ≈ 0.57°/frame,
+        // tiny number of pixels at sensitivity=0.08.
+        assert!(
+            dx.abs() < 20,
+            "expected small dx after rest-resume, got {dx}"
+        );
     }
 
     #[test]

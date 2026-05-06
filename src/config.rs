@@ -228,6 +228,14 @@ pub struct GestureConfig {
     #[serde(default = "defaults::safety_double_tap_disable")]
     pub safety_double_tap_disable: bool,
 
+    /// When true (the default), cursor motion is suppressed unless a pose
+    /// bound to `PoseAction::EngagePointer` is currently held. This is the
+    /// "Myo on arm while typing" safety: typing-induced micro-motion never
+    /// makes it to the cursor; the user has to consciously engage. Set to
+    /// false for the classic free-running pointer.
+    #[serde(default = "defaults::engagement_required")]
+    pub engagement_required: bool,
+
     /// Pose → action mapping. Customizable so users can match their dominant
     /// gestures with the actions they use most.
     #[serde(default)]
@@ -240,6 +248,7 @@ impl Default for GestureConfig {
             pose_hold_ms: defaults::pose_hold_ms(),
             require_unlock: defaults::require_unlock(),
             safety_double_tap_disable: defaults::safety_double_tap_disable(),
+            engagement_required: defaults::engagement_required(),
             bindings: PoseBindings::default(),
         }
     }
@@ -298,8 +307,11 @@ impl PoseBindings {
         PoseAction::LeftButtonHold
     }
     fn default_fingers_spread() -> PoseAction {
-        // Spread = "release / show overview" — middle click suits it.
-        PoseAction::MiddleClick
+        // Spread is held naturally and is anatomically distinct from the
+        // resting-on-keyboard hand position, so it makes a good "engage"
+        // gate. Pairs with `GestureConfig.engagement_required` (default on)
+        // so the cursor doesn't drift while the user is typing.
+        PoseAction::EngagePointer
     }
     fn default_wave_in() -> PoseAction {
         PoseAction::ScrollUp
@@ -320,6 +332,11 @@ pub enum PoseAction {
     ScrollUp,
     ScrollDown,
     Recenter,
+    /// Held-pose pointer engagement: while this pose is held, the cursor
+    /// follows arm motion. While released, motion is suppressed. Pairs with
+    /// `GestureConfig.engagement_required` so users who type with the Myo on
+    /// their arm aren't fighting the cursor on every keystroke.
+    EngagePointer,
 }
 
 impl std::fmt::Display for PointingMode {
@@ -342,6 +359,7 @@ impl std::fmt::Display for PoseAction {
             PoseAction::ScrollUp => "scroll up",
             PoseAction::ScrollDown => "scroll down",
             PoseAction::Recenter => "recenter",
+            PoseAction::EngagePointer => "engage pointer",
         };
         f.write_str(s)
     }
@@ -425,6 +443,9 @@ mod defaults {
     }
     pub fn safety_double_tap_disable() -> bool {
         false
+    }
+    pub fn engagement_required() -> bool {
+        true
     }
     pub fn gyro_x_axis() -> super::GyroAxis {
         super::GyroAxis::Y

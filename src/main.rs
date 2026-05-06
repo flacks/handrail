@@ -280,8 +280,11 @@ async fn handle_ble_event(
             )
             .await;
 
-            let mouse_active = gesture_proc.lock().await.mouse_active();
-            let (dx, dy) = if mouse_active {
+            let (mouse_active, pointer_active, engaged) = {
+                let gp = gesture_proc.lock().await;
+                (gp.mouse_active(), gp.pointer_active(), gp.engaged())
+            };
+            let (dx, dy) = if pointer_active {
                 let (dx, dy) = imu_proc
                     .lock()
                     .await
@@ -291,6 +294,11 @@ async fn handle_ble_event(
                 }
                 (dx, dy)
             } else {
+                // Even when not actively pointing, advance the IMU's internal
+                // reference so the cursor doesn't jump on engage. The rest
+                // gate inside `process` zeros output when the arm is still;
+                // when engagement_required gates this off, the explicit
+                // Recenter on engage edge handles the same job.
                 (0, 0)
             };
 
@@ -304,6 +312,7 @@ async fn handle_ble_event(
                     dx,
                     dy,
                     mouse_active,
+                    engaged,
                 }));
             }
         }
