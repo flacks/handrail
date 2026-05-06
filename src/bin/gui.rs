@@ -1132,6 +1132,8 @@ fn calibration_view<'a>(
     let body: Element<_> = match stage {
         CalibrationStage::Rest { frames } => {
             let bias = imu.map(|i| i.bias_gyro).unwrap_or([0.0; 3]);
+            let gyro_raw = imu.map(|i| i.gyroscope).unwrap_or([0.0; 3]);
+            let accel_raw = imu.map(|i| i.accelerometer).unwrap_or([0.0; 3]);
             let mag = imu
                 .map(|i| {
                     let g = [
@@ -1142,7 +1144,12 @@ fn calibration_view<'a>(
                     (g[0].powi(2) + g[1].powi(2) + g[2].powi(2)).sqrt()
                 })
                 .unwrap_or(0.0);
-            let stillness = (1.0 - (mag / 60.0).min(1.0)).max(0.0);
+            let accel_mag =
+                (accel_raw[0].powi(2) + accel_raw[1].powi(2) + accel_raw[2].powi(2)).sqrt();
+            // Stillness scale: empty bar at |gyro| ≥ 200 deg/s, full bar at 0.
+            // Wider range than before to keep the bar legible even when
+            // the band is genuinely producing big readings.
+            let stillness = (1.0 - (mag / 200.0).min(1.0)).max(0.0);
             let bias_color = |v: f32| {
                 if v.abs() < 0.5 {
                     Color::from_rgb(0.4, 0.85, 0.4)
@@ -1152,40 +1159,76 @@ fn calibration_view<'a>(
                     Color::from_rgb(0.95, 0.55, 0.25)
                 }
             };
+            // Accel-magnitude check: at rest the band should read ~1.0 g
+            // (gravity). Anything wildly off means the byte / scale parse
+            // is wrong, not the gyro algorithm.
+            let accel_ok = (accel_mag - 1.0).abs() < 0.25;
+            let accel_label_color = if accel_ok {
+                Color::from_rgb(0.4, 0.85, 0.4)
+            } else {
+                Color::from_rgb(0.95, 0.55, 0.25)
+            };
             column![
                 text("Wear the band and hold your arm completely still.").size(20),
                 text(
-                    "The driver is estimating gyro bias. The bars below converge as the band warms up. When the driver detects you're at rest for ~2 seconds, we move on automatically."
+                    "The driver is estimating gyro bias. We auto-advance once it detects ~2s of rest."
                 )
                 .size(13),
                 Space::new().height(Length::Fixed(12.0)),
                 row![
                     text("|gyro| (still)").width(Length::Fixed(150.0)),
                     progress_bar(0.0..=1.0, stillness),
-                    text(format!("{mag:.1} °/s")).width(Length::Fixed(80.0)),
+                    text(format!("{mag:.1} °/s")).width(Length::Fixed(90.0)),
                 ]
                 .spacing(8),
                 Space::new().height(Length::Fixed(8.0)),
-                text("gyro bias estimate (deg/s)").size(14),
+                text("raw gyro per axis (deg/s) — should each be near zero at rest").size(13),
+                row![
+                    text("gx").width(Length::Fixed(40.0)),
+                    text(format!("{:>8.1}", gyro_raw[0])).width(Length::Fixed(90.0)),
+                    text("gy").width(Length::Fixed(40.0)),
+                    text(format!("{:>8.1}", gyro_raw[1])).width(Length::Fixed(90.0)),
+                    text("gz").width(Length::Fixed(40.0)),
+                    text(format!("{:>8.1}", gyro_raw[2])).width(Length::Fixed(90.0)),
+                ]
+                .spacing(8),
+                Space::new().height(Length::Fixed(8.0)),
+                text("gyro bias estimate (deg/s)").size(13),
                 row![
                     text("X").width(Length::Fixed(40.0)),
-                    text(format!("{:>6.2}", bias[0]))
+                    text(format!("{:>8.2}", bias[0]))
                         .style(move |_: &Theme| iced::widget::text::Style {
                             color: Some(bias_color(bias[0])),
                         })
-                        .width(Length::Fixed(80.0)),
+                        .width(Length::Fixed(90.0)),
                     text("Y").width(Length::Fixed(40.0)),
-                    text(format!("{:>6.2}", bias[1]))
+                    text(format!("{:>8.2}", bias[1]))
                         .style(move |_: &Theme| iced::widget::text::Style {
                             color: Some(bias_color(bias[1])),
                         })
-                        .width(Length::Fixed(80.0)),
+                        .width(Length::Fixed(90.0)),
                     text("Z").width(Length::Fixed(40.0)),
-                    text(format!("{:>6.2}", bias[2]))
+                    text(format!("{:>8.2}", bias[2]))
                         .style(move |_: &Theme| iced::widget::text::Style {
                             color: Some(bias_color(bias[2])),
                         })
-                        .width(Length::Fixed(80.0)),
+                        .width(Length::Fixed(90.0)),
+                ]
+                .spacing(8),
+                Space::new().height(Length::Fixed(8.0)),
+                row![
+                    text("|accel|").width(Length::Fixed(80.0)),
+                    text(format!("{:.3} g", accel_mag))
+                        .style(move |_: &Theme| iced::widget::text::Style {
+                            color: Some(accel_label_color),
+                        })
+                        .width(Length::Fixed(120.0)),
+                    text(if accel_ok {
+                        "✓ ≈1g (gravity) — IMU parse OK"
+                    } else {
+                        "⚠  not ≈1g — IMU byte order / scale is wrong; report this!"
+                    })
+                    .size(12),
                 ]
                 .spacing(8),
                 Space::new().height(Length::Fixed(8.0)),
