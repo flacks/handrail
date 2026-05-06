@@ -152,6 +152,7 @@
               "*.capnp" # capnp has no formatter; keep hand-aligned
               "transcript.md" # prettier mangles code blocks inside it
               "myo.json" # hardware-specific, not source
+              "vendor/**" # upstream files — keep byte-identical
             ];
           };
 
@@ -179,6 +180,7 @@
                   excludes = [
                     "transcript\\.md"
                     "myo\\.json"
+                    "^vendor/"
                   ];
                 };
                 trim-trailing-whitespace = {
@@ -186,6 +188,7 @@
                   excludes = [
                     "transcript\\.md"
                     "myo\\.json"
+                    "^vendor/"
                   ];
                 };
               };
