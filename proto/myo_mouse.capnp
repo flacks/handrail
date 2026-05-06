@@ -24,6 +24,8 @@ struct ImuFrame {
   dy            @5 :Int32;
   active        @6 :Bool;             # daemon's OperatingMode is Mouse
   engaged       @7 :Bool;             # engagement pose currently held
+  biasGyro      @8 :List(Float32);   # [bx, by, bz] deg/s — current bias estimate
+  atRest        @9 :Bool;             # rest gate is currently engaged
 }
 
 struct PoseEvent {

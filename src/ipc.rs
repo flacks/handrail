@@ -58,6 +58,10 @@ pub struct ImuTelemetry {
     pub dy: i32,
     pub mouse_active: bool,
     pub engaged: bool,
+    /// Current bias estimate the daemon's IMU pipeline has converged on.
+    pub bias_gyro: [f32; 3],
+    /// True while the daemon's rest gate is suppressing cursor motion.
+    pub at_rest: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,9 +102,11 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 b.set_dy(i.dy);
                 b.set_active(i.mouse_active);
                 b.set_engaged(i.engaged);
+                b.set_at_rest(i.at_rest);
                 set_f32_list(b.reborrow().init_orientation(4), &i.orientation);
                 set_f32_list(b.reborrow().init_gyroscope(3), &i.gyroscope);
                 set_f32_list(b.reborrow().init_accelerometer(3), &i.accelerometer);
+                set_f32_list(b.reborrow().init_bias_gyro(3), &i.bias_gyro);
             }
             Telemetry::Pose(p) => {
                 let mut b = root.reborrow().init_pose();
@@ -232,6 +238,14 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
     Ok(match reader.which()? {
         Which::Imu(b) => {
             let b = b?;
+            // bias_gyro and at_rest were appended to the schema later;
+            // use to_option() so older daemons that don't yet emit them
+            // round-trip cleanly with default values rather than erroring.
+            let bias_gyro = b
+                .get_bias_gyro()
+                .ok()
+                .and_then(|l| read_f32_array_3(l).ok())
+                .unwrap_or([0.0, 0.0, 0.0]);
             Telemetry::Imu(ImuTelemetry {
                 frame: b.get_frame(),
                 orientation: read_f32_array(b.get_orientation()?)?,
@@ -241,6 +255,8 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 dy: b.get_dy(),
                 mouse_active: b.get_active(),
                 engaged: b.get_engaged(),
+                bias_gyro,
+                at_rest: b.get_at_rest(),
             })
         }
         Which::Pose(b) => {
@@ -421,6 +437,8 @@ mod tests {
             dy: -2,
             mouse_active: true,
             engaged: true,
+            bias_gyro: [0.5, -0.25, 0.1],
+            at_rest: true,
         });
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
@@ -436,6 +454,9 @@ mod tests {
                 assert_eq!(i.dy, -2);
                 assert!(i.mouse_active);
                 assert!(i.engaged);
+                assert!(i.at_rest);
+                assert!((i.bias_gyro[0] - 0.5).abs() < 1e-5);
+                assert!((i.bias_gyro[1] - -0.25).abs() < 1e-5);
                 assert_eq!(i.orientation, [1.0, 0.0, 0.0, 0.0]);
             }
             other => panic!("wrong variant: {:?}", other),

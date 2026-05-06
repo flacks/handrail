@@ -284,22 +284,26 @@ async fn handle_ble_event(
                 let gp = gesture_proc.lock().await;
                 (gp.mouse_active(), gp.pointer_active(), gp.engaged())
             };
-            let (dx, dy) = if pointer_active {
-                let (dx, dy) = imu_proc
-                    .lock()
-                    .await
-                    .process(imu.orientation, imu.gyroscope);
+            let (dx, dy, bias_gyro, at_rest) = if pointer_active {
+                let mut ip = imu_proc.lock().await;
+                let (dx, dy) = ip.process(imu.orientation, imu.gyroscope);
+                let bias = ip.bias();
+                let at_rest = ip.is_at_rest();
+                drop(ip);
                 if let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
                     error!("Failed to move cursor: {e:#}");
                 }
-                (dx, dy)
+                (dx, dy, bias, at_rest)
             } else {
                 // Even when not actively pointing, advance the IMU's internal
-                // reference so the cursor doesn't jump on engage. The rest
-                // gate inside `process` zeros output when the arm is still;
-                // when engagement_required gates this off, the explicit
-                // Recenter on engage edge handles the same job.
-                (0, 0)
+                // bias estimate so calibration converges in Disabled mode too
+                // — that's the whole point of the Calibrate flow: the user
+                // sits in Disabled, watches the bars stabilize, then engages.
+                let mut ip = imu_proc.lock().await;
+                ip.process(imu.orientation, imu.gyroscope);
+                let bias = ip.bias();
+                let at_rest = ip.is_at_rest();
+                (0, 0, bias, at_rest)
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
@@ -313,6 +317,8 @@ async fn handle_ble_event(
                     dy,
                     mouse_active,
                     engaged,
+                    bias_gyro,
+                    at_rest,
                 }));
             }
         }

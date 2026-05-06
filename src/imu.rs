@@ -160,6 +160,18 @@ impl ImuProcessor {
         (self.last_dx_pixels, self.last_dy_pixels)
     }
 
+    /// Current gyro-bias estimate (deg/s) on each axis. Surfaced through
+    /// telemetry so the calibration UI can show convergence visually.
+    pub fn bias(&self) -> [f32; 3] {
+        self.bias
+    }
+
+    /// True while the rest gate is engaged. Surfaced through telemetry so
+    /// the calibration UI can show "AT REST" without guessing.
+    pub fn is_at_rest(&self) -> bool {
+        self.at_rest
+    }
+
     /// Process one IMU frame. Returns (dx, dy) pixel deltas.
     pub fn process(&mut self, orientation: [f32; 4], gyroscope: [f32; 3]) -> (i32, i32) {
         // Bias-correct first; rest detection and downstream output all use

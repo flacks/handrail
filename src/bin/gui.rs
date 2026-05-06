@@ -12,10 +12,13 @@ use iced::widget::{
 };
 use iced::{
     Color, Element, Length, Subscription, Task, Theme,
-    futures::SinkExt,
+    futures::{SinkExt, stream::BoxStream},
     keyboard::{self, Key, key::Named},
     stream,
-    widget::{focus_next, focus_previous, text_input::Id as InputId},
+    widget::{
+        Id as WidgetId,
+        operation::{focus_next, focus_previous},
+    },
 };
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -30,10 +33,14 @@ use config::{
 use ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
 
 pub fn main() -> iced::Result {
-    iced::application("myo-mouse calibration", App::update, App::view)
+    fn dark_theme(_: &App) -> Theme {
+        Theme::Dark
+    }
+    iced::application(App::new, App::update, App::view)
+        .title("myo-mouse calibration")
         .subscription(App::subscription)
-        .theme(|_| Theme::Dark)
-        .run_with(App::new)
+        .theme(dark_theme)
+        .run()
 }
 
 #[derive(Debug, Clone)]
@@ -123,8 +130,8 @@ struct App {
 }
 
 // IDs let `focus_next` / `focus_previous` cycle Tab between text inputs.
-static NEW_HEX_ID: LazyLock<InputId> = LazyLock::new(|| InputId::new("new-hex"));
-static NEW_NAME_ID: LazyLock<InputId> = LazyLock::new(|| InputId::new("new-name"));
+static NEW_HEX_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("new-hex"));
+static NEW_NAME_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("new-name"));
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -514,7 +521,7 @@ impl App {
             .spacing(8)
             .into()
         } else {
-            Space::with_height(Length::Fixed(0.0)).into()
+            Space::new().height(Length::Fixed(0.0)).into()
         };
 
         let imu_sliders = column![primary_slider, advanced_button, advanced_block].spacing(8);
@@ -526,14 +533,18 @@ impl App {
                 row![
                     text("cursor X ←").width(Length::Fixed(120.0)),
                     pick_list(axes.clone(), Some(self.imu.gyro_x_axis), Message::GyroXAxis),
-                    checkbox("invert", self.imu.gyro_invert_x).on_toggle(Message::ToggleInvertX),
+                    checkbox(self.imu.gyro_invert_x)
+                        .label("invert")
+                        .on_toggle(Message::ToggleInvertX),
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
                 row![
                     text("cursor Y ←").width(Length::Fixed(120.0)),
                     pick_list(axes, Some(self.imu.gyro_y_axis), Message::GyroYAxis),
-                    checkbox("invert", self.imu.gyro_invert_y).on_toggle(Message::ToggleInvertY),
+                    checkbox(self.imu.gyro_invert_y)
+                        .label("invert")
+                        .on_toggle(Message::ToggleInvertY),
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
@@ -541,7 +552,7 @@ impl App {
             .spacing(4)
             .into()
         } else {
-            Space::with_height(Length::Fixed(0.0)).into()
+            Space::new().height(Length::Fixed(0.0)).into()
         };
 
         let mut custom_rows =
@@ -609,7 +620,7 @@ impl App {
             .padding(8)
             .into()
         } else {
-            Space::with_height(Length::Fixed(0.0)).into()
+            Space::new().height(Length::Fixed(0.0)).into()
         };
 
         let bindings = column![
@@ -646,7 +657,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
-            Space::with_height(Length::Fixed(8.0)),
+            Space::new().height(Length::Fixed(8.0)),
             custom_rows,
         ]
         .spacing(6);
@@ -674,7 +685,7 @@ impl App {
             container(gyro_axis_row).padding(12),
             container(bindings).padding(12),
             container(buttons).padding(12),
-            Space::with_height(Length::Fixed(8.0)),
+            Space::new().height(Length::Fixed(8.0)),
             container(shortcuts_help).padding(8),
             container(text(format!("socket: {}", self.socket_path.display())).size(11)).padding(8),
         ]
@@ -684,44 +695,33 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let path = self.socket_path.clone();
-        let ipc = Subscription::run_with_id(
-            "ipc",
-            stream::channel(64, move |mut output| async move {
-                loop {
-                    match UnixStream::connect(&path).await {
-                        Ok(stream) => {
-                            let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(32);
-                            let _ = output.send(Message::IpcReady(cmd_tx)).await;
+        // iced 0.14's `Subscription::run_with` requires a function pointer
+        // (not a closure that captures), so we hand the socket path through
+        // a `SocketPathKey` and use the free `ipc_stream` fn as the builder.
+        // The return type is boxed so the fn signature matches as a regular
+        // function pointer rather than a unique `impl Stream` per call.
+        let ipc = Subscription::run_with(SocketPathKey(self.socket_path.clone()), ipc_stream);
 
-                            run_ipc_pump(stream, &mut output, cmd_rx).await;
-
-                            let _ = output.send(Message::IpcDropped).await;
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        }
-                    }
-                }
-            }),
-        );
-
-        // Tab cycles through text inputs; Shift+Tab reverses. The Ctrl+letter
-        // shortcuts mirror the TUI key map and never collide with text-input
-        // typing because they require the Ctrl modifier.
-        let keys = keyboard::on_key_press(|key, mods| match (key.as_ref(), mods) {
-            (Key::Named(Named::Tab), m) if m.shift() => Some(Message::FocusPrevious),
-            (Key::Named(Named::Tab), _) => Some(Message::FocusNext),
-            (Key::Character(c), m) if m.control() => match c {
-                "m" => Some(Message::SetMode(OperatingMode::Mouse)),
-                "d" => Some(Message::SetMode(OperatingMode::Disabled)),
-                "r" => Some(Message::Recenter),
-                "s" => Some(Message::SaveConfig),
-                "v" => Some(Message::VibrateShort),
-                "e" => Some(Message::CycleEngagement),
-                "p" => Some(Message::CyclePointingMode),
-                "a" => Some(Message::ToggleAdvanced),
-                "0" => Some(Message::ResetDefaults),
+        // Tab cycles between text inputs; Shift+Tab reverses. Ctrl+letter
+        // shortcuts mirror the TUI key map. iced 0.14 replaced the per-key
+        // helper with `keyboard::listen() -> Subscription<keyboard::Event>`,
+        // so we filter_map down to our Messages.
+        let keys = keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed { key, modifiers, .. } => match (key.as_ref(), modifiers) {
+                (Key::Named(Named::Tab), m) if m.shift() => Some(Message::FocusPrevious),
+                (Key::Named(Named::Tab), _) => Some(Message::FocusNext),
+                (Key::Character(c), m) if m.control() => match c {
+                    "m" => Some(Message::SetMode(OperatingMode::Mouse)),
+                    "d" => Some(Message::SetMode(OperatingMode::Disabled)),
+                    "r" => Some(Message::Recenter),
+                    "s" => Some(Message::SaveConfig),
+                    "v" => Some(Message::VibrateShort),
+                    "e" => Some(Message::CycleEngagement),
+                    "p" => Some(Message::CyclePointingMode),
+                    "a" => Some(Message::ToggleAdvanced),
+                    "0" => Some(Message::ResetDefaults),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
@@ -729,6 +729,37 @@ impl App {
 
         Subscription::batch([ipc, keys])
     }
+}
+
+/// Hashable key for the IPC subscription so iced de-duplicates by socket path.
+#[derive(Hash)]
+struct SocketPathKey(PathBuf);
+
+/// Reconnecting IPC stream. Sends Message::IpcReady on connection, fans
+/// out Message::Telemetry per frame, sends Message::IpcDropped on
+/// disconnect, then retries.
+fn ipc_stream(key: &SocketPathKey) -> BoxStream<'static, Message> {
+    use iced::futures::StreamExt as _;
+    let path = key.0.clone();
+    let s = stream::channel(
+        64,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            loop {
+                match UnixStream::connect(&path).await {
+                    Ok(stream) => {
+                        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(32);
+                        let _ = output.send(Message::IpcReady(cmd_tx)).await;
+                        run_ipc_pump(stream, &mut output, cmd_rx).await;
+                        let _ = output.send(Message::IpcDropped).await;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        },
+    );
+    s.boxed()
 }
 
 async fn run_ipc_pump(
