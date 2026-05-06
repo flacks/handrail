@@ -133,15 +133,15 @@ impl GestureProcessor {
     pub fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
 
-        if let Some(hold) = &mut self.current_hold {
-            if !hold.fired {
-                let elapsed = hold.started_at.elapsed();
-                let threshold = Duration::from_millis(self.cfg.pose_hold_ms);
-                if elapsed >= threshold {
-                    hold.fired = true;
-                    let pose = hold.pose;
-                    actions.extend(self.fire_pose_action(pose));
-                }
+        if let Some(hold) = &mut self.current_hold
+            && !hold.fired
+        {
+            let elapsed = hold.started_at.elapsed();
+            let threshold = Duration::from_millis(self.cfg.pose_hold_ms);
+            if elapsed >= threshold {
+                hold.fired = true;
+                let pose = hold.pose;
+                actions.extend(self.fire_pose_action(pose));
             }
         }
 
@@ -152,10 +152,10 @@ impl GestureProcessor {
         let mut actions = Vec::new();
 
         // Release any held button if we're transitioning to a different pose.
-        if let Some(hold) = &self.current_hold {
-            if hold.pose != pose {
-                actions.extend(self.release_all_buttons());
-            }
+        if let Some(hold) = &self.current_hold
+            && hold.pose != pose
+        {
+            actions.extend(self.release_all_buttons());
         }
 
         if self.current_hold.as_ref().map(|h| h.pose) != Some(pose) {

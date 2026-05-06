@@ -33,20 +33,15 @@ pub struct Config {
 }
 
 /// How to convert IMU samples into cursor deltas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PointingMode {
     /// Laser-pointer style — uses the Myo's fused orientation quaternion to
     /// compute yaw/pitch deltas. More natural; survives drift better.
+    #[default]
     Quaternion,
     /// Direct gyroscope mapping — kept as fallback for uncalibrated bands.
     Gyro,
-}
-
-impl Default for PointingMode {
-    fn default() -> Self {
-        PointingMode::Quaternion
-    }
 }
 
 /// Top-level operating mode of the daemon.
@@ -58,17 +53,12 @@ impl Default for PointingMode {
 ///
 /// New modes can be added later (Scroll, Volume, Workspace) without breaking
 /// the IPC schema — just extend this enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OperatingMode {
+    #[default]
     Disabled,
     Mouse,
-}
-
-impl Default for OperatingMode {
-    fn default() -> Self {
-        OperatingMode::Disabled
-    }
 }
 
 impl OperatingMode {
@@ -99,18 +89,13 @@ impl std::fmt::Display for OperatingMode {
 
 /// Which raw IMU axis drives a cursor axis. Used in `pointing_mode = "gyro"`.
 /// Quaternion mode is canonical (yaw → X, pitch → Y) and ignores these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GyroAxis {
     X,
+    #[default]
     Y,
     Z,
-}
-
-impl Default for GyroAxis {
-    fn default() -> Self {
-        GyroAxis::Y
-    }
 }
 
 impl GyroAxis {
@@ -385,12 +370,11 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let serialized = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create config dir: {}", parent.display())
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create config dir: {}", parent.display()))?;
         }
         std::fs::write(path, serialized)
             .with_context(|| format!("Failed to write config file: {}", path.display()))?;

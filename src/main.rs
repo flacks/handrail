@@ -22,12 +22,21 @@ mod myo_mouse_capnp {
 }
 
 mod ble;
+// The following modules are also exported via lib.rs for consumption by the
+// GUI/TUI client bins. The daemon only uses a subset, so allow dead_code on
+// the bin's duplicated copies (the lib analysis still flags real dead code).
+#[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
 mod filters;
+#[allow(dead_code)]
 mod gestures;
+#[allow(dead_code)]
 mod imu;
 mod input;
+#[allow(dead_code)]
 mod ipc;
+#[allow(dead_code)]
 mod protocol;
 
 use anyhow::{Context, Result};
@@ -286,7 +295,7 @@ async fn handle_ble_event(
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
-            if *imu_frame_count % 2 == 0 {
+            if (*imu_frame_count).is_multiple_of(2) {
                 let _ = telemetry_tx.send(Telemetry::Imu(ImuTelemetry {
                     frame: *imu_frame_count,
                     orientation: imu.orientation,

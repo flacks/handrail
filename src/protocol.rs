@@ -73,13 +73,13 @@ pub fn char_emg_data_3() -> Uuid {
 /// its custom services so any generic BLE tool can read battery level.
 /// 16-bit UUID 0x180F → 0000180f-0000-1000-8000-00805f9b34fb (full form).
 pub fn svc_battery() -> Uuid {
-    Uuid::from_u128(0x0000_180f_0000_1000_8000_00805f9b34fb)
+    Uuid::from_u128(0x0000_180f_0000_1000_8000_0080_5f9b_34fb)
 }
 
 /// Standard Battery Level characteristic — reads as a single uint8 (0..=100).
 /// Notifications fire when the band updates its estimate (~minutes apart).
 pub fn char_battery_level() -> Uuid {
-    Uuid::from_u128(0x0000_2a19_0000_1000_8000_00805f9b34fb)
+    Uuid::from_u128(0x0000_2a19_0000_1000_8000_0080_5f9b_34fb)
 }
 
 /// The advertisement/info UUID used to identify a Myo during scanning.
@@ -223,10 +223,9 @@ impl Pose {
     }
 }
 
-impl TryFrom<u16> for Pose {
-    type Error = std::convert::Infallible;
-    fn try_from(v: u16) -> Result<Self, Self::Error> {
-        Ok(Pose::from_raw(v))
+impl From<u16> for Pose {
+    fn from(v: u16) -> Self {
+        Pose::from_raw(v)
     }
 }
 

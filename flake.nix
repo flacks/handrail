@@ -79,7 +79,14 @@
 
           guiLibPath = pkgs.lib.makeLibraryPath guiRuntimeLibs;
 
-          src = craneLib.cleanCargoSource ./.;
+          # craneLib.cleanCargoSource keeps only Rust/Cargo files; we also
+          # need the capnp schema(s) under proto/ since build.rs invokes
+          # capnpc on them at compile time.
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: (lib.hasSuffix ".capnp" path) || (craneLib.filterCargoSources path type);
+            name = "source";
+          };
 
           commonArgs = {
             inherit src nativeBuildInputs buildInputs;
@@ -132,6 +139,10 @@
               rustfmt = {
                 enable = true;
                 package = rustToolchain;
+                # Edition pinned to match Cargo.toml. cargo fmt reads the
+                # package edition; treefmt's standalone rustfmt does not, so
+                # they must be told the same value or import sort diverges.
+                edition = "2024";
               };
               nixfmt.enable = true; # the modern nixfmt (rfc-style)
               taplo.enable = true; # TOML formatter for Cargo.toml etc.
@@ -152,7 +163,6 @@
               "*.capnp" # capnp has no formatter; keep hand-aligned
               "transcript.md" # prettier mangles code blocks inside it
               "myo.json" # hardware-specific, not source
-              "vendor/**" # upstream files — keep byte-identical
             ];
           };
 
@@ -180,7 +190,7 @@
                   excludes = [
                     "transcript\\.md"
                     "myo\\.json"
-                    "^vendor/"
+                    "vendor/.*" # vendored upstream sources — keep verbatim
                   ];
                 };
                 trim-trailing-whitespace = {
@@ -188,7 +198,7 @@
                   excludes = [
                     "transcript\\.md"
                     "myo\\.json"
-                    "^vendor/"
+                    "vendor/.*" # vendored upstream sources — keep verbatim
                   ];
                 };
               };

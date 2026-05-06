@@ -304,13 +304,12 @@ async fn find_myo(adapter: &Adapter) -> Result<Address> {
         tokio::select! {
             Some(event) = discover.next() => {
                 use bluer::AdapterEvent;
-                if let AdapterEvent::DeviceAdded(addr) = event {
-                    if let Ok(device) = adapter.device(addr) {
-                        if is_myo(&device, &target_uuid).await {
-                            info!("Found Myo at {addr}");
-                            return Ok(addr);
-                        }
-                    }
+                if let AdapterEvent::DeviceAdded(addr) = event
+                    && let Ok(device) = adapter.device(addr)
+                    && is_myo(&device, &target_uuid).await
+                {
+                    info!("Found Myo at {addr}");
+                    return Ok(addr);
                 }
             }
             _ = &mut timeout => {
