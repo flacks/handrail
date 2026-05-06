@@ -3,7 +3,7 @@
 /// All UUIDs are 128-bit using the Myo base UUID:
 ///   d506XXXX-a904-deb9-4748-2c7f4a124842
 /// where XXXX is the 16-bit short UUID substituted at bytes 13–14.
-use byteorder::{BigEndian, ReadBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
 use std::io::Cursor;
 use thiserror::Error;
 use uuid::Uuid;
@@ -126,6 +126,16 @@ pub struct ImuData {
 }
 
 /// Parse a 20-byte IMU notification payload.
+///
+/// Wire format is **little-endian** despite myohw.h's "all values are
+/// big-endian" comment at the top of the data-structures section. That
+/// comment refers to the UUID byte sequence (network order); the actual
+/// IMU/EMG packet structs are sent as raw little-endian int16s by the
+/// Myo's ARM Cortex-M firmware. Every working community Myo library
+/// (myo.js, pymyo, etc.) confirms LE for these. Parsing as BE was the
+/// root cause of "wild gyro values when stationary" — wire bytes for a
+/// genuinely-still 5 deg/s reading came in as [0x50, 0x00] and our BE
+/// parser turned that into 0x5000 = 1280 deg/s.
 pub fn parse_imu(data: &[u8]) -> Result<ImuData, ParseError> {
     if data.len() < 20 {
         return Err(ParseError::TooShort {
@@ -135,18 +145,18 @@ pub fn parse_imu(data: &[u8]) -> Result<ImuData, ParseError> {
     }
     let mut cur = Cursor::new(data);
 
-    let w = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
-    let x = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
-    let y = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
-    let z = cur.read_i16::<BigEndian>()? as f32 / ORIENTATION_SCALE;
+    let w = cur.read_i16::<LittleEndian>()? as f32 / ORIENTATION_SCALE;
+    let x = cur.read_i16::<LittleEndian>()? as f32 / ORIENTATION_SCALE;
+    let y = cur.read_i16::<LittleEndian>()? as f32 / ORIENTATION_SCALE;
+    let z = cur.read_i16::<LittleEndian>()? as f32 / ORIENTATION_SCALE;
 
-    let ax = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
-    let ay = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
-    let az = cur.read_i16::<BigEndian>()? as f32 / ACCELEROMETER_SCALE;
+    let ax = cur.read_i16::<LittleEndian>()? as f32 / ACCELEROMETER_SCALE;
+    let ay = cur.read_i16::<LittleEndian>()? as f32 / ACCELEROMETER_SCALE;
+    let az = cur.read_i16::<LittleEndian>()? as f32 / ACCELEROMETER_SCALE;
 
-    let gx = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
-    let gy = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
-    let gz = cur.read_i16::<BigEndian>()? as f32 / GYROSCOPE_SCALE;
+    let gx = cur.read_i16::<LittleEndian>()? as f32 / GYROSCOPE_SCALE;
+    let gy = cur.read_i16::<LittleEndian>()? as f32 / GYROSCOPE_SCALE;
+    let gz = cur.read_i16::<LittleEndian>()? as f32 / GYROSCOPE_SCALE;
 
     Ok(ImuData {
         orientation: [w, x, y, z],
@@ -300,7 +310,13 @@ pub fn parse_classifier_event(data: &[u8]) -> Result<ClassifierEvent, ParseError
         }
         0x02 => Ok(ClassifierEvent::ArmUnsynced),
         0x03 => {
-            let pose_raw = u16::from_be_bytes([data[1], data[2]]);
+            // Same little-endian wire format as the IMU packets — see
+            // parse_imu's comment. With BE parsing, the user's natural
+            // fingers-spread gesture (firmware code 0x0004, wire bytes
+            // [0x04, 0x00]) was being read back as 0x0400 (Custom),
+            // which is why the default fingers_spread binding never
+            // fired and engagement stayed off.
+            let pose_raw = u16::from_le_bytes([data[1], data[2]]);
             // Pose::from_raw never errors — unknown codes become Custom(v).
             Ok(ClassifierEvent::Pose(Pose::from_raw(pose_raw)))
         }
@@ -422,23 +438,48 @@ mod tests {
 
     #[test]
     fn test_parse_imu_known_bytes() {
-        // Construct 20 bytes: all zeros except gyro Y = 160 (raw big-endian)
-        // Raw: 10 * 16 = 160 raw units → 10.0 deg/s
+        // 20 bytes, all zero except gyro[1] = 160 raw (= 10 deg/s) in
+        // little-endian. Gyro starts at byte 14; gyro[1] occupies 16–17.
+        // 160 = 0x00A0 → little-endian wire [0xA0, 0x00].
         let mut data = vec![0u8; 20];
-        // gyroscope starts at byte 14 (after 4×2 orientation + 3×2 accel = 14 bytes)
-        // gyro[1] = Y at bytes 16–17
-        data[16] = 0x00;
-        data[17] = 0xa0; // 160 big-endian → 10.0 deg/s
+        data[16] = 0xa0;
+        data[17] = 0x00;
         let imu = parse_imu(&data).unwrap();
         assert!((imu.gyroscope[1] - 10.0).abs() < 0.001);
     }
 
     #[test]
+    fn test_parse_imu_accel_at_rest_reads_one_g() {
+        // Sanity check that drove the LE switch: at rest the band reads
+        // ~1 g of gravity on whichever axis is "down". Encode 2048 raw
+        // (= 1.0 g) on accel[2] in little-endian: [0x00, 0x08].
+        let mut data = vec![0u8; 20];
+        data[12] = 0x00;
+        data[13] = 0x08;
+        let imu = parse_imu(&data).unwrap();
+        let mag = (imu.accelerometer[0].powi(2)
+            + imu.accelerometer[1].powi(2)
+            + imu.accelerometer[2].powi(2))
+        .sqrt();
+        assert!((mag - 1.0).abs() < 1e-3, "expected |accel|≈1g, got {mag}");
+    }
+
+    #[test]
     fn test_parse_classifier_pose_fist() {
-        // type=0x03 (pose), pose=0x0001 (fist)
-        let data = vec![0x03, 0x00, 0x01];
+        // type=0x03 (pose), pose=0x0001 (Fist) in little-endian wire bytes.
+        let data = vec![0x03, 0x01, 0x00];
         let evt = parse_classifier_event(&data).unwrap();
         assert!(matches!(evt, ClassifierEvent::Pose(Pose::Fist)));
+    }
+
+    #[test]
+    fn test_parse_classifier_pose_fingers_spread() {
+        // The user's actual gesture. Wire bytes [0x04, 0x00] should now
+        // parse to FingersSpread (0x0004) rather than Custom(0x0400),
+        // which is what was breaking engagement.
+        let data = vec![0x03, 0x04, 0x00];
+        let evt = parse_classifier_event(&data).unwrap();
+        assert!(matches!(evt, ClassifierEvent::Pose(Pose::FingersSpread)));
     }
 
     #[test]
