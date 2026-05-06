@@ -9,6 +9,7 @@
 ///   d       OperatingMode → Disabled (kill switch)
 ///   m       OperatingMode → Mouse
 ///   r       recenter
+///   R       reset config to defaults
 ///   s       save config
 ///   v       vibrate the band (short)
 ///   e       toggle engagement-required (typing-safe gating)
@@ -277,6 +278,16 @@ async fn handle_key(
             };
             push_imu(state, cmd_tx).await;
             state.flash(format!("pointing = {:?}", state.imu.pointing_mode));
+        }
+        // Reset config to defaults (capital R; lowercase r is recenter).
+        (KeyCode::Char('R'), _) => {
+            state.imu = ImuConfig::default();
+            state.bindings = PoseBindings::default();
+            state.safety_double_tap_disable = false;
+            state.engagement_required = true;
+            push_imu(state, cmd_tx).await;
+            push_gesture(state, cmd_tx).await;
+            state.flash("reset to defaults");
         }
         // Toggle engagement-required (typing-safe gating).
         (KeyCode::Char('e'), _) => {
@@ -588,7 +599,7 @@ fn draw_help(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     } else {
         vec![
             Line::from(
-                "[m] mouse  [d] disable  [r] recenter  [s] save  [v] vibrate  [p] pointing  [q] quit",
+                "[m] mouse  [d] disable  [r] recenter  [R] reset defaults  [s] save  [v] vibrate  [p] pointing  [q] quit",
             ),
             Line::from(
                 "[x] cycle gyro X  [y] cycle gyro Y  [i/I] invert X/Y  [e] toggle engagement  [a] add custom pose binding",

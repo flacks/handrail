@@ -318,7 +318,16 @@ async fn handle_ble_event(
         }
 
         ble::MyoEvent::Classifier(evt) => {
-            info!("Classifier event: {:?}", evt);
+            // Format poses with their hex literal (e.g. pose_0x0400) so the
+            // daemon log uses the same wire format the user types in the
+            // binding editor — rust's default Debug for Pose::Custom(v)
+            // prints decimal, which is unhelpful when the user is staring
+            // at hex values in the GUI.
+            let evt_str = match &evt {
+                protocol::ClassifierEvent::Pose(p) => format!("Pose({})", p.default_name()),
+                other => format!("{:?}", other),
+            };
+            info!("Classifier event: {}", evt_str);
             if matches!(evt, protocol::ClassifierEvent::ArmSynced { .. }) {
                 info!("Arm synced — resetting IMU (500ms settle)");
                 imu_proc.lock().await.reset();

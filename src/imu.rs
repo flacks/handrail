@@ -33,8 +33,27 @@ const NOMINAL_DT: f32 = 1.0 / 50.0;
 /// Number of consecutive low-motion frames required to consider the arm
 /// "at rest" for recenter purposes. ~600 ms.
 const REST_FRAMES_FOR_RECENTER: u32 = 30;
-/// Max |gyro| (deg/s) considered "still" for recenter.
-const REST_GYRO_THRESHOLD: f32 = 12.0;
+/// |gyro| below this (deg/s) is treated as "still" — output is gated to zero,
+/// quaternion reference re-anchored, and gyro bias is updated aggressively.
+/// Raised from 12 → 25 to absorb typing-induced micro-motion and slow drift
+/// from the firmware's uncalibrated Madgwick fusion.
+const REST_ENTER_THRESHOLD: f32 = 25.0;
+/// Hysteresis: once at rest, require >35 deg/s to leave. Prevents the gate
+/// from "flapping" at the boundary — without hysteresis a barely-moving arm
+/// would flicker between rest and active, producing visible cursor stutter.
+const REST_EXIT_THRESHOLD: f32 = 35.0;
+/// |gyro| below this is "almost still" — bias is tracked here too, but the
+/// rest gate doesn't trigger. This catches the slow-typing case where motion
+/// is too high for full-rest gating but bias should still stabilize.
+const BIAS_TRACK_THRESHOLD: f32 = 50.0;
+/// Bias-tracking convergence rate when actively tracking. The previous 0.02
+/// converged in ~50 frames (1s); 0.05 converges in ~20 frames (0.4s) for a
+/// faster auto-recalibration on warm-up.
+const BIAS_ALPHA_REST: f32 = 0.05;
+/// Slower rate for "almost still" tracking — we still want bias to converge
+/// during slow typing motion, but more conservatively to avoid pulling
+/// in real motion.
+const BIAS_ALPHA_LOW_MOTION: f32 = 0.005;
 
 /// What the Myo armband orientation tells us about how the band is worn.
 /// This is communicated via the ArmSynced classifier event.
@@ -78,9 +97,15 @@ pub struct ImuProcessor {
     settle_counter: u32,
 
     // Gyro-mode state -------------------------------------------------------
-    /// Slow-drifting bias estimate (deg/s) on the two relevant gyro axes.
-    bias_x: f32,
-    bias_y: f32,
+    /// Slow-drifting bias estimate (deg/s) on all three gyro axes. Tracking
+    /// all three keeps the estimate valid across runtime axis remaps and
+    /// during arm orientations that put the "primary" pointing axes near
+    /// gravity (which biases differently from the resting band frame).
+    bias: [f32; 3],
+    /// Hysteresis state for the rest gate. True when the arm is currently
+    /// classified as still; flips false only once |gyro| exceeds the higher
+    /// EXIT threshold.
+    at_rest: bool,
 
     // Quaternion-mode state -------------------------------------------------
     /// Last frame's yaw/pitch (radians) — used to compute deltas. `None`
@@ -107,8 +132,8 @@ impl ImuProcessor {
             cfg,
             arm: ArmOrientation::default(),
             settle_counter: SETTLE_FRAMES,
-            bias_x: 0.0,
-            bias_y: 0.0,
+            bias: [0.0; 3],
+            at_rest: false,
             last_yaw: None,
             last_pitch: None,
             rest_counter: 0,
@@ -137,39 +162,62 @@ impl ImuProcessor {
 
     /// Process one IMU frame. Returns (dx, dy) pixel deltas.
     pub fn process(&mut self, orientation: [f32; 4], gyroscope: [f32; 3]) -> (i32, i32) {
-        let xi = self.cfg.gyro_x_axis.index();
-        let yi = self.cfg.gyro_y_axis.index();
+        // Bias-correct first; rest detection and downstream output all use
+        // the corrected magnitude so a stuck-on bias can't masquerade as
+        // motion forever.
+        let corrected = [
+            gyroscope[0] - self.bias[0],
+            gyroscope[1] - self.bias[1],
+            gyroscope[2] - self.bias[2],
+        ];
 
         if self.settle_counter > 0 {
             self.settle_counter -= 1;
-            self.update_bias(gyroscope[xi], gyroscope[yi]);
+            self.track_bias_aggressive(gyroscope);
             self.last_dx_pixels = 0;
             self.last_dy_pixels = 0;
             return (0, 0);
         }
 
-        // Spike rejection — same magnitude guard for both modes.
-        let mag = (gyroscope[0].powi(2) + gyroscope[1].powi(2) + gyroscope[2].powi(2)).sqrt();
-        if mag > SPIKE_THRESHOLD {
-            tracing::debug!("Spike rejected: |gyro|={mag:.0} deg/s");
+        // Spike rejection on the *raw* magnitude — bias correction can't
+        // remove a transient like a sync gesture or BLE retransmit.
+        let raw_mag = (gyroscope[0].powi(2) + gyroscope[1].powi(2) + gyroscope[2].powi(2)).sqrt();
+        if raw_mag > SPIKE_THRESHOLD {
+            tracing::debug!("Spike rejected: |gyro|={raw_mag:.0} deg/s");
             self.last_dx_pixels = 0;
             self.last_dy_pixels = 0;
             return (0, 0);
         }
 
-        // Rest detection — when the arm is genuinely still, output zero and
-        // re-anchor the quaternion reference. Without this gate the firmware's
-        // Madgwick fusion (especially when imu_calibrated:0) leaks slow yaw
-        // drift into the cursor as a stream of small non-zero deltas.
-        let is_resting = mag < REST_GYRO_THRESHOLD;
-        if is_resting {
+        let mag = (corrected[0].powi(2) + corrected[1].powi(2) + corrected[2].powi(2)).sqrt();
+
+        // Rest detection with hysteresis. Once the band is at rest, only a
+        // sustained motion >EXIT threshold pulls us out — without this the
+        // gate flapped at the boundary and the user saw stutter.
+        let was_at_rest = self.at_rest;
+        self.at_rest = if was_at_rest {
+            mag < REST_EXIT_THRESHOLD
+        } else {
+            mag < REST_ENTER_THRESHOLD
+        };
+
+        // Continuous bias tracking. Aggressive (BIAS_ALPHA_REST) when at
+        // full rest; slow (BIAS_ALPHA_LOW_MOTION) during light motion that
+        // looks mostly like noise. This is the "auto-recalibrate" loop —
+        // wear the band, wait a few seconds, drift goes away.
+        if self.at_rest {
+            self.track_bias_aggressive(gyroscope);
+        } else if mag < BIAS_TRACK_THRESHOLD {
+            self.track_bias_slow(gyroscope);
+        }
+
+        if self.at_rest {
             self.rest_counter = self.rest_counter.saturating_add(1);
             if self.rest_counter == REST_FRAMES_FOR_RECENTER {
-                tracing::debug!("Auto-recenter: arm at rest");
+                tracing::debug!("Auto-recenter: arm at rest, |gyro_corrected|={mag:.1}");
                 self.last_yaw = None;
                 self.last_pitch = None;
             }
-            self.update_bias(gyroscope[xi], gyroscope[yi]);
             // Hard zero the cursor at rest — silently update the quaternion
             // reference so we don't emit a jump when motion resumes.
             if let PointingMode::Quaternion = self.cfg.pointing_mode {
@@ -238,20 +286,15 @@ impl ImuProcessor {
         (x, y)
     }
 
-    /// Gyro-mode: pull configurable axes out of the raw gyro vector with
-    /// bias removal and optional manual sign flips. Defaults of (Y, Z) match
-    /// the canonical right-arm-USB-toward-wrist mapping but the user can
-    /// remap any axis to either cursor direction via config / GUI / TUI.
+    /// Gyro-mode: pull configurable axes out of the bias-corrected gyro
+    /// vector with optional manual sign flips. Bias tracking is centralized
+    /// in `process()` so all three axes always have a current estimate,
+    /// regardless of which two the user has remapped to cursor X/Y.
     fn gyro_axes(&mut self, gyro: [f32; 3]) -> (f32, f32) {
         let xi = self.cfg.gyro_x_axis.index();
         let yi = self.cfg.gyro_y_axis.index();
-        let mut x = gyro[xi] - self.bias_x;
-        let mut y = gyro[yi] - self.bias_y;
-        // Run bias-tracking off the raw axes to keep behaviour identical
-        // to the previous (gy, gz)-only implementation when defaults are used.
-        if x.abs() < self.cfg.deadzone_deg_s * 2.0 && y.abs() < self.cfg.deadzone_deg_s * 2.0 {
-            self.update_bias(gyro[xi], gyro[yi]);
-        }
+        let mut x = gyro[xi] - self.bias[xi];
+        let mut y = gyro[yi] - self.bias[yi];
         if self.cfg.gyro_invert_x {
             x = -x;
         }
@@ -269,6 +312,11 @@ impl ImuProcessor {
         self.last_yaw = None;
         self.last_pitch = None;
         self.rest_counter = 0;
+        self.at_rest = false;
+        // Wipe bias on reset/sync — re-warm-up cleanly with fresh data
+        // rather than carrying old, possibly stale, estimates across a
+        // re-don of the band.
+        self.bias = [0.0; 3];
         self.filter_x.reset();
         self.filter_y.reset();
         self.last_dx_pixels = 0;
@@ -285,10 +333,19 @@ impl ImuProcessor {
         self.rest_counter = 0;
     }
 
-    fn update_bias(&mut self, gy: f32, gz: f32) {
-        const BIAS_ALPHA: f32 = 0.02;
-        self.bias_x = BIAS_ALPHA * gy + (1.0 - BIAS_ALPHA) * self.bias_x;
-        self.bias_y = BIAS_ALPHA * gz + (1.0 - BIAS_ALPHA) * self.bias_y;
+    /// Pull gyro-bias estimate hard toward the current sample on all three
+    /// axes. Used during settle and when the rest gate is engaged.
+    fn track_bias_aggressive(&mut self, gyro: [f32; 3]) {
+        for (b, &g) in self.bias.iter_mut().zip(gyro.iter()) {
+            *b = BIAS_ALPHA_REST * g + (1.0 - BIAS_ALPHA_REST) * *b;
+        }
+    }
+
+    /// Slow bias tracking — used when motion is light but not full rest.
+    fn track_bias_slow(&mut self, gyro: [f32; 3]) {
+        for (b, &g) in self.bias.iter_mut().zip(gyro.iter()) {
+            *b = BIAS_ALPHA_LOW_MOTION * g + (1.0 - BIAS_ALPHA_LOW_MOTION) * *b;
+        }
     }
 }
 
@@ -426,6 +483,54 @@ mod tests {
         let mut p = settled_proc();
         let (dx, dy) = p.process(identity_quat(), [0.0, 0.0, 0.0]);
         assert_eq!((dx, dy), (0, 0));
+    }
+
+    #[test]
+    fn auto_bias_kills_constant_offset_within_two_seconds() {
+        // The user's diagnostic was "non-zero gyro offset at rest". This
+        // tests the auto-recalibrate loop: feed a constant +5 deg/s offset
+        // on the cursor-X axis (gy at default mapping) and verify the
+        // cursor stops drifting within ~2 seconds (100 frames @ 50Hz).
+        let mut p = settled_proc();
+        let bias_offset = 5.0;
+        // Settle the bias for 100 frames of "still" with a constant offset.
+        for _ in 0..100 {
+            p.process(identity_quat(), [0.0, bias_offset, bias_offset]);
+        }
+        // After convergence the bias estimate should be ~the offset.
+        assert!(
+            (p.bias[1] - bias_offset).abs() < 0.5,
+            "bias[1] did not converge: {}",
+            p.bias[1]
+        );
+        assert!(
+            (p.bias[2] - bias_offset).abs() < 0.5,
+            "bias[2] did not converge: {}",
+            p.bias[2]
+        );
+        // And the cursor stays put under the residual.
+        let (dx, dy) = p.process(identity_quat(), [0.0, bias_offset, bias_offset]);
+        assert_eq!((dx, dy), (0, 0));
+    }
+
+    #[test]
+    fn rest_hysteresis_no_flapping_at_threshold() {
+        // Once at rest, mild jitter that crosses the ENTER threshold but
+        // not the EXIT threshold must not pull the cursor out of rest.
+        // Without hysteresis this caused visible stutter.
+        let mut p = settled_proc();
+        // Park at rest with a tiny offset.
+        for _ in 0..30 {
+            p.process(identity_quat(), [0.0, 1.0, 1.0]);
+        }
+        assert!(p.at_rest);
+        // |gyro_corrected| = 30, which sits between ENTER (25) and EXIT
+        // (35). The hysteresis must keep us at rest.
+        for _ in 0..10 {
+            let (dx, dy) = p.process(identity_quat(), [0.0, 30.0, 0.0]);
+            assert_eq!((dx, dy), (0, 0), "cursor moved during hysteresis dead-band");
+        }
+        assert!(p.at_rest, "lost rest state inside hysteresis band");
     }
 
     #[test]

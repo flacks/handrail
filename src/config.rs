@@ -36,12 +36,16 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PointingMode {
-    /// Laser-pointer style — uses the Myo's fused orientation quaternion to
-    /// compute yaw/pitch deltas. More natural; survives drift better.
+    /// Direct gyroscope mapping with continuous bias estimation. Default
+    /// because it doesn't depend on the firmware's Madgwick fusion (which
+    /// drifts badly when `imu_calibrated: 0`). Auto-recalibrates: wear
+    /// the band still for a few seconds and gyro-bias drift goes away.
     #[default]
-    Quaternion,
-    /// Direct gyroscope mapping — kept as fallback for uncalibrated bands.
     Gyro,
+    /// Laser-pointer style — uses the Myo's fused orientation quaternion to
+    /// compute yaw/pitch deltas. Only useful on a calibrated band; left in
+    /// for debugging.
+    Quaternion,
 }
 
 /// Top-level operating mode of the daemon.
@@ -415,10 +419,16 @@ mod defaults {
         Some(dir.join("myo-mouse.sock"))
     }
     pub fn deadzone_deg_s() -> f32 {
-        20.0
+        // Below this gyro magnitude, no cursor motion is emitted. Raised
+        // from 20 → 25 to match the rest gate's enter-threshold and absorb
+        // typing-induced micro-motion that otherwise nudged the cursor.
+        25.0
     }
     pub fn sensitivity() -> f32 {
-        0.06
+        // Scales filtered angular velocity (deg/s) to pixels per IMU frame.
+        // Bumped from 0.06 → 0.18 to match a typical high-DPI laptop
+        // (3840-wide). Users with smaller screens can tune down.
+        0.18
     }
     pub fn curve_exponent() -> f32 {
         1.4
@@ -427,13 +437,18 @@ mod defaults {
         0.3
     }
     pub fn one_euro_min_cutoff() -> f32 {
-        1.0
+        // Lower than the previous 1.0 → more smoothing at low velocities.
+        // The user reported "stutters" — this is the lever for that.
+        0.4
     }
     pub fn one_euro_beta() -> f32 {
-        0.05
+        // Higher than 0.05 → cutoff scales up faster with speed, so quick
+        // moves still feel responsive even with the lower min_cutoff.
+        0.10
     }
     pub fn max_delta() -> i32 {
-        40
+        // Per-frame cap. Raised to 80 to match the higher sensitivity.
+        80
     }
     pub fn pose_hold_ms() -> u64 {
         80

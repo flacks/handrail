@@ -77,6 +77,8 @@ enum Message {
     SaveConfig,
     VibrateShort,
     VibrateMedium,
+    ResetDefaults,
+    ToggleAdvanced,
 
     // Keyboard accessibility.
     FocusNext,
@@ -98,6 +100,11 @@ struct App {
     safety_double_tap_disable: bool,
     /// When true, cursor only moves while an EngagePointer-bound pose is held.
     engagement_required: bool,
+    /// Hide the dial-it-yourself knobs (deadzone, curve, 1€ params, max
+    /// delta, gyro axis remap) by default. The user-facing primaries are
+    /// sensitivity and engagement-required; everything else is for power
+    /// users. Toggle with the "advanced" button or Ctrl+A.
+    show_advanced: bool,
     status: String,
     last_pose: String,
     /// Latest pose hex value the firmware reported. Used to pre-fill the
@@ -128,6 +135,7 @@ impl App {
             bindings: PoseBindings::default(),
             safety_double_tap_disable: false,
             engagement_required: true,
+            show_advanced: false,
             last_pose_hex: None,
             status: "disconnected".into(),
             last_pose: "—".into(),
@@ -321,6 +329,17 @@ impl App {
                 strength: "medium".into(),
             }),
 
+            Message::ResetDefaults => {
+                self.imu = ImuConfig::default();
+                self.bindings = PoseBindings::default();
+                self.safety_double_tap_disable = false;
+                self.engagement_required = true;
+                Task::batch([self.push_imu_config(), self.push_gesture_config()])
+            }
+            Message::ToggleAdvanced => {
+                self.show_advanced = !self.show_advanced;
+                Task::none()
+            }
             Message::FocusNext => focus_next(),
             Message::FocusPrevious => focus_previous(),
             Message::CycleEngagement => {
@@ -427,82 +446,103 @@ impl App {
             None => "(waiting for IMU frames)".into(),
         };
 
-        let mode_picker = row![
-            text("pointing:").width(Length::Fixed(160.0)),
-            pick_list(
-                vec![PointingMode::Quaternion, PointingMode::Gyro],
-                Some(self.imu.pointing_mode),
-                Message::PointingMode,
-            )
-        ]
-        .spacing(8);
+        // The primary tunable. Most users only need this slider.
+        let primary_slider = labeled_slider(
+            "sensitivity",
+            self.imu.sensitivity,
+            0.005..=1.0,
+            0.005,
+            Message::Sensitivity,
+        );
 
-        let imu_sliders = column![
-            mode_picker,
-            labeled_slider(
-                "sensitivity",
-                self.imu.sensitivity,
-                0.005..=0.5,
-                0.001,
-                Message::Sensitivity,
-            ),
-            labeled_slider(
-                "deadzone (deg/s)",
-                self.imu.deadzone_deg_s,
-                0.0..=50.0,
-                0.5,
-                Message::Deadzone,
-            ),
-            labeled_slider(
-                "curve exponent",
-                self.imu.curve_exponent,
-                0.8..=2.5,
-                0.05,
-                Message::CurveExponent,
-            ),
-            labeled_slider(
-                "1€ min_cutoff",
-                self.imu.one_euro_min_cutoff,
-                0.1..=10.0,
-                0.1,
-                Message::OneEuroMinCutoff,
-            ),
-            labeled_slider(
-                "1€ beta",
-                self.imu.one_euro_beta,
-                0.0..=0.5,
-                0.005,
-                Message::OneEuroBeta,
-            ),
-            labeled_slider(
-                "max Δpx / frame",
-                self.imu.max_delta as f32,
-                5.0..=200.0,
-                1.0,
-                Message::MaxDelta,
-            ),
-        ]
-        .spacing(8);
+        let advanced_button = button(text(if self.show_advanced {
+            "▾ hide advanced"
+        } else {
+            "▸ show advanced (deadzone / curve / 1€ filter / axis remap)"
+        }))
+        .on_press(Message::ToggleAdvanced);
 
-        let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
-        let gyro_axis_row = column![
-            text("gyro axis remap (gyro mode only)").size(16),
-            row![
-                text("cursor X ←").width(Length::Fixed(120.0)),
-                pick_list(axes.clone(), Some(self.imu.gyro_x_axis), Message::GyroXAxis),
-                checkbox("invert", self.imu.gyro_invert_x).on_toggle(Message::ToggleInvertX),
+        let advanced_block: Element<_> = if self.show_advanced {
+            let mode_picker = row![
+                text("pointing:").width(Length::Fixed(160.0)),
+                pick_list(
+                    vec![PointingMode::Gyro, PointingMode::Quaternion],
+                    Some(self.imu.pointing_mode),
+                    Message::PointingMode,
+                )
+            ]
+            .spacing(8);
+
+            column![
+                mode_picker,
+                labeled_slider(
+                    "deadzone (deg/s)",
+                    self.imu.deadzone_deg_s,
+                    0.0..=50.0,
+                    0.5,
+                    Message::Deadzone,
+                ),
+                labeled_slider(
+                    "curve exponent",
+                    self.imu.curve_exponent,
+                    0.8..=2.5,
+                    0.05,
+                    Message::CurveExponent,
+                ),
+                labeled_slider(
+                    "1€ min_cutoff",
+                    self.imu.one_euro_min_cutoff,
+                    0.1..=10.0,
+                    0.1,
+                    Message::OneEuroMinCutoff,
+                ),
+                labeled_slider(
+                    "1€ beta",
+                    self.imu.one_euro_beta,
+                    0.0..=0.5,
+                    0.005,
+                    Message::OneEuroBeta,
+                ),
+                labeled_slider(
+                    "max Δpx / frame",
+                    self.imu.max_delta as f32,
+                    5.0..=200.0,
+                    1.0,
+                    Message::MaxDelta,
+                ),
             ]
             .spacing(8)
-            .align_y(iced::Alignment::Center),
-            row![
-                text("cursor Y ←").width(Length::Fixed(120.0)),
-                pick_list(axes, Some(self.imu.gyro_y_axis), Message::GyroYAxis),
-                checkbox("invert", self.imu.gyro_invert_y).on_toggle(Message::ToggleInvertY),
+            .into()
+        } else {
+            Space::with_height(Length::Fixed(0.0)).into()
+        };
+
+        let imu_sliders = column![primary_slider, advanced_button, advanced_block].spacing(8);
+
+        let gyro_axis_row: Element<_> = if self.show_advanced {
+            let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
+            column![
+                text("gyro axis remap (gyro mode only)").size(16),
+                row![
+                    text("cursor X ←").width(Length::Fixed(120.0)),
+                    pick_list(axes.clone(), Some(self.imu.gyro_x_axis), Message::GyroXAxis),
+                    checkbox("invert", self.imu.gyro_invert_x).on_toggle(Message::ToggleInvertX),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("cursor Y ←").width(Length::Fixed(120.0)),
+                    pick_list(axes, Some(self.imu.gyro_y_axis), Message::GyroYAxis),
+                    checkbox("invert", self.imu.gyro_invert_y).on_toggle(Message::ToggleInvertY),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
             ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-        ]
-        .spacing(4);
+            .spacing(4)
+            .into()
+        } else {
+            Space::with_height(Length::Fixed(0.0)).into()
+        };
 
         let mut custom_rows =
             column![text("custom pose bindings (hex → action)").size(16)].spacing(4);
@@ -614,13 +654,14 @@ impl App {
         let buttons = row![
             button(text("recenter")).on_press(Message::Recenter),
             button(text("save config")).on_press(Message::SaveConfig),
+            button(text("reset to defaults")).on_press(Message::ResetDefaults),
             button(text("vibrate short")).on_press(Message::VibrateShort),
             button(text("vibrate medium")).on_press(Message::VibrateMedium),
         ]
         .spacing(8);
 
         let shortcuts_help = text(
-            "keys:  Tab/Shift+Tab cycle text inputs · Enter submits · Ctrl+M Mouse · Ctrl+D Disabled · Ctrl+R recenter · Ctrl+S save · Ctrl+V vibrate · Ctrl+E toggle engagement · Ctrl+P pointing mode",
+            "keys:  Tab/Shift+Tab cycle text inputs · Enter submits · Ctrl+M Mouse · Ctrl+D Disabled · Ctrl+R recenter · Ctrl+S save · Ctrl+V vibrate · Ctrl+E toggle engagement · Ctrl+P pointing mode · Ctrl+A toggle advanced · Ctrl+0 reset defaults",
         )
         .size(11);
 
@@ -679,6 +720,8 @@ impl App {
                 "v" => Some(Message::VibrateShort),
                 "e" => Some(Message::CycleEngagement),
                 "p" => Some(Message::CyclePointingMode),
+                "a" => Some(Message::ToggleAdvanced),
+                "0" => Some(Message::ResetDefaults),
                 _ => None,
             },
             _ => None,
