@@ -7,19 +7,21 @@
 use myo_mouse::{config, ipc};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, row, scrollable, slider, text,
-    text_input,
+    Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, scrollable,
+    slider, text, text_input,
 };
 use iced::{
-    Color, Element, Length, Subscription, Task, Theme,
+    Color, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme,
     futures::{SinkExt, stream::BoxStream},
     keyboard::{self, Key, key::Named},
-    stream,
+    mouse, stream,
     widget::{
         Id as WidgetId,
+        canvas::{Frame, Geometry, Path, Stroke},
         operation::{focus_next, focus_previous},
     },
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use tokio::net::UnixStream;
@@ -87,6 +89,11 @@ enum Message {
     ResetDefaults,
     ToggleAdvanced,
 
+    // Calibration wizard.
+    StartCalibration,
+    CancelCalibration,
+    RestartCalibration,
+
     // Keyboard accessibility.
     FocusNext,
     FocusPrevious,
@@ -127,6 +134,59 @@ struct App {
     new_hex: String,
     new_name: String,
     new_action: PoseAction,
+    /// Active calibration wizard state. `None` means the regular settings
+    /// view is shown; `Some` swaps in the calibration UI.
+    calibration: Option<CalibrationStage>,
+    /// Recent (dx, dy) cursor-delta samples used by the motion-test
+    /// canvas. Capped to ~5 seconds @ 25 Hz so the trail is short enough
+    /// to render cheaply.
+    motion_trail: VecDeque<(f32, f32)>,
+}
+
+/// Stages of the calibration wizard. Each one accumulates frames toward
+/// its completion threshold; the threshold is exposed via `progress()`.
+#[derive(Debug, Clone)]
+enum CalibrationStage {
+    /// Hold the arm still while the daemon converges on a gyro-bias
+    /// estimate. Auto-advances after `REST_FRAMES` consecutive at_rest
+    /// frames are observed.
+    Rest { frames: u32 },
+    /// Make the engagement pose. Auto-advances after `ENGAGE_FRAMES`
+    /// consecutive engaged frames.
+    Engage { frames: u32 },
+    /// Move the cursor through all four quadrants. Auto-advances when
+    /// every quadrant has seen at least one sample (or the user clicks
+    /// Done — useful if any axis is inverted and they want to reset).
+    Motion { quadrants: [bool; 4] },
+    /// Calibration finished — summary with re-run / accept buttons.
+    Done,
+}
+
+const REST_FRAMES: u32 = 50; // ~2 s at 25 Hz telemetry
+const ENGAGE_FRAMES: u32 = 12; // ~0.5 s
+const MOTION_TRAIL_LEN: usize = 120;
+const MOTION_QUADRANT_THRESHOLD: f32 = 3.0; // px/frame
+
+impl CalibrationStage {
+    fn label(&self) -> &'static str {
+        match self {
+            CalibrationStage::Rest { .. } => "1 / 4  ·  rest",
+            CalibrationStage::Engage { .. } => "2 / 4  ·  engagement",
+            CalibrationStage::Motion { .. } => "3 / 4  ·  motion",
+            CalibrationStage::Done => "4 / 4  ·  done",
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        match self {
+            CalibrationStage::Rest { frames } => (*frames as f32 / REST_FRAMES as f32).min(1.0),
+            CalibrationStage::Engage { frames } => (*frames as f32 / ENGAGE_FRAMES as f32).min(1.0),
+            CalibrationStage::Motion { quadrants } => {
+                quadrants.iter().filter(|q| **q).count() as f32 / 4.0
+            }
+            CalibrationStage::Done => 1.0,
+        }
+    }
 }
 
 // IDs let `focus_next` / `focus_previous` cycle Tab between text inputs.
@@ -152,6 +212,8 @@ impl App {
             new_hex: "0x0400".into(),
             new_name: String::new(),
             new_action: PoseAction::None,
+            calibration: None,
+            motion_trail: VecDeque::with_capacity(MOTION_TRAIL_LEN),
         };
         (app, Task::none())
     }
@@ -160,7 +222,13 @@ impl App {
         match message {
             Message::Telemetry(t) => {
                 match t {
-                    Telemetry::Imu(i) => self.last_imu = Some(i),
+                    Telemetry::Imu(i) => {
+                        // Advance calibration stage based on this frame.
+                        if let Some(stage) = self.calibration.as_mut() {
+                            advance_calibration(stage, &i, &mut self.motion_trail);
+                        }
+                        self.last_imu = Some(i);
+                    }
                     Telemetry::Pose(p) => {
                         // Look for "pose_0xNNNN" anywhere in the label and
                         // remember the hex so the user can copy it into a
@@ -343,6 +411,24 @@ impl App {
                 self.engagement_required = true;
                 Task::batch([self.push_imu_config(), self.push_gesture_config()])
             }
+
+            Message::StartCalibration => {
+                self.calibration = Some(CalibrationStage::Rest { frames: 0 });
+                self.motion_trail.clear();
+                // Drop into Disabled mode so cursor doesn't fly during
+                // calibration; the IMU pipeline still runs and converges.
+                self.mode = OperatingMode::Disabled;
+                Task::batch([self.send(Command::SetMode(OperatingMode::Disabled))])
+            }
+            Message::CancelCalibration => {
+                self.calibration = None;
+                Task::none()
+            }
+            Message::RestartCalibration => {
+                self.calibration = Some(CalibrationStage::Rest { frames: 0 });
+                self.motion_trail.clear();
+                Task::none()
+            }
             Message::ToggleAdvanced => {
                 self.show_advanced = !self.show_advanced;
                 Task::none()
@@ -395,6 +481,15 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        // When the calibration wizard is active, take over the whole view.
+        if let Some(stage) = &self.calibration {
+            return calibration_view(
+                stage,
+                self.last_imu.as_ref(),
+                &self.last_pose,
+                &self.motion_trail,
+            );
+        }
         let battery_str = match self.battery {
             Some(level) => {
                 // Bucket into a quick visual indicator + percentage.
@@ -663,6 +758,7 @@ impl App {
         .spacing(6);
 
         let buttons = row![
+            button(text("▶ calibrate")).on_press(Message::StartCalibration),
             button(text("recenter")).on_press(Message::Recenter),
             button(text("save config")).on_press(Message::SaveConfig),
             button(text("reset to defaults")).on_press(Message::ResetDefaults),
@@ -859,4 +955,356 @@ fn parse_hex_u16(s: &str) -> Option<u16> {
     } else {
         trimmed.parse().ok()
     }
+}
+
+// ──────────────────────────── calibration ─────────────────────────────────
+
+/// Push the IMU frame through the active calibration stage. Mutates the
+/// stage in place; once a stage's auto-advance condition is met it flips
+/// to the next stage. Also feeds the motion-trail buffer so the canvas
+/// has data to render during the Motion stage.
+fn advance_calibration(
+    stage: &mut CalibrationStage,
+    imu: &ImuTelemetry,
+    trail: &mut VecDeque<(f32, f32)>,
+) {
+    match stage {
+        CalibrationStage::Rest { frames } => {
+            if imu.at_rest {
+                *frames = frames.saturating_add(1);
+            } else {
+                // Reset to zero on any motion — calibration requires a
+                // sustained still period, not a cumulative one.
+                *frames = 0;
+            }
+            if *frames >= REST_FRAMES {
+                *stage = CalibrationStage::Engage { frames: 0 };
+            }
+        }
+        CalibrationStage::Engage { frames } => {
+            if imu.engaged {
+                *frames = frames.saturating_add(1);
+            } else {
+                *frames = 0;
+            }
+            if *frames >= ENGAGE_FRAMES {
+                *stage = CalibrationStage::Motion {
+                    quadrants: [false; 4],
+                };
+            }
+        }
+        CalibrationStage::Motion { quadrants } => {
+            // Keep a fixed-size FIFO of recent deltas for the canvas trail.
+            if trail.len() == MOTION_TRAIL_LEN {
+                trail.pop_front();
+            }
+            trail.push_back((imu.dx as f32, imu.dy as f32));
+            // Mark the quadrant whenever a sample exceeds the threshold.
+            let dx = imu.dx as f32;
+            let dy = imu.dy as f32;
+            if dx.abs() > MOTION_QUADRANT_THRESHOLD || dy.abs() > MOTION_QUADRANT_THRESHOLD {
+                let idx = match (dx >= 0.0, dy >= 0.0) {
+                    (true, true) => 0,
+                    (false, true) => 1,
+                    (false, false) => 2,
+                    (true, false) => 3,
+                };
+                quadrants[idx] = true;
+            }
+            if quadrants.iter().all(|q| *q) {
+                *stage = CalibrationStage::Done;
+            }
+        }
+        CalibrationStage::Done => {}
+    }
+}
+
+/// Canvas widget that renders the motion-test stage: a center cross,
+/// four quadrant indicators that light up as the user reaches each, and
+/// a fading trail of recent cursor deltas.
+struct MotionPlot {
+    samples: Vec<(f32, f32)>,
+    quadrants: [bool; 4],
+}
+
+impl<Message> canvas::Program<Message, Theme, Renderer> for MotionPlot {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = bounds.width.min(bounds.height) / 2.0 - 12.0;
+
+        // Quadrant fills — green when satisfied, dim grey when not.
+        // Drawn first so axes overlay them.
+        for (idx, &done) in self.quadrants.iter().enumerate() {
+            let (x_sign, y_sign) = match idx {
+                0 => (1.0, 1.0),
+                1 => (-1.0, 1.0),
+                2 => (-1.0, -1.0),
+                3 => (1.0, -1.0),
+                _ => unreachable!(),
+            };
+            let q = Path::new(|p| {
+                p.move_to(center);
+                p.line_to(Point::new(center.x + x_sign * radius, center.y));
+                let arc_pts = 16;
+                for i in 0..=arc_pts {
+                    let t = (i as f32 / arc_pts as f32) * std::f32::consts::FRAC_PI_2;
+                    let cos = t.cos();
+                    let sin = t.sin();
+                    p.line_to(Point::new(
+                        center.x + x_sign * radius * cos,
+                        center.y - y_sign * radius * sin,
+                    ));
+                }
+                p.line_to(center);
+            });
+            let color = if done {
+                Color::from_rgba(0.40, 0.80, 0.40, 0.30)
+            } else {
+                Color::from_rgba(0.30, 0.30, 0.30, 0.30)
+            };
+            frame.fill(&q, color);
+        }
+
+        // Crosshair axes.
+        let axis_color = Color::from_rgb(0.5, 0.5, 0.5);
+        let h_axis = Path::line(
+            Point::new(center.x - radius, center.y),
+            Point::new(center.x + radius, center.y),
+        );
+        let v_axis = Path::line(
+            Point::new(center.x, center.y - radius),
+            Point::new(center.x, center.y + radius),
+        );
+        frame.stroke(&h_axis, Stroke::default().with_color(axis_color));
+        frame.stroke(&v_axis, Stroke::default().with_color(axis_color));
+
+        // Motion trail — older samples fade out. We accumulate cursor
+        // deltas because telemetry only sends per-frame Δ; map onto the
+        // canvas by integrating from the center, capped to the radius.
+        let n = self.samples.len();
+        let scale = 4.0; // px-per-px-of-cursor — keeps trail visible
+        let mut accum_x = 0.0;
+        let mut accum_y = 0.0;
+        for (i, (dx, dy)) in self.samples.iter().enumerate() {
+            accum_x = (accum_x + dx * scale).clamp(-radius, radius);
+            accum_y = (accum_y + dy * scale).clamp(-radius, radius);
+            let alpha = 0.2 + 0.8 * (i as f32 / n.max(1) as f32);
+            let dot = Path::circle(Point::new(center.x + accum_x, center.y + accum_y), 3.0);
+            frame.fill(&dot, Color::from_rgba(0.4, 0.8, 1.0, alpha));
+        }
+
+        // Center marker on top.
+        let center_dot = Path::circle(center, 4.0);
+        frame.fill(&center_dot, Color::from_rgb(0.95, 0.95, 0.95));
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Build the calibration view that replaces the regular settings page
+/// while the wizard is active.
+fn calibration_view<'a>(
+    stage: &CalibrationStage,
+    imu: Option<&ImuTelemetry>,
+    last_pose: &str,
+    motion_trail: &VecDeque<(f32, f32)>,
+) -> Element<'a, Message> {
+    let header = container(
+        column![
+            text("calibrate myo-mouse").size(28),
+            text(stage.label()).size(16),
+            progress_bar(0.0..=1.0, stage.progress()).girth(Length::Fixed(12.0)),
+        ]
+        .spacing(8),
+    )
+    .padding(16);
+
+    let body: Element<_> = match stage {
+        CalibrationStage::Rest { frames } => {
+            let bias = imu.map(|i| i.bias_gyro).unwrap_or([0.0; 3]);
+            let mag = imu
+                .map(|i| {
+                    let g = [
+                        i.gyroscope[0] - i.bias_gyro[0],
+                        i.gyroscope[1] - i.bias_gyro[1],
+                        i.gyroscope[2] - i.bias_gyro[2],
+                    ];
+                    (g[0].powi(2) + g[1].powi(2) + g[2].powi(2)).sqrt()
+                })
+                .unwrap_or(0.0);
+            let stillness = (1.0 - (mag / 60.0).min(1.0)).max(0.0);
+            let bias_color = |v: f32| {
+                if v.abs() < 0.5 {
+                    Color::from_rgb(0.4, 0.85, 0.4)
+                } else if v.abs() < 1.5 {
+                    Color::from_rgb(0.9, 0.85, 0.4)
+                } else {
+                    Color::from_rgb(0.95, 0.55, 0.25)
+                }
+            };
+            column![
+                text("Wear the band and hold your arm completely still.").size(20),
+                text(
+                    "The driver is estimating gyro bias. The bars below converge as the band warms up. When the driver detects you're at rest for ~2 seconds, we move on automatically."
+                )
+                .size(13),
+                Space::new().height(Length::Fixed(12.0)),
+                row![
+                    text("|gyro| (still)").width(Length::Fixed(150.0)),
+                    progress_bar(0.0..=1.0, stillness),
+                    text(format!("{mag:.1} °/s")).width(Length::Fixed(80.0)),
+                ]
+                .spacing(8),
+                Space::new().height(Length::Fixed(8.0)),
+                text("gyro bias estimate (deg/s)").size(14),
+                row![
+                    text("X").width(Length::Fixed(40.0)),
+                    text(format!("{:>6.2}", bias[0]))
+                        .style(move |_: &Theme| iced::widget::text::Style {
+                            color: Some(bias_color(bias[0])),
+                        })
+                        .width(Length::Fixed(80.0)),
+                    text("Y").width(Length::Fixed(40.0)),
+                    text(format!("{:>6.2}", bias[1]))
+                        .style(move |_: &Theme| iced::widget::text::Style {
+                            color: Some(bias_color(bias[1])),
+                        })
+                        .width(Length::Fixed(80.0)),
+                    text("Z").width(Length::Fixed(40.0)),
+                    text(format!("{:>6.2}", bias[2]))
+                        .style(move |_: &Theme| iced::widget::text::Style {
+                            color: Some(bias_color(bias[2])),
+                        })
+                        .width(Length::Fixed(80.0)),
+                ]
+                .spacing(8),
+                Space::new().height(Length::Fixed(8.0)),
+                text(format!("rest frames: {} / {}", frames, REST_FRAMES)).size(12),
+            ]
+            .spacing(6)
+            .into()
+        }
+        CalibrationStage::Engage { frames } => {
+            let engaged = imu.map(|i| i.engaged).unwrap_or(false);
+            let indicator_color = if engaged {
+                Color::from_rgb(0.4, 0.85, 0.4)
+            } else {
+                Color::from_rgb(0.35, 0.35, 0.35)
+            };
+            column![
+                text("Make your engagement pose and hold it.").size(20),
+                text(
+                    "By default that's fingers-spread. The big circle below turns green when the daemon detects engagement."
+                )
+                .size(13),
+                Space::new().height(Length::Fixed(12.0)),
+                container(
+                    text(if engaged { "ENGAGED" } else { "idle" })
+                        .size(40)
+                        .style(move |_: &Theme| iced::widget::text::Style {
+                            color: Some(if engaged {
+                                Color::from_rgb(0.1, 0.3, 0.1)
+                            } else {
+                                Color::from_rgb(0.85, 0.85, 0.85)
+                            }),
+                        })
+                )
+                .style(move |_: &Theme| container::Style {
+                    background: Some(indicator_color.into()),
+                    border: iced::Border {
+                        radius: 12.0.into(),
+                        ..Default::default()
+                    },
+                    ..container::Style::default()
+                })
+                .padding(40)
+                .center_x(Length::Fill),
+                Space::new().height(Length::Fixed(8.0)),
+                text(format!("last pose: {}", last_pose)).size(14),
+                text(format!("engaged frames: {} / {}", frames, ENGAGE_FRAMES)).size(12),
+            ]
+            .spacing(6)
+            .into()
+        }
+        CalibrationStage::Motion { quadrants } => {
+            let plot = MotionPlot {
+                samples: motion_trail.iter().copied().collect(),
+                quadrants: *quadrants,
+            };
+            let n_done = quadrants.iter().filter(|q| **q).count();
+            column![
+                text("Move your arm slowly through all four quadrants.").size(20),
+                text(
+                    "Pretend you're tracing a circle in the air. Each quadrant lights up green as the cursor reaches it. If a direction is reversed (e.g. arm right but cursor goes left), exit calibration and toggle the matching axis invert in advanced settings."
+                )
+                .size(13),
+                Space::new().height(Length::Fixed(8.0)),
+                container(
+                    canvas(plot)
+                        .width(Length::Fixed(360.0))
+                        .height(Length::Fixed(360.0)),
+                )
+                .center_x(Length::Fill)
+                .padding(8),
+                text(format!("quadrants reached: {} / 4", n_done)).size(14),
+            ]
+            .spacing(6)
+            .into()
+        }
+        CalibrationStage::Done => {
+            let bias = imu.map(|i| i.bias_gyro).unwrap_or([0.0; 3]);
+            column![
+                text("Calibration complete ✓")
+                    .size(28)
+                    .style(|_: &Theme| iced::widget::text::Style {
+                        color: Some(Color::from_rgb(0.4, 0.85, 0.4)),
+                    }),
+                Space::new().height(Length::Fixed(8.0)),
+                text(format!(
+                    "gyro bias dialled in: [{:.2}, {:.2}, {:.2}] deg/s",
+                    bias[0], bias[1], bias[2]
+                ))
+                .size(14),
+                text("engagement pose detected ✓").size(14),
+                text("motion responded in all four quadrants ✓").size(14),
+                Space::new().height(Length::Fixed(16.0)),
+                text(
+                    "You're calibrated. Click Done to return to the main view, then switch to Mouse mode and engage to drive the cursor."
+                )
+                .size(13),
+                Space::new().height(Length::Fixed(8.0)),
+                row![
+                    button(text("Done")).on_press(Message::CancelCalibration),
+                    button(text("Restart")).on_press(Message::RestartCalibration),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6)
+            .into()
+        }
+    };
+
+    let cancel_row = row![
+        Space::new().width(Length::Fill),
+        button(text("✕ cancel calibration")).on_press(Message::CancelCalibration),
+    ]
+    .spacing(8);
+
+    container(
+        column![header, container(body).padding(16), cancel_row,]
+            .spacing(0)
+            .width(Length::Fill),
+    )
+    .padding(0)
+    .into()
 }
