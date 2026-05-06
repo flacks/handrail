@@ -284,26 +284,21 @@ async fn handle_ble_event(
                 let gp = gesture_proc.lock().await;
                 (gp.mouse_active(), gp.pointer_active(), gp.engaged())
             };
-            let (dx, dy, bias_gyro, at_rest) = if pointer_active {
+            // Always run the IMU pipeline and surface its (dx, dy) through
+            // telemetry — calibration's motion stage reads these to verify
+            // axis mapping in Disabled mode. Only the actual uinput cursor
+            // write is gated on pointer_active, so the cursor doesn't move
+            // unless we're in Mouse mode AND engagement-required is met.
+            let (dx, dy, bias_gyro, at_rest) = {
                 let mut ip = imu_proc.lock().await;
                 let (dx, dy) = ip.process(imu.orientation, imu.gyroscope);
                 let bias = ip.bias();
                 let at_rest = ip.is_at_rest();
                 drop(ip);
-                if let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
+                if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
                     error!("Failed to move cursor: {e:#}");
                 }
                 (dx, dy, bias, at_rest)
-            } else {
-                // Even when not actively pointing, advance the IMU's internal
-                // bias estimate so calibration converges in Disabled mode too
-                // — that's the whole point of the Calibrate flow: the user
-                // sits in Disabled, watches the bars stabilize, then engages.
-                let mut ip = imu_proc.lock().await;
-                ip.process(imu.orientation, imu.gyroscope);
-                let bias = ip.bias();
-                let at_rest = ip.is_at_rest();
-                (0, 0, bias, at_rest)
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
