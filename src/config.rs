@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// All tunables for myo-mouse. Sane defaults mean the binary works out of the box.
 /// Override via a TOML config file passed with `--config`.
@@ -10,45 +10,197 @@ pub struct Config {
     /// If None, auto-connects to the first Myo found during scan.
     pub device_address: Option<String>,
 
-    /// How long to scan for the Myo on startup, in seconds.
+    /// Initial operating mode the daemon starts in. Defaults to `Disabled` —
+    /// you must explicitly switch to `Mouse` (via GUI/TUI) to start driving
+    /// the cursor. Override to `Mouse` only if you want the daemon to be
+    /// active immediately on startup (not recommended for headless boots).
+    #[serde(default)]
+    pub initial_mode: OperatingMode,
+
     #[serde(default = "defaults::scan_timeout_secs")]
     pub scan_timeout_secs: u64,
 
-    /// IMU processing settings
+    /// Path to the IPC Unix socket the daemon exposes for the GUI to live-tune
+    /// settings and stream telemetry. None disables IPC.
+    #[serde(default = "defaults::ipc_socket_path")]
+    pub ipc_socket: Option<PathBuf>,
+
     #[serde(default)]
     pub imu: ImuConfig,
 
-    /// Gesture action settings
     #[serde(default)]
     pub gestures: GestureConfig,
 }
 
+/// How to convert IMU samples into cursor deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointingMode {
+    /// Laser-pointer style — uses the Myo's fused orientation quaternion to
+    /// compute yaw/pitch deltas. More natural; survives drift better.
+    Quaternion,
+    /// Direct gyroscope mapping — kept as fallback for uncalibrated bands.
+    Gyro,
+}
+
+impl Default for PointingMode {
+    fn default() -> Self {
+        PointingMode::Quaternion
+    }
+}
+
+/// Top-level operating mode of the daemon.
+///
+/// `Disabled` is the default and means the daemon ignores Myo input entirely
+/// — no cursor movement, no clicks, no scrolling. The user must explicitly
+/// switch to `Mouse` (via the GUI, TUI, or, if `safety_double_tap_disable`
+/// is on, the band's double-tap gesture) to start driving the cursor.
+///
+/// New modes can be added later (Scroll, Volume, Workspace) without breaking
+/// the IPC schema — just extend this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperatingMode {
+    Disabled,
+    Mouse,
+}
+
+impl Default for OperatingMode {
+    fn default() -> Self {
+        OperatingMode::Disabled
+    }
+}
+
+impl OperatingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OperatingMode::Disabled => "disabled",
+            OperatingMode::Mouse => "mouse",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "disabled" | "off" => Some(OperatingMode::Disabled),
+            "mouse" | "cursor" => Some(OperatingMode::Mouse),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for OperatingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OperatingMode::Disabled => f.write_str("disabled"),
+            OperatingMode::Mouse => f.write_str("mouse"),
+        }
+    }
+}
+
+/// Which raw IMU axis drives a cursor axis. Used in `pointing_mode = "gyro"`.
+/// Quaternion mode is canonical (yaw → X, pitch → Y) and ignores these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GyroAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl Default for GyroAxis {
+    fn default() -> Self {
+        GyroAxis::Y
+    }
+}
+
+impl GyroAxis {
+    pub fn index(&self) -> usize {
+        match self {
+            GyroAxis::X => 0,
+            GyroAxis::Y => 1,
+            GyroAxis::Z => 2,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "x" | "gx" => Some(GyroAxis::X),
+            "y" | "gy" => Some(GyroAxis::Y),
+            "z" | "gz" => Some(GyroAxis::Z),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GyroAxis::X => "x",
+            GyroAxis::Y => "y",
+            GyroAxis::Z => "z",
+        }
+    }
+}
+
+impl std::fmt::Display for GyroAxis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImuConfig {
-    /// Gyroscope deadzone in degrees/second.
-    /// Movements below this threshold are ignored (filters arm tremor).
-    /// Raise if cursor drifts when arm is still; lower for finer control.
+    /// Pointing algorithm. "quaternion" (default) or "gyro".
+    #[serde(default)]
+    pub pointing_mode: PointingMode,
+
+    /// In `gyro` mode: which raw gyroscope axis drives cursor X.
+    /// Defaults to Y (wrist pronation) — overridable for unusual band wear
+    /// or left-arm setups that the auto arm-aware mapping doesn't cover.
+    #[serde(default = "defaults::gyro_x_axis")]
+    pub gyro_x_axis: GyroAxis,
+
+    /// In `gyro` mode: which raw gyroscope axis drives cursor Y.
+    /// Defaults to Z (wrist flexion).
+    #[serde(default = "defaults::gyro_y_axis")]
+    pub gyro_y_axis: GyroAxis,
+
+    /// Manual sign flip on cursor X. Useful when the auto arm/x_direction
+    /// detection is wrong or the user just wants reverse mapping.
+    #[serde(default)]
+    pub gyro_invert_x: bool,
+
+    /// Manual sign flip on cursor Y.
+    #[serde(default)]
+    pub gyro_invert_y: bool,
+
+    /// Deadzone in deg/s (or deg/s-equivalent for quaternion mode).
+    /// Movements below this are ignored. Filters tremor.
     #[serde(default = "defaults::deadzone_deg_s")]
     pub deadzone_deg_s: f32,
 
-    /// Sensitivity multiplier applied after deadzone removal.
-    /// Higher = cursor moves further per unit of wrist movement.
+    /// Sensitivity multiplier — higher = cursor moves further per unit of motion.
     #[serde(default = "defaults::sensitivity")]
     pub sensitivity: f32,
 
-    /// Velocity curve exponent (applied to the post-deadzone speed).
-    /// 1.0 = linear. >1.0 = acceleration (small moves stay small, fast moves go far).
-    /// 1.2 is a good starting point.
+    /// Velocity-curve exponent. 1.0 = linear; 1.2–1.5 = accelerated.
     #[serde(default = "defaults::curve_exponent")]
     pub curve_exponent: f32,
 
-    /// Exponential moving average alpha (0.0–1.0).
-    /// Higher = more responsive but jittery. Lower = smoother but laggy.
-    /// At 50 Hz IMU rate, 0.5–0.7 is a good range.
+    /// Legacy EMA alpha. Retained for backward-compat with existing config
+    /// files but no longer used by the pipeline (1€ filter replaces it).
     #[serde(default = "defaults::ema_alpha")]
     pub ema_alpha: f32,
 
-    /// Maximum cursor delta per frame (pixels). Clamps runaway movement.
+    /// 1€ filter minimum cutoff frequency in Hz. Lower = more smoothing at rest.
+    /// Tune up if cursor feels mushy; tune down if you see jitter at rest.
+    #[serde(default = "defaults::one_euro_min_cutoff")]
+    pub one_euro_min_cutoff: f32,
+
+    /// 1€ filter beta — how much the cutoff rises with speed. Higher = less
+    /// lag during fast moves but more jitter mid-flick. 0.01–0.20 is sane.
+    #[serde(default = "defaults::one_euro_beta")]
+    pub one_euro_beta: f32,
+
+    /// Maximum cursor delta per IMU frame (pixels).
     #[serde(default = "defaults::max_delta")]
     pub max_delta: i32,
 }
@@ -56,10 +208,17 @@ pub struct ImuConfig {
 impl Default for ImuConfig {
     fn default() -> Self {
         Self {
+            pointing_mode: PointingMode::default(),
+            gyro_x_axis: defaults::gyro_x_axis(),
+            gyro_y_axis: defaults::gyro_y_axis(),
+            gyro_invert_x: false,
+            gyro_invert_y: false,
             deadzone_deg_s: defaults::deadzone_deg_s(),
             sensitivity: defaults::sensitivity(),
             curve_exponent: defaults::curve_exponent(),
             ema_alpha: defaults::ema_alpha(),
+            one_euro_min_cutoff: defaults::one_euro_min_cutoff(),
+            one_euro_beta: defaults::one_euro_beta(),
             max_delta: defaults::max_delta(),
         }
     }
@@ -67,15 +226,27 @@ impl Default for ImuConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GestureConfig {
-    /// How long a pose must be held before it's registered, in milliseconds.
-    /// Prevents accidental triggers during transitions.
+    /// Minimum hold time in ms before a pose triggers its action.
     #[serde(default = "defaults::pose_hold_ms")]
     pub pose_hold_ms: u64,
 
-    /// Whether to require double-tap lock/unlock before mouse mode is active.
-    /// When false, mouse is always active when arm is synced.
+    /// Legacy field, retained for config-file compatibility but no longer
+    /// drives daemon behavior — `OperatingMode` is now the single source of
+    /// truth for whether the cursor is active.
     #[serde(default = "defaults::require_unlock")]
     pub require_unlock: bool,
+
+    /// Safety escape hatch: when true, a double-tap from the band switches
+    /// the mode to `Disabled`. This lets the user kill the cursor from the
+    /// armband itself even without reaching the GUI/TUI. Off by default so
+    /// stray double-taps don't disable the cursor mid-task.
+    #[serde(default = "defaults::safety_double_tap_disable")]
+    pub safety_double_tap_disable: bool,
+
+    /// Pose → action mapping. Customizable so users can match their dominant
+    /// gestures with the actions they use most.
+    #[serde(default)]
+    pub bindings: PoseBindings,
 }
 
 impl Default for GestureConfig {
@@ -83,7 +254,111 @@ impl Default for GestureConfig {
         Self {
             pose_hold_ms: defaults::pose_hold_ms(),
             require_unlock: defaults::require_unlock(),
+            safety_double_tap_disable: defaults::safety_double_tap_disable(),
+            bindings: PoseBindings::default(),
         }
+    }
+}
+
+/// What each Myo pose does. Default mapping is tuned for the tandem-input
+/// model where touchpad taps drive L/R/M clicks — so poses are biased toward
+/// scrolling and modal toggles, not clicks.
+///
+/// In addition to the named slots (`fist`, `fingers_spread`, `wave_in`,
+/// `wave_out`), arbitrary firmware pose codes can be bound through `custom`.
+/// Any raw u16 the band emits — including undocumented ones like 0x0400 —
+/// can be assigned a name and an action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoseBindings {
+    #[serde(default = "PoseBindings::default_fist")]
+    pub fist: PoseAction,
+    #[serde(default = "PoseBindings::default_fingers_spread")]
+    pub fingers_spread: PoseAction,
+    #[serde(default = "PoseBindings::default_wave_in")]
+    pub wave_in: PoseAction,
+    #[serde(default = "PoseBindings::default_wave_out")]
+    pub wave_out: PoseAction,
+    /// Custom pose bindings keyed by the raw u16 the firmware emits. Lets
+    /// users assign a name + action to any pose code, including unknown ones.
+    #[serde(default)]
+    pub custom: Vec<CustomPoseBinding>,
+}
+
+/// A user-defined binding for a non-standard pose code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomPoseBinding {
+    /// Wire-format hex value reported by the Myo (e.g. 0x0400).
+    pub raw_hex: u16,
+    /// Friendly name shown in UIs / logs.
+    pub name: String,
+    /// What this pose triggers when held past `pose_hold_ms`.
+    pub action: PoseAction,
+}
+
+impl Default for PoseBindings {
+    fn default() -> Self {
+        Self {
+            fist: Self::default_fist(),
+            fingers_spread: Self::default_fingers_spread(),
+            wave_in: Self::default_wave_in(),
+            wave_out: Self::default_wave_out(),
+            custom: Vec::new(),
+        }
+    }
+}
+
+impl PoseBindings {
+    fn default_fist() -> PoseAction {
+        // Fist is a natural "grab" — drag works well as a held LMB.
+        PoseAction::LeftButtonHold
+    }
+    fn default_fingers_spread() -> PoseAction {
+        // Spread = "release / show overview" — middle click suits it.
+        PoseAction::MiddleClick
+    }
+    fn default_wave_in() -> PoseAction {
+        PoseAction::ScrollUp
+    }
+    fn default_wave_out() -> PoseAction {
+        PoseAction::ScrollDown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoseAction {
+    None,
+    LeftClick,
+    RightClick,
+    MiddleClick,
+    LeftButtonHold,
+    ScrollUp,
+    ScrollDown,
+    Recenter,
+}
+
+impl std::fmt::Display for PointingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PointingMode::Quaternion => f.write_str("quaternion (laser pointer)"),
+            PointingMode::Gyro => f.write_str("gyro (relative)"),
+        }
+    }
+}
+
+impl std::fmt::Display for PoseAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            PoseAction::None => "none",
+            PoseAction::LeftClick => "left click",
+            PoseAction::RightClick => "right click",
+            PoseAction::MiddleClick => "middle click",
+            PoseAction::LeftButtonHold => "hold left button",
+            PoseAction::ScrollUp => "scroll up",
+            PoseAction::ScrollDown => "scroll down",
+            PoseAction::Recenter => "recenter",
+        };
+        f.write_str(s)
     }
 }
 
@@ -91,7 +366,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             device_address: None,
+            initial_mode: OperatingMode::default(),
             scan_timeout_secs: defaults::scan_timeout_secs(),
+            ipc_socket: defaults::ipc_socket_path(),
             imu: ImuConfig::default(),
             gestures: GestureConfig::default(),
         }
@@ -105,31 +382,70 @@ impl Config {
         toml::from_str(&content)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))
     }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let serialized = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create config dir: {}", parent.display())
+                })?;
+            }
+        }
+        std::fs::write(path, serialized)
+            .with_context(|| format!("Failed to write config file: {}", path.display()))?;
+        Ok(())
+    }
 }
 
 mod defaults {
+    use std::path::PathBuf;
+
     pub fn scan_timeout_secs() -> u64 {
         15
     }
+    pub fn ipc_socket_path() -> Option<PathBuf> {
+        // $XDG_RUNTIME_DIR/myo-mouse.sock on systemd-user systems; falls back
+        // to /tmp.
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        Some(dir.join("myo-mouse.sock"))
+    }
     pub fn deadzone_deg_s() -> f32 {
-        8.0
+        20.0
     }
     pub fn sensitivity() -> f32 {
-        0.08
+        0.06
     }
     pub fn curve_exponent() -> f32 {
-        1.2
+        1.4
     }
     pub fn ema_alpha() -> f32 {
-        0.6
+        0.3
+    }
+    pub fn one_euro_min_cutoff() -> f32 {
+        1.0
+    }
+    pub fn one_euro_beta() -> f32 {
+        0.05
     }
     pub fn max_delta() -> i32 {
-        80
+        40
     }
     pub fn pose_hold_ms() -> u64 {
         80
     }
     pub fn require_unlock() -> bool {
-        true
+        false
+    }
+    pub fn safety_double_tap_disable() -> bool {
+        false
+    }
+    pub fn gyro_x_axis() -> super::GyroAxis {
+        super::GyroAxis::Y
+    }
+    pub fn gyro_y_axis() -> super::GyroAxis {
+        super::GyroAxis::Z
     }
 }

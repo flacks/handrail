@@ -9,6 +9,14 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -19,8 +27,14 @@
         "aarch64-linux"
       ];
 
+      imports = [
+        inputs.treefmt-nix.flakeModule
+        inputs.git-hooks.flakeModule
+      ];
+
       perSystem =
         {
+          config,
           pkgs,
           system,
           lib,
@@ -32,19 +46,38 @@
               "rust-src"
               "rust-analyzer"
               "clippy"
+              "rustfmt"
             ];
           };
 
           craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rustToolchain;
 
-          # System dependencies required by bluer (D-Bus) and evdev (linux headers)
+          # System dependencies required by bluer (D-Bus), evdev (linux
+          # headers), and capnpc (capnp schema compiler).
           nativeBuildInputs = with pkgs; [
             pkg-config
+            capnproto
           ];
 
           buildInputs = with pkgs; [
             dbus
           ];
+
+          # Extra runtime libs required by the iced GUI (winit dlopens these
+          # at runtime — they are NOT linked at build time).
+          guiRuntimeLibs = with pkgs; [
+            wayland
+            libxkbcommon
+            libGL
+            vulkan-loader
+            libx11
+            libxcursor
+            libxi
+            libxrandr
+            fontconfig
+          ];
+
+          guiLibPath = pkgs.lib.makeLibraryPath guiRuntimeLibs;
 
           src = craneLib.cleanCargoSource ./.;
 
@@ -52,14 +85,34 @@
             inherit src nativeBuildInputs buildInputs;
           };
 
-          # Build just the dependencies (for caching)
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          # Build the final binary
           myo-mouse = craneLib.buildPackage (
             commonArgs
             // {
               inherit cargoArtifacts;
+              cargoExtraArgs = "--bin myo-mouse";
+            }
+          );
+
+          myo-mouse-gui =
+            pkgs.runCommand "myo-mouse-gui"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+              }
+              ''
+                mkdir -p $out/bin
+                makeWrapper ${myo-mouse-with-gui}/bin/myo-mouse-gui $out/bin/myo-mouse-gui \
+                  --prefix LD_LIBRARY_PATH : ${guiLibPath}
+                ln -s ${myo-mouse}/bin/myo-mouse $out/bin/myo-mouse
+              '';
+
+          myo-mouse-with-gui = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoExtraArgs = "--features gui";
+              buildInputs = commonArgs.buildInputs ++ guiRuntimeLibs;
             }
           );
         in
@@ -69,10 +122,87 @@
             overlays = [ inputs.rust-overlay.overlays.default ];
           };
 
-          packages.default = myo-mouse;
+          # ── nix fmt ──────────────────────────────────────────────────────
+          # Single source of truth for repo formatting. The `rustfmt` field
+          # is bound to *our* rust-overlay toolchain so `nix fmt` and
+          # `nix develop -c rustfmt` produce byte-identical output.
+          treefmt = {
+            projectRootFile = "flake.nix";
+            programs = {
+              rustfmt = {
+                enable = true;
+                package = rustToolchain;
+              };
+              nixfmt.enable = true; # the modern nixfmt (rfc-style)
+              taplo.enable = true; # TOML formatter for Cargo.toml etc.
+              prettier = {
+                enable = true;
+                includes = [
+                  "*.md"
+                  "*.json"
+                  "*.yaml"
+                  "*.yml"
+                ];
+              };
+            };
+            settings.global.excludes = [
+              "Cargo.lock"
+              "flake.lock"
+              "target/**"
+              "*.capnp" # capnp has no formatter; keep hand-aligned
+              "transcript.md" # prettier mangles code blocks inside it
+              "myo.json" # hardware-specific, not source
+            ];
+          };
 
+          # ── pre-commit hooks ─────────────────────────────────────────────
+          # Pre-commit is the *fast* gate (formatting, sanity checks) that
+          # runs on every commit without needing the full Nix build env.
+          # The deeper gates (clippy, build, tests) live in `nix flake check`
+          # where capnproto, dbus, and pkg-config are properly set up.
+          pre-commit = {
+            check.enable = true;
+            settings = {
+              hooks = {
+                # Reuse treefmt as the formatter hook so the bytes-on-disk
+                # rule is the same one `nix fmt` enforces.
+                treefmt = {
+                  enable = true;
+                  package = config.treefmt.build.wrapper;
+                };
+                # Sanity checks for non-Rust files.
+                check-toml.enable = true;
+                check-yaml.enable = true;
+                check-merge-conflicts.enable = true;
+                end-of-file-fixer = {
+                  enable = true;
+                  excludes = [
+                    "transcript\\.md"
+                    "myo\\.json"
+                  ];
+                };
+                trim-trailing-whitespace = {
+                  enable = true;
+                  excludes = [
+                    "transcript\\.md"
+                    "myo\\.json"
+                  ];
+                };
+              };
+            };
+          };
+
+          # ── packages ─────────────────────────────────────────────────────
+          packages = {
+            default = myo-mouse;
+            daemon = myo-mouse;
+            gui = myo-mouse-gui;
+          };
+
+          # ── dev shell ────────────────────────────────────────────────────
           devShells.default = pkgs.mkShell {
-            inherit nativeBuildInputs buildInputs;
+            nativeBuildInputs = nativeBuildInputs ++ [ config.treefmt.build.wrapper ];
+            buildInputs = buildInputs ++ guiRuntimeLibs;
 
             packages = [
               rustToolchain
@@ -86,23 +216,28 @@
               pkgs.libevdev # evemu-describe
 
               # Cargo dev tools
-              pkgs.cargo-watch # `cargo watch -x run`
-              pkgs.cargo-expand # macro expansion
+              pkgs.cargo-watch
+              pkgs.cargo-expand
             ];
 
-            # Ensure dbus library is on the linker path
             PKG_CONFIG_PATH = "${pkgs.dbus.dev}/lib/pkgconfig";
+            LD_LIBRARY_PATH = guiLibPath;
 
-            # Helpful hints on shell entry
             shellHook = ''
+              # Install git-hooks into .git/hooks once per checkout. Idempotent.
+              ${config.pre-commit.installationScript}
+
               echo ""
               echo "myo-mouse dev shell"
               echo "-------------------"
-              echo "  cargo watch -x 'run -- --help'    rebuild & run on save"
+              echo "  nix fmt                            format the whole tree"
+              echo "  nix flake check                    run pre-commit + clippy + tests"
+              echo "  cargo watch -x 'run -- --help'     rebuild & run on save"
+              echo "  cargo test --features 'gui tui'    run all unit tests"
+              echo ""
               echo "  sudo btmon                         sniff raw BLE traffic"
               echo "  bluetoothctl                       pair / inspect Myo"
               echo "  sudo evtest                        list/inspect uinput devices"
-              echo "  cargo test                         run unit tests"
               echo ""
               echo "Groups needed (one-time nixos-rebuild):"
               echo "  uinput    for /dev/uinput access"
@@ -111,6 +246,8 @@
             '';
           };
 
+          # ── checks ───────────────────────────────────────────────────────
+          # `nix flake check` runs all of these in parallel.
           checks = {
             inherit myo-mouse;
 
@@ -129,7 +266,6 @@
         };
 
       flake = {
-        # NixOS module for running as a systemd user service (optional, for later)
         nixosModules.myo-mouse = import ./nixos/module.nix;
       };
     };

@@ -9,8 +9,8 @@
 ///   - /dev/uinput must be accessible (udev rule sets MODE="0660", GROUP="uinput")
 use anyhow::{Context, Result};
 use evdev::{
-    uinput::{VirtualDevice, VirtualDeviceBuilder},
     AttributeSet, InputEvent, Key, RelativeAxisType,
+    uinput::{VirtualDevice, VirtualDeviceBuilder},
 };
 use tracing::{debug, info};
 
@@ -85,6 +85,12 @@ impl VirtualMouse {
     pub fn right_button(&mut self, pressed: bool) -> Result<()> {
         debug!("RMB: {}", if pressed { "press" } else { "release" });
         self.emit_key(Key::BTN_RIGHT, pressed)
+    }
+
+    /// Press or release the middle mouse button.
+    pub fn middle_button(&mut self, pressed: bool) -> Result<()> {
+        debug!("MMB: {}", if pressed { "press" } else { "release" });
+        self.emit_key(Key::BTN_MIDDLE, pressed)
     }
 
     /// Emit a scroll wheel event. Positive = up, negative = down.

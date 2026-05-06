@@ -86,8 +86,6 @@ pub enum ParseError {
     TooShort { expected: usize, got: usize },
     #[error("unknown pose value: {0:#06x}")]
     UnknownPose(u16),
-    #[error("unknown classifier event type: {0:#04x}")]
-    UnknownClassifierEvent(u8),
     #[error("unknown arm value: {0:#04x}")]
     UnknownArm(u8),
     #[error("io error: {0}")]
@@ -148,8 +146,11 @@ pub fn parse_imu(data: &[u8]) -> Result<ImuData, ParseError> {
 // Classifier event (3 bytes, big-endian)
 // ---------------------------------------------------------------------------
 
-/// myohw_pose_t
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// myohw_pose_t — extended with `Custom(u16)` so unknown / firmware-specific
+/// pose codes (e.g. 0x0400 seen in some builds) are preserved verbatim and
+/// can be bound by the user via the GUI/TUI rather than rejected as parse
+/// errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pose {
     Rest,
     Fist,
@@ -157,22 +158,62 @@ pub enum Pose {
     WaveOut,
     FingersSpread,
     DoubleTap,
+    /// "Unknown" sentinel from firmware (0xFFFF).
     Unknown,
+    /// Any other raw hex value reported by the band.
+    Custom(u16),
+}
+
+impl Pose {
+    /// Wire-format hex value. Round-trips with `from_raw`.
+    pub fn raw(&self) -> u16 {
+        match self {
+            Pose::Rest => 0x0000,
+            Pose::Fist => 0x0001,
+            Pose::WaveIn => 0x0002,
+            Pose::WaveOut => 0x0003,
+            Pose::FingersSpread => 0x0004,
+            Pose::DoubleTap => 0x0005,
+            Pose::Unknown => 0xffff,
+            Pose::Custom(v) => *v,
+        }
+    }
+
+    /// Build from a raw u16. Recognised standard codes map to their named
+    /// variant; everything else becomes `Custom(v)` (never errors).
+    pub fn from_raw(v: u16) -> Self {
+        match v {
+            0x0000 => Pose::Rest,
+            0x0001 => Pose::Fist,
+            0x0002 => Pose::WaveIn,
+            0x0003 => Pose::WaveOut,
+            0x0004 => Pose::FingersSpread,
+            0x0005 => Pose::DoubleTap,
+            0xffff => Pose::Unknown,
+            v => Pose::Custom(v),
+        }
+    }
+
+    /// Default human-friendly name for the standard poses; custom codes get
+    /// a hex literal like "pose_0x0400".
+    pub fn default_name(&self) -> String {
+        match self {
+            Pose::Rest => "rest".into(),
+            Pose::Fist => "fist".into(),
+            Pose::WaveIn => "wave_in".into(),
+            Pose::WaveOut => "wave_out".into(),
+            Pose::FingersSpread => "fingers_spread".into(),
+            Pose::DoubleTap => "double_tap".into(),
+            Pose::Unknown => "unknown".into(),
+            Pose::Custom(v) => format!("pose_{:#06x}", v),
+        }
+    }
 }
 
 impl TryFrom<u16> for Pose {
-    type Error = ParseError;
-    fn try_from(v: u16) -> Result<Self, ParseError> {
-        match v {
-            0x0000 => Ok(Pose::Rest),
-            0x0001 => Ok(Pose::Fist),
-            0x0002 => Ok(Pose::WaveIn),
-            0x0003 => Ok(Pose::WaveOut),
-            0x0004 => Ok(Pose::FingersSpread),
-            0x0005 => Ok(Pose::DoubleTap),
-            0xffff => Ok(Pose::Unknown),
-            v => Err(ParseError::UnknownPose(v)),
-        }
+    type Error = std::convert::Infallible;
+    fn try_from(v: u16) -> Result<Self, Self::Error> {
+        Ok(Pose::from_raw(v))
     }
 }
 
@@ -207,12 +248,17 @@ pub enum XDirection {
 /// myohw_classifier_event_type_t + payload
 #[derive(Debug, Clone)]
 pub enum ClassifierEvent {
-    ArmSynced { arm: Arm, x_direction: XDirection },
+    ArmSynced {
+        arm: Arm,
+        x_direction: XDirection,
+    },
     ArmUnsynced,
     Pose(Pose),
     Unlocked,
     Locked,
     SyncFailed,
+    /// Undocumented event types seen in the wild (e.g. 0x07). Ignored.
+    Unknown,
 }
 
 /// Parse a 3-byte classifier event notification payload.
@@ -225,26 +271,34 @@ pub fn parse_classifier_event(data: &[u8]) -> Result<ClassifierEvent, ParseError
     }
     let event_type = data[0];
     match event_type {
-        0x01 => {
-            // arm_synced
-            let arm = Arm::try_from(data[1])?;
+        // Standard myohw.h events
+        0x01 | 0x07 => {
+            // arm_synced — 0x01 per spec, 0x07 seen in some firmware revisions.
+            // data=[type, arm, x_direction, ...]
+            let arm = Arm::try_from(data[1]).unwrap_or(Arm::Unknown);
             let x_direction = match data[2] {
                 0x01 => XDirection::TowardWrist,
                 0x02 => XDirection::TowardElbow,
                 _ => XDirection::Unknown,
             };
+            tracing::debug!(
+                "ArmSynced: arm={arm:?} x_dir={x_direction:?} (event_type={event_type:#04x})"
+            );
             Ok(ClassifierEvent::ArmSynced { arm, x_direction })
         }
         0x02 => Ok(ClassifierEvent::ArmUnsynced),
         0x03 => {
             let pose_raw = u16::from_be_bytes([data[1], data[2]]);
-            let pose = Pose::try_from(pose_raw)?;
-            Ok(ClassifierEvent::Pose(pose))
+            // Pose::from_raw never errors — unknown codes become Custom(v).
+            Ok(ClassifierEvent::Pose(Pose::from_raw(pose_raw)))
         }
         0x04 => Ok(ClassifierEvent::Unlocked),
         0x05 => Ok(ClassifierEvent::Locked),
         0x06 => Ok(ClassifierEvent::SyncFailed),
-        v => Err(ParseError::UnknownClassifierEvent(v)),
+        v => {
+            tracing::debug!("Unknown classifier event type: {v:#04x} data={data:?}");
+            Ok(ClassifierEvent::Unknown)
+        }
     }
 }
 

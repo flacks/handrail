@@ -1,14 +1,22 @@
 # NixOS module for myo-mouse as a systemd user service.
 #
-# Usage in your NixOS configuration (e.g. system/machine/racecar/default.nix):
+# Usage in your NixOS configuration:
 #
 #   imports = [ inputs.myo-mouse.nixosModules.myo-mouse ];
 #   module.myo-mouse.enable = true;
 #   module.myo-mouse.user = "jean";
+#   module.myo-mouse.touchpadTapToClick = true;  # 1/2/3-finger = L/R/M click
 #
-# One-time system requirements (add to racecar NixOS config):
+# One-time system requirements (auto-applied when this module is enabled):
 #   hardware.uinput.enable = true;
-#   users.users.jean.extraGroups = [ "uinput" "bluetooth" ];
+#   users.users.<you>.extraGroups = [ "uinput" "bluetooth" ];
+#
+# Tandem-input model:
+#   The Myo drives the cursor (motion). The laptop touchpad drives clicks via
+#   libinput tap-to-click — 1-finger = LMB, 2-finger = RMB, 3-finger = MMB.
+#   Both feed the same global pointer, so tapping the touchpad clicks at
+#   wherever the Myo last steered. This is far faster than waiting for the
+#   Myo's pose classifier.
 {
   config,
   lib,
@@ -16,6 +24,7 @@
   inputs,
   ...
 }:
+
 let
   cfg = config.module.myo-mouse;
 in
@@ -46,6 +55,27 @@ in
       default = "info";
       description = "Log verbosity: error, warn, info, debug, trace.";
     };
+
+    touchpadTapToClick = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Enable libinput tap-to-click on touchpads with 1-finger = left,
+        2-finger = right, 3-finger = middle. This is the recommended setup
+        for the tandem-input model where the Myo drives the cursor and the
+        touchpad drives clicks. Disable if you have an existing libinput
+        configuration you want to keep.
+      '';
+    };
+
+    installGui = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Install the iced calibration GUI (`myo-mouse-gui`) into the user's
+        environment. Off by default to keep the closure small.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -56,6 +86,29 @@ in
     users.users.${cfg.user}.extraGroups = lib.mkAfter [
       "uinput"
       "bluetooth"
+    ];
+
+    # Tandem-input touchpad config — make taps issue real button events. Two
+    # paths: services.libinput.touchpad (NixOS abstraction) and a raw udev
+    # rule fallback for Wayland compositors that bypass the NixOS option.
+    services.libinput = lib.mkIf cfg.touchpadTapToClick {
+      enable = lib.mkDefault true;
+      touchpad = {
+        tapping = true;
+        # 1f=L, 2f=R, 3f=M — the only mapping libinput supports here. The
+        # alternative ("lmr") puts middle on 2-finger which is less ergonomic
+        # for tandem input (right-click is used much more often).
+        tappingButtonMap = "lrm";
+        # Tap-and-drag matches normal touchpad UX so dragging files still works.
+        tappingDragLock = true;
+      };
+    };
+
+    environment.systemPackages = lib.optionals cfg.installGui [
+      (inputs.myo-mouse.packages.${pkgs.system}.default.overrideAttrs (_: {
+        # The GUI binary requires the `gui` cargo feature.
+        cargoExtraArgs = "--features gui";
+      }))
     ];
 
     # Systemd user service
@@ -83,12 +136,14 @@ in
           in
           "${inputs.myo-mouse.packages.${pkgs.system}.default}/bin/myo-mouse ${args}";
 
-        # Security hardening
+        # Security hardening. Keep RuntimeDirectory writable so the IPC socket
+        # at $XDG_RUNTIME_DIR/myo-mouse.sock can be created.
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         PrivateTmp = true;
         PrivateNetwork = false; # needs Bluetooth
+        RuntimeDirectory = "myo-mouse";
       };
     };
   };

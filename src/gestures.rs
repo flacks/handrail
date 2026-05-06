@@ -1,42 +1,37 @@
 /// Gesture state machine: classifier events → Actions.
 ///
-/// State diagram:
+/// In the post-OperatingMode redesign, this module is no longer the source
+/// of truth for "is the mouse active?". The daemon owns an `OperatingMode`
+/// that the GUI/TUI controls explicitly; the gesture processor is told the
+/// current mode via `set_mode()` and gates pose actions accordingly.
 ///
-///   [Disconnected]
-///     → ArmSynced  → [Locked]          (vibrate Medium)
-///
-///   [Locked]
-///     → ArmUnsynced → [Disconnected]   (vibrate Long)
-///     → DoubleTap   → [Unlocked]       (vibrate Short)
-///     → Other poses → ignored
-///
-///   [Unlocked] — mouse is active
-///     → rest pose → no action (IMU mouse movement continues)
-///     → fist      → LMB press/release
-///     → wave_in   → scroll up
-///     → wave_out  → scroll down
-///     → fingers_spread → RMB click
-///     → double_tap → [Locked]          (vibrate Short)
-///     → ArmUnsynced → [Disconnected]   (vibrate Long)
-///
-/// When `require_unlock = false`, ArmSynced goes directly to [Unlocked].
-use crate::config::GestureConfig;
-use crate::protocol::{ClassifierEvent, Pose};
+/// Arm-sync events still flow through here (to vibrate, reset on sync, and
+/// emit `ArmDetected` for axis-mapping), but the lock/unlock concept is gone.
+/// Double-tap is a no-op by default; if the user opts into
+/// `safety_double_tap_disable`, double-tap from `Mouse` mode flips to
+/// `Disabled` so the user can kill cursor control from the band itself.
+use crate::config::{GestureConfig, OperatingMode, PoseAction};
+use crate::protocol::{Arm, ClassifierEvent, Pose, VibrationKind, XDirection};
 use std::time::{Duration, Instant};
 
-/// High-level actions emitted to the input layer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// Press or release mouse button 1 (left click).
     LeftButton(ButtonState),
-    /// Press or release mouse button 2 (right click).
     RightButton(ButtonState),
-    /// Scroll wheel: positive = up, negative = down.
+    MiddleButton(ButtonState),
     Scroll(i32),
-    /// Vibrate the armband.
-    Vibrate(crate::protocol::VibrationKind),
-    /// Mouse mode toggled — used for logging/display.
-    MouseModeChanged(bool),
+    Vibrate(VibrationKind),
+    /// Arm orientation reported by the Myo classifier — used by IMU layer to
+    /// flip axis signs.
+    ArmDetected {
+        arm: Arm,
+        x_direction: XDirection,
+    },
+    /// Force-recenter the IMU pointing reference (kills accumulated drift).
+    Recenter,
+    /// Request that the daemon switch to the given mode. Currently only used
+    /// by the safety-double-tap path.
+    RequestMode(OperatingMode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,95 +40,96 @@ pub enum ButtonState {
     Released,
 }
 
-/// Internal FSM state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// No arm sync yet (or after arm_unsynced).
-    Unsynced,
-    /// Arm synced, but mouse locked (double_tap required to unlock).
-    Locked,
-    /// Mouse active: IMU drives cursor, poses drive clicks.
-    Unlocked,
-}
-
-/// Tracks the current pose being held and when it started, to apply hold_ms gating.
 struct PoseHold {
     pose: Pose,
     started_at: Instant,
-    /// Has this hold already fired its action?
     fired: bool,
 }
 
 pub struct GestureProcessor {
     cfg: GestureConfig,
-    state: State,
+    mode: OperatingMode,
     current_hold: Option<PoseHold>,
-    /// Whether a button is currently pressed (to generate release events).
     lmb_pressed: bool,
     rmb_pressed: bool,
+    mmb_pressed: bool,
 }
 
 impl GestureProcessor {
-    pub fn new(cfg: GestureConfig) -> Self {
+    pub fn new(cfg: GestureConfig, initial_mode: OperatingMode) -> Self {
         Self {
             cfg,
-            state: State::Unsynced,
+            mode: initial_mode,
             current_hold: None,
             lmb_pressed: false,
             rmb_pressed: false,
+            mmb_pressed: false,
         }
     }
 
-    /// Returns true if the mouse should currently be active (sending cursor deltas).
-    pub fn mouse_active(&self) -> bool {
-        self.state == State::Unlocked
+    pub fn set_config(&mut self, cfg: GestureConfig) {
+        self.cfg = cfg;
     }
 
-    /// Process a classifier event. Returns a list of actions to perform.
+    /// Apply an externally-chosen operating mode. On a transition out of
+    /// `Mouse`, releases any held buttons so we don't strand a press event.
+    pub fn set_mode(&mut self, mode: OperatingMode) -> Vec<Action> {
+        if self.mode == mode {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        if self.mode == OperatingMode::Mouse {
+            actions.extend(self.release_all_buttons());
+            self.current_hold = None;
+        }
+        self.mode = mode;
+        actions
+    }
+
+    pub fn mode(&self) -> OperatingMode {
+        self.mode
+    }
+
+    /// Convenience for the IMU forwarding path.
+    pub fn mouse_active(&self) -> bool {
+        self.mode == OperatingMode::Mouse
+    }
+
     pub fn handle_event(&mut self, event: &ClassifierEvent) -> Vec<Action> {
         let mut actions = Vec::new();
 
         match event {
-            ClassifierEvent::ArmSynced { .. } => {
-                // Release any held buttons on arm resync
+            ClassifierEvent::ArmSynced { arm, x_direction } => {
                 actions.extend(self.release_all_buttons());
                 self.current_hold = None;
-
-                if self.cfg.require_unlock {
-                    self.state = State::Locked;
-                } else {
-                    self.state = State::Unlocked;
-                    actions.push(Action::MouseModeChanged(true));
-                }
-                actions.push(Action::Vibrate(crate::protocol::VibrationKind::Medium));
+                actions.push(Action::ArmDetected {
+                    arm: *arm,
+                    x_direction: *x_direction,
+                });
+                actions.push(Action::Vibrate(VibrationKind::Medium));
             }
 
             ClassifierEvent::ArmUnsynced => {
                 actions.extend(self.release_all_buttons());
                 self.current_hold = None;
-
-                let was_active = self.state == State::Unlocked;
-                self.state = State::Unsynced;
-                if was_active {
-                    actions.push(Action::MouseModeChanged(false));
-                }
-                actions.push(Action::Vibrate(crate::protocol::VibrationKind::Long));
+                actions.push(Action::Vibrate(VibrationKind::Long));
             }
 
             ClassifierEvent::Pose(pose) => {
                 actions.extend(self.handle_pose(*pose));
             }
 
-            // Locked/Unlocked events from firmware (we manage our own lock state,
-            // but we can use these for diagnostics if needed)
-            ClassifierEvent::Locked | ClassifierEvent::Unlocked | ClassifierEvent::SyncFailed => {}
+            ClassifierEvent::Locked
+            | ClassifierEvent::Unlocked
+            | ClassifierEvent::SyncFailed
+            | ClassifierEvent::Unknown => {}
         }
 
         actions
     }
 
-    /// Poll — call this at IMU rate (50 Hz) to check for held pose timeouts.
-    /// Returns any actions triggered by pose-hold timers expiring.
+    /// Tick the hold timer (call at IMU rate). Fires actions for held poses
+    /// once they pass `pose_hold_ms`.
     pub fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
 
@@ -155,14 +151,13 @@ impl GestureProcessor {
     fn handle_pose(&mut self, pose: Pose) -> Vec<Action> {
         let mut actions = Vec::new();
 
-        // Release button if transitioning away from a held pose
+        // Release any held button if we're transitioning to a different pose.
         if let Some(hold) = &self.current_hold {
             if hold.pose != pose {
                 actions.extend(self.release_all_buttons());
             }
         }
 
-        // Update hold tracker
         if self.current_hold.as_ref().map(|h| h.pose) != Some(pose) {
             self.current_hold = Some(PoseHold {
                 pose,
@@ -171,37 +166,66 @@ impl GestureProcessor {
             });
         }
 
-        // Immediate actions for state-changing poses (don't wait for hold timer)
-        match (self.state, pose) {
-            (State::Locked, Pose::DoubleTap) => {
-                self.state = State::Unlocked;
-                self.current_hold = None;
-                actions.push(Action::MouseModeChanged(true));
-                actions.push(Action::Vibrate(crate::protocol::VibrationKind::Short));
-            }
-            (State::Unlocked, Pose::DoubleTap) => {
-                actions.extend(self.release_all_buttons());
-                self.state = State::Locked;
-                self.current_hold = None;
-                actions.push(Action::MouseModeChanged(false));
-                actions.push(Action::Vibrate(crate::protocol::VibrationKind::Short));
-            }
-            _ => {
-                // Other pose actions are gated by hold timer (via poll())
-            }
+        // Double-tap: only acts if the user opted in to the safety toggle. From
+        // Mouse mode we drop to Disabled (kill switch); from Disabled we stay
+        // disabled (we deliberately don't auto-enable from the band — mode
+        // changes are explicit through GUI/TUI by design).
+        if pose == Pose::DoubleTap
+            && self.cfg.safety_double_tap_disable
+            && self.mode == OperatingMode::Mouse
+        {
+            actions.extend(self.release_all_buttons());
+            self.current_hold = None;
+            actions.push(Action::RequestMode(OperatingMode::Disabled));
+            actions.push(Action::Vibrate(VibrationKind::Short));
         }
 
         actions
     }
 
-    /// Fire the action corresponding to a held pose (called after hold_ms).
+    /// Fire the configured action for a held pose.
     fn fire_pose_action(&mut self, pose: Pose) -> Vec<Action> {
-        if self.state != State::Unlocked {
+        if self.mode != OperatingMode::Mouse {
             return vec![];
         }
 
-        match pose {
-            Pose::Fist => {
+        let action_kind = match pose {
+            Pose::Fist => self.cfg.bindings.fist,
+            Pose::FingersSpread => self.cfg.bindings.fingers_spread,
+            Pose::WaveIn => self.cfg.bindings.wave_in,
+            Pose::WaveOut => self.cfg.bindings.wave_out,
+            Pose::Custom(raw) => {
+                // Look up by raw hex value among user-defined custom bindings.
+                match self
+                    .cfg
+                    .bindings
+                    .custom
+                    .iter()
+                    .find(|c| c.raw_hex == raw)
+                    .map(|c| c.action)
+                {
+                    Some(a) => a,
+                    None => return vec![],
+                }
+            }
+            Pose::Rest | Pose::DoubleTap | Pose::Unknown => return vec![],
+        };
+
+        match action_kind {
+            PoseAction::None => vec![],
+            PoseAction::LeftClick => vec![
+                Action::LeftButton(ButtonState::Pressed),
+                Action::LeftButton(ButtonState::Released),
+            ],
+            PoseAction::RightClick => vec![
+                Action::RightButton(ButtonState::Pressed),
+                Action::RightButton(ButtonState::Released),
+            ],
+            PoseAction::MiddleClick => vec![
+                Action::MiddleButton(ButtonState::Pressed),
+                Action::MiddleButton(ButtonState::Released),
+            ],
+            PoseAction::LeftButtonHold => {
                 if !self.lmb_pressed {
                     self.lmb_pressed = true;
                     vec![Action::LeftButton(ButtonState::Pressed)]
@@ -209,24 +233,12 @@ impl GestureProcessor {
                     vec![]
                 }
             }
-            Pose::FingersSpread => {
-                // Right click: press + immediate release (single click, not hold)
-                vec![
-                    Action::RightButton(ButtonState::Pressed),
-                    Action::RightButton(ButtonState::Released),
-                ]
-            }
-            Pose::WaveIn => {
-                vec![Action::Scroll(3)] // scroll up
-            }
-            Pose::WaveOut => {
-                vec![Action::Scroll(-3)] // scroll down
-            }
-            Pose::Rest | Pose::DoubleTap | Pose::Unknown => vec![],
+            PoseAction::ScrollUp => vec![Action::Scroll(3)],
+            PoseAction::ScrollDown => vec![Action::Scroll(-3)],
+            PoseAction::Recenter => vec![Action::Recenter],
         }
     }
 
-    /// Release all currently-pressed buttons.
     fn release_all_buttons(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.lmb_pressed {
@@ -237,24 +249,26 @@ impl GestureProcessor {
             self.rmb_pressed = false;
             actions.push(Action::RightButton(ButtonState::Released));
         }
+        if self.mmb_pressed {
+            self.mmb_pressed = false;
+            actions.push(Action::MiddleButton(ButtonState::Released));
+        }
         actions
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GestureConfig;
+    use crate::config::{GestureConfig, OperatingMode, PoseAction, PoseBindings};
     use crate::protocol::{Arm, ClassifierEvent, Pose, XDirection};
 
     fn default_cfg() -> GestureConfig {
         GestureConfig {
-            pose_hold_ms: 0, // Instant fire for tests
-            require_unlock: true,
+            pose_hold_ms: 0,
+            require_unlock: false,
+            safety_double_tap_disable: false,
+            bindings: PoseBindings::default(),
         }
     }
 
@@ -266,94 +280,123 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_state_unsynced() {
-        let mut gp = GestureProcessor::new(default_cfg());
+    fn defaults_to_disabled_and_ignores_poses() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::default());
         assert!(!gp.mouse_active());
-        // Pose events before sync are ignored
-        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
-        assert!(actions.is_empty());
+        gp.handle_event(&arm_synced());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        let actions = gp.poll();
+        // Fist would normally do LeftButtonHold, but we're in Disabled mode.
+        assert!(
+            actions.is_empty(),
+            "expected no actions while disabled, got {:?}",
+            actions
+        );
     }
 
     #[test]
-    fn test_arm_sync_enters_locked() {
-        let mut gp = GestureProcessor::new(default_cfg());
+    fn arm_sync_emits_arm_detected_in_any_mode() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Disabled);
         let actions = gp.handle_event(&arm_synced());
-        assert!(!gp.mouse_active()); // require_unlock=true → stays locked
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::Vibrate(crate::protocol::VibrationKind::Medium))));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::ArmDetected {
+                arm: Arm::Right,
+                x_direction: XDirection::TowardWrist
+            }
+        )));
     }
 
     #[test]
-    fn test_double_tap_unlocks() {
-        let mut gp = GestureProcessor::new(default_cfg());
+    fn set_mode_to_mouse_enables_pose_actions() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Disabled);
+        gp.set_mode(OperatingMode::Mouse);
         gp.handle_event(&arm_synced());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        let actions = gp.poll();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::LeftButton(ButtonState::Pressed)))
+        );
+    }
+
+    #[test]
+    fn safety_double_tap_disables_from_mouse() {
+        let mut cfg = default_cfg();
+        cfg.safety_double_tap_disable = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
         let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap));
-        assert!(gp.mouse_active());
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::MouseModeChanged(true))));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::RequestMode(OperatingMode::Disabled)))
+        );
     }
 
     #[test]
-    fn test_double_tap_locks_again() {
-        let mut gp = GestureProcessor::new(default_cfg());
-        gp.handle_event(&arm_synced());
-        gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap)); // unlock
-        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap)); // lock
-        assert!(!gp.mouse_active());
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::MouseModeChanged(false))));
+    fn safety_double_tap_does_not_enable_from_disabled() {
+        let mut cfg = default_cfg();
+        cfg.safety_double_tap_disable = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Disabled);
+        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap));
+        assert!(!actions.iter().any(|a| matches!(a, Action::RequestMode(_))));
     }
 
     #[test]
-    fn test_arm_unsynced_from_unlocked() {
-        let mut gp = GestureProcessor::new(default_cfg());
-        gp.handle_event(&arm_synced());
-        gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap)); // unlock
-        let actions = gp.handle_event(&ClassifierEvent::ArmUnsynced);
-        assert!(!gp.mouse_active());
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::MouseModeChanged(false))));
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::Vibrate(crate::protocol::VibrationKind::Long))));
+    fn double_tap_no_op_when_safety_off() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
+        let actions = gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap));
+        assert!(!actions.iter().any(|a| matches!(a, Action::RequestMode(_))));
     }
 
     #[test]
-    fn test_no_unlock_required_mode() {
-        let cfg = GestureConfig {
-            require_unlock: false,
-            ..default_cfg()
-        };
-        let mut gp = GestureProcessor::new(cfg);
-        gp.handle_event(&arm_synced());
-        assert!(gp.mouse_active()); // should be immediately active
+    fn set_mode_releases_held_buttons() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        gp.poll(); // press LMB
+        let actions = gp.set_mode(OperatingMode::Disabled);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::LeftButton(ButtonState::Released)))
+        );
     }
 
     #[test]
-    fn test_fist_fires_lmb_after_hold() {
-        let mut gp = GestureProcessor::new(default_cfg()); // pose_hold_ms=0 → instant
+    fn fingers_spread_default_is_middle_click() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
         gp.handle_event(&arm_synced());
-        gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap)); // unlock
-        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist)); // start hold
-        let actions = gp.poll(); // poll with hold_ms=0 → fires immediately
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::LeftButton(ButtonState::Pressed))));
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        let actions = gp.poll();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::MiddleButton(ButtonState::Pressed)))
+        );
     }
 
     #[test]
-    fn test_scroll_up_from_wave_in() {
-        let mut gp = GestureProcessor::new(default_cfg());
+    fn custom_binding_recenter() {
+        let mut cfg = default_cfg();
+        cfg.bindings.fist = PoseAction::Recenter;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
         gp.handle_event(&arm_synced());
-        gp.handle_event(&ClassifierEvent::Pose(Pose::DoubleTap));
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        let actions = gp.poll();
+        assert!(actions.iter().any(|a| matches!(a, Action::Recenter)));
+    }
+
+    #[test]
+    fn scroll_up_from_wave_in() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
+        gp.handle_event(&arm_synced());
         gp.handle_event(&ClassifierEvent::Pose(Pose::WaveIn));
         let actions = gp.poll();
-        assert!(actions
-            .iter()
-            .any(|a| matches!(a, Action::Scroll(v) if *v > 0)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Scroll(v) if *v > 0))
+        );
     }
 }

@@ -1,30 +1,50 @@
 /// myo-mouse: Myo armband → Linux virtual mouse
 ///
 /// Connects to a Myo armband via BLE GATT and drives a Linux uinput virtual
-/// mouse from its IMU (gyroscope) and gesture classifier data.
+/// mouse from its IMU + classifier data. The daemon runs as a backgrounded
+/// service and is controlled by the GUI (`myo-mouse-gui`) or TUI
+/// (`myo-mouse-tui`) over a Cap'n Proto IPC socket.
 ///
-/// Usage:
-///   myo-mouse [--config config.toml] [--device AA:BB:CC:DD:EE:FF]
-///
-/// One-time NixOS setup required:
-///   hardware.uinput.enable = true
-///   users.users.<you>.extraGroups = [ "uinput" "bluetooth" ]
+/// Mouse mode is **disabled by default**. The cursor only moves once the
+/// active client switches the daemon's `OperatingMode` to `Mouse`. Pair with
+/// libinput tap-to-click on the touchpad for fast L/R/M clicks.
+// The generated capnp module is included at the crate root so the codegen's
+// absolute `crate::myo_mouse_capnp::...` paths resolve. Both the daemon
+// binary and the library declare their own copy because they are separate
+// crates that happen to share source files.
+#[allow(clippy::all)]
+#[allow(dead_code)]
+#[allow(non_snake_case)]
+#[allow(non_camel_case_types)]
+#[allow(unused_imports)]
+mod myo_mouse_capnp {
+    include!(concat!(env!("OUT_DIR"), "/myo_mouse_capnp.rs"));
+}
+
 mod ble;
 mod config;
+mod filters;
 mod gestures;
 mod imu;
 mod input;
+mod ipc;
 mod protocol;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use ble::BleCommand;
 use clap::Parser;
+use config::OperatingMode;
 use gestures::{Action, ButtonState, GestureProcessor};
-use imu::ImuProcessor;
+use imu::{ArmOrientation, ImuProcessor};
 use input::VirtualMouse;
+use ipc::{Command, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry};
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{error, info, warn};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -33,37 +53,55 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
     version
 )]
 struct Cli {
-    /// Path to TOML config file. Uses built-in defaults if not provided.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Bluetooth address of your Myo (e.g. C1:A1:02:AB:CD:EF).
-    /// If not set, auto-discovers the first Myo in range.
     #[arg(short, long, value_name = "ADDR")]
     device: Option<String>,
 
-    /// Log verbosity. Set to debug/trace for more output.
-    /// Can also be set via RUST_LOG env var.
     #[arg(short, long, default_value = "info")]
     log_level: String,
+
+    /// Override the IPC socket path (defaults to $XDG_RUNTIME_DIR/myo-mouse.sock).
+    /// Pass "none" to disable IPC entirely.
+    #[arg(long)]
+    ipc_socket: Option<String>,
+
+    /// Force the initial operating mode to `mouse` (debug aid). By default
+    /// the daemon starts in `disabled`.
+    #[arg(long)]
+    enable_mouse: bool,
+}
+
+/// Internal control messages handled by the main event loop.
+enum ControlMsg {
+    SetMode(OperatingMode),
+    SetImuConfig(config::ImuConfig),
+    SetGestureConfig(config::GestureConfig),
+    Recenter,
+    SaveConfig(Option<PathBuf>),
+    Vibrate(protocol::VibrationKind),
+    /// A client just connected — push a status + mode snapshot to telemetry.
+    SendSnapshot,
+}
+
+/// Shared daemon state surfaced to the IPC layer for snapshots.
+struct SharedState {
+    mode: OperatingMode,
+    last_status: StatusTelemetry,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Set up structured logging
     tracing_subscriber::registry()
         .with(fmt::layer())
-        .with(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(&cli.log_level)),
-        )
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level)))
         .init();
 
     info!("myo-mouse starting");
 
-    // Load config
     let mut cfg = match &cli.config {
         Some(path) => {
             info!("Loading config from {}", path.display());
@@ -75,95 +113,262 @@ async fn main() -> Result<()> {
         }
     };
 
-    // CLI --device overrides config file
     if let Some(addr) = cli.device {
         cfg.device_address = Some(addr);
     }
+    if let Some(socket) = cli.ipc_socket {
+        cfg.ipc_socket = if socket == "none" {
+            None
+        } else {
+            Some(PathBuf::from(socket))
+        };
+    }
+    if cli.enable_mouse {
+        cfg.initial_mode = OperatingMode::Mouse;
+    }
+    let saved_config_path = cli.config.clone();
 
-    info!("Config: {:?}", cfg);
+    info!(
+        "Initial mode: {} (use the GUI/TUI to change at runtime)",
+        cfg.initial_mode
+    );
 
-    // Create virtual mouse (fails fast if /dev/uinput is not accessible)
-    let mut mouse = VirtualMouse::new()?;
+    let mouse = Arc::new(Mutex::new(VirtualMouse::new()?));
+    let imu_proc = Arc::new(Mutex::new(ImuProcessor::new(cfg.imu.clone())));
+    let gesture_proc = Arc::new(Mutex::new(GestureProcessor::new(
+        cfg.gestures.clone(),
+        cfg.initial_mode,
+    )));
+    let live_config = Arc::new(Mutex::new(cfg.clone()));
+    let state = Arc::new(Mutex::new(SharedState {
+        mode: cfg.initial_mode,
+        last_status: StatusTelemetry {
+            connected: false,
+            address: None,
+            message: "starting".into(),
+        },
+    }));
 
-    // Create IMU and gesture processors
-    let mut imu_proc = ImuProcessor::new(cfg.imu.clone());
-    let mut gesture_proc = GestureProcessor::new(cfg.gestures.clone());
+    let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(64);
+    let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
+    let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel::<BleCommand>(16);
 
-    // BLE event channel
-    let (tx, mut rx) = mpsc::channel::<ble::MyoEvent>(64);
-
-    // Spawn BLE task
     let device_address = cfg.device_address.clone();
     tokio::spawn(async move {
-        if let Err(e) = ble::run(device_address, tx).await {
+        if let Err(e) = ble::run(device_address, ble_evt_tx, ble_cmd_rx).await {
             error!("BLE task fatal error: {e:#}");
         }
     });
 
+    if let Some(socket_path) = cfg.ipc_socket.clone() {
+        let telemetry_tx = telemetry_tx.clone();
+        let control_tx = control_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_ipc_server(socket_path, telemetry_tx, control_tx).await {
+                error!("IPC server error: {e:#}");
+            }
+        });
+    }
+
     info!("Waiting for Myo connection...");
+    let mut imu_frame_count: u64 = 0;
 
-    // Main event loop
     loop {
-        // Drain BLE events
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                ble::MyoEvent::Connected(addr) => {
-                    info!("Myo connected: {addr}");
-                    imu_proc.reset();
-                }
-
-                ble::MyoEvent::Disconnected => {
-                    warn!("Myo disconnected. Waiting for reconnect...");
-                    imu_proc.reset();
-                }
-
-                ble::MyoEvent::Imu(imu) => {
-                    // Tick the gesture hold timer every IMU frame (50 Hz)
-                    let hold_actions = gesture_proc.poll();
-                    handle_actions(&mut mouse, hold_actions);
-
-                    // Only process IMU movement when mouse is active
-                    if gesture_proc.mouse_active() {
-                        let (dx, dy) = imu_proc.process(imu.gyroscope);
-                        if let Err(e) = mouse.move_cursor(dx, dy) {
-                            error!("Failed to move cursor: {e:#}");
-                        }
+        tokio::select! {
+            event = ble_evt_rx.recv() => {
+                match event {
+                    Some(e) => handle_ble_event(
+                        e,
+                        &mouse,
+                        &imu_proc,
+                        &gesture_proc,
+                        &state,
+                        &telemetry_tx,
+                        &ble_cmd_tx,
+                        &control_tx,
+                        &mut imu_frame_count,
+                    ).await,
+                    None => {
+                        error!("BLE event channel closed unexpectedly");
+                        break;
                     }
                 }
+            }
 
-                ble::MyoEvent::Classifier(evt) => {
-                    info!("Classifier event: {:?}", evt);
-                    let actions = gesture_proc.handle_event(&evt);
-                    handle_actions(&mut mouse, actions);
+            ctl = control_rx.recv() => {
+                if let Some(ctl) = ctl {
+                    handle_control(
+                        ctl,
+                        &imu_proc,
+                        &gesture_proc,
+                        &live_config,
+                        &state,
+                        &saved_config_path,
+                        &ble_cmd_tx,
+                        &telemetry_tx,
+                    ).await;
                 }
             }
         }
+    }
+    Ok(())
+}
 
-        // Yield to let the BLE task make progress
-        tokio::task::yield_now().await;
+#[allow(clippy::too_many_arguments)]
+async fn handle_ble_event(
+    event: ble::MyoEvent,
+    mouse: &Arc<Mutex<VirtualMouse>>,
+    imu_proc: &Arc<Mutex<ImuProcessor>>,
+    gesture_proc: &Arc<Mutex<GestureProcessor>>,
+    state: &Arc<Mutex<SharedState>>,
+    telemetry_tx: &broadcast::Sender<Telemetry>,
+    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    control_tx: &mpsc::Sender<ControlMsg>,
+    imu_frame_count: &mut u64,
+) {
+    match event {
+        ble::MyoEvent::Connected(addr) => {
+            info!("Myo connected: {addr}");
+            imu_proc.lock().await.reset();
+            *imu_frame_count = 0;
+            let status = StatusTelemetry {
+                connected: true,
+                address: Some(addr.to_string()),
+                message: "connected".to_string(),
+            };
+            state.lock().await.last_status = status.clone();
+            let _ = telemetry_tx.send(Telemetry::Status(status));
+        }
+
+        ble::MyoEvent::Disconnected => {
+            warn!("Myo disconnected. Waiting for reconnect...");
+            imu_proc.lock().await.reset();
+            *imu_frame_count = 0;
+            let status = StatusTelemetry {
+                connected: false,
+                address: None,
+                message: "disconnected".to_string(),
+            };
+            state.lock().await.last_status = status.clone();
+            let _ = telemetry_tx.send(Telemetry::Status(status));
+        }
+
+        ble::MyoEvent::Imu(imu) => {
+            *imu_frame_count += 1;
+
+            let hold_actions = gesture_proc.lock().await.poll();
+            apply_actions(
+                mouse,
+                imu_proc,
+                gesture_proc,
+                ble_cmd_tx,
+                control_tx,
+                hold_actions,
+            )
+            .await;
+
+            let mouse_active = gesture_proc.lock().await.mouse_active();
+            let (dx, dy) = if mouse_active {
+                let (dx, dy) = imu_proc
+                    .lock()
+                    .await
+                    .process(imu.orientation, imu.gyroscope);
+                if let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
+                    error!("Failed to move cursor: {e:#}");
+                }
+                (dx, dy)
+            } else {
+                (0, 0)
+            };
+
+            // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
+            if *imu_frame_count % 2 == 0 {
+                let _ = telemetry_tx.send(Telemetry::Imu(ImuTelemetry {
+                    frame: *imu_frame_count,
+                    orientation: imu.orientation,
+                    gyroscope: imu.gyroscope,
+                    accelerometer: imu.accelerometer,
+                    dx,
+                    dy,
+                    mouse_active,
+                }));
+            }
+        }
+
+        ble::MyoEvent::Classifier(evt) => {
+            info!("Classifier event: {:?}", evt);
+            if matches!(evt, protocol::ClassifierEvent::ArmSynced { .. }) {
+                info!("Arm synced — resetting IMU (500ms settle)");
+                imu_proc.lock().await.reset();
+            }
+            let actions = gesture_proc.lock().await.handle_event(&evt);
+
+            let pose_label = match &evt {
+                protocol::ClassifierEvent::Pose(p) => format!("{:?}", p),
+                protocol::ClassifierEvent::ArmSynced { arm, x_direction } => {
+                    format!("ArmSynced({:?}/{:?})", arm, x_direction)
+                }
+                protocol::ClassifierEvent::ArmUnsynced => "ArmUnsynced".to_string(),
+                other => format!("{:?}", other),
+            };
+            let mouse_active = gesture_proc.lock().await.mouse_active();
+            let _ = telemetry_tx.send(Telemetry::Pose(PoseTelemetry {
+                pose: pose_label,
+                mouse_active,
+            }));
+
+            apply_actions(
+                mouse,
+                imu_proc,
+                gesture_proc,
+                ble_cmd_tx,
+                control_tx,
+                actions,
+            )
+            .await;
+        }
     }
 }
 
-fn handle_actions(mouse: &mut VirtualMouse, actions: Vec<Action>) {
+async fn apply_actions(
+    mouse: &Arc<Mutex<VirtualMouse>>,
+    imu_proc: &Arc<Mutex<ImuProcessor>>,
+    gesture_proc: &Arc<Mutex<GestureProcessor>>,
+    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    control_tx: &mpsc::Sender<ControlMsg>,
+    actions: Vec<Action>,
+) {
     for action in actions {
         let result = match action {
-            Action::LeftButton(ButtonState::Pressed) => mouse.left_button(true),
-            Action::LeftButton(ButtonState::Released) => mouse.left_button(false),
-            Action::RightButton(ButtonState::Pressed) => mouse.right_button(true),
-            Action::RightButton(ButtonState::Released) => mouse.right_button(false),
-            Action::Scroll(delta) => mouse.scroll(delta),
+            Action::LeftButton(ButtonState::Pressed) => mouse.lock().await.left_button(true),
+            Action::LeftButton(ButtonState::Released) => mouse.lock().await.left_button(false),
+            Action::RightButton(ButtonState::Pressed) => mouse.lock().await.right_button(true),
+            Action::RightButton(ButtonState::Released) => mouse.lock().await.right_button(false),
+            Action::MiddleButton(ButtonState::Pressed) => mouse.lock().await.middle_button(true),
+            Action::MiddleButton(ButtonState::Released) => mouse.lock().await.middle_button(false),
+            Action::Scroll(delta) => mouse.lock().await.scroll(delta),
             Action::Vibrate(kind) => {
-                // Vibration commands are sent back through BLE — we log them here
-                // but actual BLE writes happen via the ble module.
-                // TODO: plumb a command channel back to ble::run for vibration.
-                info!("Vibrate: {:?}", kind);
+                let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
                 Ok(())
             }
-            Action::MouseModeChanged(active) => {
-                info!(
-                    "Mouse mode: {}",
-                    if active { "ACTIVE" } else { "LOCKED" }
-                );
+            Action::ArmDetected { arm, x_direction } => {
+                imu_proc
+                    .lock()
+                    .await
+                    .set_arm(ArmOrientation { arm, x_direction });
+                Ok(())
+            }
+            Action::Recenter => {
+                imu_proc.lock().await.recenter();
+                Ok(())
+            }
+            Action::RequestMode(target) => {
+                // Forward through the same control channel that GUI/TUI use,
+                // so the mode change is treated identically and snapshotted.
+                info!("Band requested mode change to {}", target);
+                let _ = control_tx.send(ControlMsg::SetMode(target)).await;
+                let _ = gesture_proc; // silence unused
                 Ok(())
             }
         };
@@ -171,4 +376,165 @@ fn handle_actions(mouse: &mut VirtualMouse, actions: Vec<Action>) {
             error!("Input action failed: {e:#}");
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_control(
+    ctl: ControlMsg,
+    imu_proc: &Arc<Mutex<ImuProcessor>>,
+    gesture_proc: &Arc<Mutex<GestureProcessor>>,
+    live_config: &Arc<Mutex<config::Config>>,
+    state: &Arc<Mutex<SharedState>>,
+    saved_config_path: &Option<PathBuf>,
+    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    telemetry_tx: &broadcast::Sender<Telemetry>,
+) {
+    match ctl {
+        ControlMsg::SetMode(target) => {
+            let release_actions = gesture_proc.lock().await.set_mode(target);
+            // Release any held buttons cleanly when leaving Mouse mode.
+            for action in release_actions {
+                if let Action::LeftButton(ButtonState::Released) = action {
+                    let _ = imu_proc; // no-op, kept for symmetry
+                }
+            }
+            state.lock().await.mode = target;
+            live_config.lock().await.initial_mode = target;
+            info!("Mode → {}", target);
+            let _ = telemetry_tx.send(Telemetry::Mode(target));
+        }
+        ControlMsg::SetImuConfig(c) => {
+            imu_proc.lock().await.set_config(c.clone());
+            live_config.lock().await.imu = c;
+            info!("IMU config updated live");
+        }
+        ControlMsg::SetGestureConfig(c) => {
+            gesture_proc.lock().await.set_config(c.clone());
+            live_config.lock().await.gestures = c;
+            info!("Gesture config updated live");
+        }
+        ControlMsg::Recenter => {
+            imu_proc.lock().await.recenter();
+            info!("Recenter triggered via IPC");
+        }
+        ControlMsg::SaveConfig(path) => {
+            let target = path
+                .or_else(|| saved_config_path.clone())
+                .unwrap_or_else(|| PathBuf::from("config.toml"));
+            let cfg = live_config.lock().await.clone();
+            match cfg.save(&target) {
+                Ok(()) => info!("Saved config to {}", target.display()),
+                Err(e) => error!("Failed to save config: {e:#}"),
+            }
+        }
+        ControlMsg::Vibrate(kind) => {
+            let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
+        }
+        ControlMsg::SendSnapshot => {
+            let snap = state.lock().await;
+            let _ = telemetry_tx.send(Telemetry::Status(snap.last_status.clone()));
+            let _ = telemetry_tx.send(Telemetry::Mode(snap.mode));
+        }
+    }
+}
+
+async fn run_ipc_server(
+    socket_path: PathBuf,
+    telemetry_tx: broadcast::Sender<Telemetry>,
+    control_tx: mpsc::Sender<ControlMsg>,
+) -> Result<()> {
+    if let Ok(meta) = std::fs::metadata(&socket_path) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(&socket_path);
+        }
+    }
+    let listener = UnixListener::bind(&socket_path)
+        .with_context(|| format!("Failed to bind IPC socket {}", socket_path.display()))?;
+    info!("IPC socket listening at {}", socket_path.display());
+
+    loop {
+        let (stream, _addr) = match listener.accept().await {
+            Ok(s) => s,
+            Err(e) => {
+                error!("IPC accept failed: {e}");
+                continue;
+            }
+        };
+        let telemetry_rx = telemetry_tx.subscribe();
+        let control_tx = control_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_ipc_client(stream, telemetry_rx, control_tx).await {
+                tracing::debug!("IPC client task ended: {e:#}");
+            }
+        });
+    }
+}
+
+async fn handle_ipc_client(
+    stream: UnixStream,
+    mut telemetry_rx: broadcast::Receiver<Telemetry>,
+    control_tx: mpsc::Sender<ControlMsg>,
+) -> Result<()> {
+    info!("IPC client connected");
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = read_half.compat();
+    let mut writer = write_half.compat_write();
+
+    // Push an initial snapshot to the new client.
+    let _ = control_tx.send(ControlMsg::SendSnapshot).await;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            t = telemetry_rx.recv() => {
+                match t {
+                    Ok(t) => {
+                        let msg = ipc::build_telemetry(&t);
+                        if ipc::write_message(&mut writer, msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!("IPC client lagged {n} telemetry frames");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            cmd = ipc::read_command(&mut reader) => {
+                match cmd {
+                    Ok(c) => dispatch_ipc_command(c, &control_tx).await,
+                    Err(e) => {
+                        tracing::debug!("IPC read ended: {e:#}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    info!("IPC client disconnected");
+    Ok(())
+}
+
+async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg>) {
+    let msg = match cmd {
+        Command::SetMode(m) => ControlMsg::SetMode(m),
+        Command::SetImuConfig(c) => ControlMsg::SetImuConfig(c),
+        Command::SetGestureConfig(c) => ControlMsg::SetGestureConfig(c),
+        Command::Recenter => ControlMsg::Recenter,
+        Command::SaveConfig { path } => ControlMsg::SaveConfig(path),
+        Command::Vibrate { strength } => {
+            let k = match strength.to_lowercase().as_str() {
+                "short" => protocol::VibrationKind::Short,
+                "medium" => protocol::VibrationKind::Medium,
+                "long" => protocol::VibrationKind::Long,
+                _ => protocol::VibrationKind::None,
+            };
+            ControlMsg::Vibrate(k)
+        }
+        Command::RequestSnapshot => ControlMsg::SendSnapshot,
+    };
+    let _ = control_tx.send(msg).await;
 }

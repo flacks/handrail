@@ -1,0 +1,22 @@
+//! Library facade for myo-mouse.
+//!
+//! Exposes the modules shared between the daemon (`src/main.rs`) and the
+//! optional iced GUI / ratatui TUI binaries. Anything that's pure daemon
+//! plumbing — BLE connection, uinput device, gesture state machine — lives
+//! behind the daemon's own internal module tree, while config, IPC, and the
+//! generated Cap'n Proto schema are public so the clients can build commands
+//! and decode telemetry.
+
+#[allow(clippy::all)]
+#[allow(dead_code)]
+#[allow(non_snake_case)]
+#[allow(non_camel_case_types)]
+#[allow(unused_imports)]
+pub mod myo_mouse_capnp {
+    include!(concat!(env!("OUT_DIR"), "/myo_mouse_capnp.rs"));
+}
+
+pub mod config;
+pub mod filters;
+pub mod ipc;
+pub mod protocol;

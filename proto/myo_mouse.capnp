@@ -1,0 +1,99 @@
+@0xb8c35e7fa92043d1;
+
+# Cap'n Proto schema for the myo-mouse daemon's IPC. The daemon listens on a
+# Unix domain socket and exchanges length-prefixed capnp messages with each
+# connected client (GUI or TUI). The wire format is `serialize_packed`'s
+# default framing — every read_message / write_message call corresponds to a
+# single Telemetry or Command.
+#
+# Two top-level message types:
+#   Telemetry — daemon → client (push: IMU frames, pose events, status, mode)
+#   Command   — client → daemon (push: set mode, tune config, recenter, etc.)
+#
+# A client should issue `requestSnapshot` after connecting to receive an
+# initial Status + Mode update.
+
+# ───── Telemetry payloads ────────────────────────────────────────────────
+
+struct ImuFrame {
+  frame         @0 :UInt64;
+  orientation   @1 :List(Float32);   # [w, x, y, z], Madgwick-fused
+  gyroscope     @2 :List(Float32);   # [gx, gy, gz] deg/s
+  accelerometer @3 :List(Float32);   # [ax, ay, az] g
+  dx            @4 :Int32;            # cursor delta this frame (px)
+  dy            @5 :Int32;
+  active        @6 :Bool;             # true when daemon is emitting cursor moves
+}
+
+struct PoseEvent {
+  pose   @0 :Text;                    # "Fist" | "FingersSpread" | ... | "ArmSynced(...)"
+  active @1 :Bool;
+}
+
+struct StatusUpdate {
+  connected @0 :Bool;
+  address   @1 :Text;                 # BLE address or "" if not connected
+  message   @2 :Text;
+}
+
+struct ModeUpdate {
+  mode @0 :Text;                      # serialized OperatingMode ("disabled"|"mouse")
+}
+
+struct Telemetry {
+  union {
+    imu    @0 :ImuFrame;
+    pose   @1 :PoseEvent;
+    status @2 :StatusUpdate;
+    mode   @3 :ModeUpdate;
+  }
+}
+
+# ───── Command payloads ──────────────────────────────────────────────────
+
+struct ImuConfig {
+  pointingMode     @0 :Text;          # "quaternion" | "gyro"
+  deadzoneDegS     @1 :Float32;
+  sensitivity      @2 :Float32;
+  curveExponent    @3 :Float32;
+  oneEuroMinCutoff @4 :Float32;
+  oneEuroBeta      @5 :Float32;
+  maxDelta         @6 :Int32;
+  # Gyro-mode axis remapping ("x"|"y"|"z") and per-axis sign flips.
+  gyroXAxis        @7 :Text;
+  gyroYAxis        @8 :Text;
+  gyroInvertX      @9 :Bool;
+  gyroInvertY      @10 :Bool;
+}
+
+struct CustomPoseBinding {
+  rawHex @0 :UInt16;
+  name   @1 :Text;
+  action @2 :Text;
+}
+
+struct PoseBindings {
+  fist          @0 :Text;
+  fingersSpread @1 :Text;
+  waveIn        @2 :Text;
+  waveOut       @3 :Text;
+  custom        @4 :List(CustomPoseBinding);
+}
+
+struct GestureConfig {
+  poseHoldMs              @0 :UInt64;
+  bindings                @1 :PoseBindings;
+  safetyDoubleTapDisable  @2 :Bool;
+}
+
+struct Command {
+  union {
+    setMode          @0 :Text;        # "disabled" | "mouse"
+    setImuConfig     @1 :ImuConfig;
+    setGestureConfig @2 :GestureConfig;
+    recenter         @3 :Void;
+    saveConfig       @4 :Text;        # path to write to; empty string = daemon default
+    vibrate          @5 :Text;        # "short" | "medium" | "long"
+    requestSnapshot  @6 :Void;        # ask daemon for current status + mode
+  }
+}

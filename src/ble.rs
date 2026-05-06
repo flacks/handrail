@@ -8,22 +8,22 @@
 ///   3. Send initialization commands (set_mode, set_sleep_mode)
 ///   4. Subscribe to IMU and classifier notifications
 ///   5. On disconnect, reconnect automatically with backoff
-use anyhow::{anyhow, bail, Context, Result};
-use bluer::{
-    gatt::remote::{Characteristic, Service},
-    Adapter, Address, Device, Session,
-};
+use anyhow::{Context, Result, anyhow, bail};
+use bluer::{Adapter, Address, Device, Session, gatt::remote::Characteristic};
 use futures::StreamExt;
 use std::time::Duration;
 use tokio::time::sleep;
+#[allow(unused_imports)]
+use tracing::debug;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::protocol::{
-    self, char_classifier_event, char_command, char_imu_data, myo_service_info_uuid,
-    parse_classifier_event, parse_imu, ClassifierEvent, ClassifierMode, EmgMode, ImuData, ImuMode,
-    SleepMode, VibrationKind,
+    self, ClassifierEvent, ClassifierMode, EmgMode, ImuData, ImuMode, SleepMode, VibrationKind,
+    char_classifier_event, char_command, char_imu_data, myo_service_info_uuid,
+    parse_classifier_event, parse_imu,
 };
+// VibrationKind used in initialize_myo (connection confirmation vibrate)
 
 /// Events emitted from the BLE layer to the main event loop.
 #[derive(Debug)]
@@ -34,13 +34,25 @@ pub enum MyoEvent {
     Classifier(ClassifierEvent),
 }
 
+/// Commands the main loop sends to the BLE task — for things that need a
+/// GATT write back to the band (e.g. vibration in response to a state change).
+#[derive(Debug)]
+pub enum BleCommand {
+    Vibrate(VibrationKind),
+}
+
 /// Main BLE connection loop. Runs forever, emitting events through the channel.
-/// Reconnects automatically on disconnect.
+/// Reconnects automatically on disconnect. `cmd_rx` is drained continuously
+/// across connection attempts so vibration requests issued while disconnected
+/// don't deadlock the main loop.
 pub async fn run(
     device_address: Option<String>,
     tx: tokio::sync::mpsc::Sender<MyoEvent>,
+    cmd_rx: tokio::sync::mpsc::Receiver<BleCommand>,
 ) -> Result<()> {
-    let session = Session::new().await.context("Failed to create BlueZ session — is bluetoothd running?")?;
+    let session = Session::new()
+        .await
+        .context("Failed to create BlueZ session — is bluetoothd running?")?;
     let adapter = session
         .default_adapter()
         .await
@@ -52,8 +64,10 @@ pub async fn run(
 
     info!("Bluetooth adapter: {}", adapter.name());
 
+    let cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(cmd_rx));
+
     loop {
-        match connect_and_run(&adapter, device_address.as_deref(), &tx).await {
+        match connect_and_run(&adapter, device_address.as_deref(), &tx, cmd_rx.clone()).await {
             Ok(()) => {
                 info!("BLE session ended cleanly");
             }
@@ -72,6 +86,7 @@ async fn connect_and_run(
     adapter: &Adapter,
     device_address: Option<&str>,
     tx: &tokio::sync::mpsc::Sender<MyoEvent>,
+    cmd_rx: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<BleCommand>>>,
 ) -> Result<()> {
     let addr = match device_address {
         Some(addr_str) => {
@@ -109,32 +124,40 @@ async fn connect_and_run(
         .await
         .context("Event channel closed")?;
 
-    // Wait for GATT service discovery
-    let services = wait_for_services(&device).await?;
+    // Dump full GATT table at debug level so we can see exactly what BlueZ reports
+    dump_gatt(&device).await;
 
-    // Find command characteristic and send init commands
-    let cmd_char = find_characteristic(&services, &char_command())
-        .ok_or_else(|| anyhow!("Command characteristic not found"))?;
+    // Wait for GATT service discovery, then find all characteristics we need
+    info!("Discovering GATT characteristics...");
+    let cmd_char = find_characteristic_async(&device, &char_command())
+        .await?
+        .ok_or_else(|| anyhow!("Command characteristic not found — is the Myo fully connected?"))?;
 
-    initialize_myo(&device, &cmd_char).await?;
+    // Find IMU and classifier characteristics
+    let imu_char = find_characteristic_async(&device, &char_imu_data())
+        .await?
+        .ok_or_else(|| anyhow!("IMU data characteristic not found"))?;
+    let cls_char = find_characteristic_async(&device, &char_classifier_event())
+        .await?
+        .ok_or_else(|| anyhow!("Classifier event characteristic not found"))?;
 
-    // Subscribe to IMU notifications
-    let imu_char = find_characteristic(&services, &char_imu_data())
-        .ok_or_else(|| anyhow!("IMU characteristic not found"))?;
-
-    // Subscribe to classifier event indications
-    let cls_char = find_characteristic(&services, &char_classifier_event())
-        .ok_or_else(|| anyhow!("Classifier characteristic not found"))?;
-
+    // Subscribe to notifications FIRST, before set_mode.
+    // The Myo starts streaming immediately on set_mode — if CCCD isn't written yet,
+    // those early packets are lost and the IMU may go quiet.
+    info!("Subscribing to IMU notifications...");
     let imu_stream = imu_char
         .notify()
         .await
         .context("Failed to subscribe to IMU notifications")?;
 
+    info!("Subscribing to classifier indications...");
     let cls_stream = cls_char
         .notify()
         .await
         .context("Failed to subscribe to classifier notifications")?;
+
+    // Now send init commands — Myo starts streaming into our active subscription
+    initialize_myo(&cmd_char).await?;
 
     // Pin the streams so they can be used in tokio::select! (bluer streams are !Unpin)
     tokio::pin!(imu_stream);
@@ -142,7 +165,9 @@ async fn connect_and_run(
 
     info!("Subscribed to IMU and classifier streams. Myo is ready.");
 
-    // Event loop: receive notifications and forward to channel
+    let mut cmd_rx_guard = cmd_rx.lock().await;
+
+    // Event loop: receive notifications and forward to channel; drain BleCommands.
     loop {
         tokio::select! {
             Some(data) = imu_stream.next() => {
@@ -153,7 +178,7 @@ async fn connect_and_run(
                         }
                     }
                     Err(e) => {
-                        warn!("Failed to parse IMU packet: {e}");
+                        warn!("Failed to parse IMU packet ({} bytes): {e}", data.len());
                     }
                 }
             }
@@ -161,12 +186,30 @@ async fn connect_and_run(
             Some(data) = cls_stream.next() => {
                 match parse_classifier_event(&data) {
                     Ok(evt) => {
+                        // Re-send set_mode on arm sync — the Myo resets streaming state
+                        // after sync and needs to be told to resume IMU data.
+                        if matches!(evt, ClassifierEvent::ArmSynced { .. }) {
+                            info!("Arm synced — re-sending set_mode to resume IMU stream");
+                            if let Err(e) = resend_mode(&cmd_char).await {
+                                warn!("Failed to resend mode after arm sync: {e}");
+                            }
+                        }
                         if tx.send(MyoEvent::Classifier(evt)).await.is_err() {
                             bail!("Event channel closed");
                         }
                     }
                     Err(e) => {
                         warn!("Failed to parse classifier event: {e}");
+                    }
+                }
+            }
+
+            Some(cmd) = cmd_rx_guard.recv() => {
+                match cmd {
+                    BleCommand::Vibrate(kind) => {
+                        if let Err(e) = cmd_char.write(&protocol::cmd_vibrate(kind)).await {
+                            warn!("Vibrate failed: {e}");
+                        }
                     }
                 }
             }
@@ -231,49 +274,86 @@ async fn is_myo(device: &Device, target: &Uuid) -> bool {
     false
 }
 
-/// Wait for GATT service discovery to complete (up to 10s).
-async fn wait_for_services(device: &Device) -> Result<Vec<Service>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+/// Dump all discovered GATT services and characteristics at debug level.
+/// Call this once after connection to verify the Myo's attribute table.
+async fn dump_gatt(device: &Device) {
+    match device.services().await {
+        Ok(services) => {
+            tracing::debug!("GATT service count: {}", services.len());
+            for svc in &services {
+                let svc_uuid = svc.uuid().await.unwrap_or_default();
+                tracing::debug!("  Service: {svc_uuid}");
+                if let Ok(chars) = svc.characteristics().await {
+                    for c in &chars {
+                        let uuid = c.uuid().await.unwrap_or_default();
+                        let flags = c.flags().await.unwrap_or_default();
+                        tracing::debug!("    Char: {uuid}  flags={flags:?}");
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::debug!("GATT dump failed: {e}"),
+    }
+}
+
+/// Find a characteristic by UUID, waiting up to 15s for service discovery.
+/// This is the correct async version — never uses block_on inside tokio.
+async fn find_characteristic_async(
+    device: &Device,
+    target: &Uuid,
+) -> Result<Option<Characteristic>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
     loop {
         let services = device
             .services()
             .await
             .context("Failed to enumerate GATT services")?;
-        if !services.is_empty() {
-            return Ok(services);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!("Timed out waiting for GATT services");
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-}
 
-/// Find a characteristic by UUID across all services.
-fn find_characteristic(services: &[Service], target: &Uuid) -> Option<Characteristic> {
-    for service in services {
-        // We use a blocking call here — in a real production path we'd make this async,
-        // but during init it's fine to block briefly.
-        if let Ok(chars) = futures::executor::block_on(service.characteristics()) {
+        for service in &services {
+            let chars = service
+                .characteristics()
+                .await
+                .context("Failed to enumerate characteristics")?;
             for c in chars {
-                if futures::executor::block_on(c.uuid()) == Ok(*target) {
-                    return Some(c);
+                let uuid = c
+                    .uuid()
+                    .await
+                    .context("Failed to read characteristic UUID")?;
+                tracing::debug!(
+                    "  found char: {uuid}  target: {target}  match={}",
+                    uuid == *target
+                );
+                if uuid == *target {
+                    return Ok(Some(c));
                 }
             }
         }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None); // caller converts this to an error with a nice message
+        }
+
+        // Services not fully discovered yet — wait and retry
+        sleep(Duration::from_millis(300)).await;
     }
-    None
 }
 
 /// Send initialization commands to the Myo.
-async fn initialize_myo(device: &Device, cmd_char: &Characteristic) -> Result<()> {
+async fn initialize_myo(cmd_char: &Characteristic) -> Result<()> {
     // Prevent auto-sleep (the Myo disconnects after ~30s of inactivity otherwise)
     cmd_char
         .write(&protocol::cmd_set_sleep_mode(SleepMode::NeverSleep))
         .await
         .context("Failed to set sleep mode")?;
 
-    // Enable IMU data + classifier, disable EMG (we don't need raw EMG for mouse control)
+    // Unlock the Myo and hold it unlocked (we manage our own lock state)
+    cmd_char
+        .write(&protocol::cmd_unlock(protocol::UnlockType::Hold))
+        .await
+        .context("Failed to unlock Myo")?;
+
+    // Enable IMU data + classifier, disable EMG
     cmd_char
         .write(&protocol::cmd_set_mode(
             EmgMode::None,
@@ -282,12 +362,6 @@ async fn initialize_myo(device: &Device, cmd_char: &Characteristic) -> Result<()
         ))
         .await
         .context("Failed to set operating mode")?;
-
-    // Unlock the Myo and hold it unlocked (we manage our own lock state)
-    cmd_char
-        .write(&protocol::cmd_unlock(protocol::UnlockType::Hold))
-        .await
-        .context("Failed to unlock Myo")?;
 
     // Short vibration to confirm connection
     cmd_char
@@ -299,13 +373,20 @@ async fn initialize_myo(device: &Device, cmd_char: &Characteristic) -> Result<()
     Ok(())
 }
 
-/// Send a vibrate command to the device. Convenience wrapper for use from main.
-pub async fn vibrate(device: &Device, services: &[Service], kind: VibrationKind) -> Result<()> {
-    if let Some(cmd_char) = find_characteristic(services, &char_command()) {
-        cmd_char
-            .write(&protocol::cmd_vibrate(kind))
-            .await
-            .context("Failed to send vibrate command")?;
-    }
+/// Re-send set_mode after an arm-sync event.
+/// The Myo resets its streaming state when the arm sync gesture is performed.
+async fn resend_mode(cmd_char: &Characteristic) -> Result<()> {
+    cmd_char
+        .write(&protocol::cmd_set_mode(
+            EmgMode::None,
+            ImuMode::SendData,
+            ClassifierMode::Enabled,
+        ))
+        .await
+        .context("Failed to resend set_mode")?;
+    cmd_char
+        .write(&protocol::cmd_unlock(protocol::UnlockType::Hold))
+        .await
+        .context("Failed to resend unlock")?;
     Ok(())
 }
