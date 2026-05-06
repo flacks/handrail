@@ -163,7 +163,10 @@ enum CalibrationStage {
 }
 
 const REST_FRAMES: u32 = 50; // ~2 s at 25 Hz telemetry
-const ENGAGE_FRAMES: u32 = 12; // ~0.5 s
+/// Sustained engagement hold required to advance — 3 s at 25 Hz. Long
+/// enough that it's an *intentional* hold, short enough that it doesn't
+/// feel like a test of endurance.
+const ENGAGE_FRAMES: u32 = 75;
 const MOTION_TRAIL_LEN: usize = 120;
 const MOTION_QUADRANT_THRESHOLD: f32 = 3.0; // px/frame
 
@@ -1019,6 +1022,97 @@ fn advance_calibration(
     }
 }
 
+/// Canvas widget for the engagement stage: an actual filled circle that
+/// pulses green while engaged and fills clockwise from the top as the
+/// hold approaches the required 3 seconds. Resets visibly to zero when
+/// the user releases the pose.
+struct EngagementCircle {
+    engaged: bool,
+    /// 0.0 = empty, 1.0 = fully held for the required duration.
+    fill: f32,
+}
+
+impl<Message> canvas::Program<Message, Theme, Renderer> for EngagementCircle {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let outer = bounds.width.min(bounds.height) / 2.0 - 8.0;
+        let inner = outer - 18.0;
+
+        // Background disc — dim grey when idle, dim green when engaged
+        // (so the user gets immediate feedback that the pose registered
+        // even before the fill ring catches up).
+        let bg_color = if self.engaged {
+            Color::from_rgba(0.30, 0.55, 0.30, 1.0)
+        } else {
+            Color::from_rgba(0.30, 0.30, 0.30, 1.0)
+        };
+        let bg = Path::circle(center, outer);
+        frame.fill(&bg, bg_color);
+
+        // Fill ring drawn as a wedge from the top, sweeping clockwise
+        // proportional to `fill`. Draw once as a polygon approximation —
+        // 64 segments is plenty smooth for this size.
+        if self.fill > 0.0 {
+            let segments = 64;
+            let total = (self.fill.clamp(0.0, 1.0) * segments as f32) as usize;
+            if total > 0 {
+                let wedge = Path::new(|p| {
+                    p.move_to(center);
+                    for i in 0..=total {
+                        // Start at top (-π/2), sweep clockwise.
+                        let t = -std::f32::consts::FRAC_PI_2
+                            + (i as f32 / segments as f32) * std::f32::consts::TAU;
+                        p.line_to(Point::new(
+                            center.x + outer * t.cos(),
+                            center.y + outer * t.sin(),
+                        ));
+                    }
+                    p.line_to(center);
+                });
+                frame.fill(&wedge, Color::from_rgb(0.45, 0.95, 0.45));
+            }
+        }
+
+        // Inner solid disc, recreating a "ring" appearance.
+        let inner_disc = Path::circle(center, inner);
+        let inner_color = if self.engaged {
+            Color::from_rgb(0.10, 0.20, 0.10)
+        } else {
+            Color::from_rgb(0.16, 0.16, 0.16)
+        };
+        frame.fill(&inner_disc, inner_color);
+
+        // Centred status word.
+        let label = if self.engaged { "ENGAGED" } else { "idle" };
+        let label_color = if self.engaged {
+            Color::from_rgb(0.95, 1.0, 0.95)
+        } else {
+            Color::from_rgb(0.75, 0.75, 0.75)
+        };
+        frame.fill_text(canvas::Text {
+            content: label.to_string(),
+            position: center,
+            color: label_color,
+            size: 24.0.into(),
+            align_x: iced::widget::text::Alignment::Center,
+            align_y: iced::alignment::Vertical::Center,
+            ..Default::default()
+        });
+
+        vec![frame.into_geometry()]
+    }
+}
+
 /// Canvas widget that renders the motion-test stage: a center cross,
 /// four quadrant indicators that light up as the user reaches each, and
 /// a fading trail of recent cursor deltas.
@@ -1239,42 +1333,43 @@ fn calibration_view<'a>(
         }
         CalibrationStage::Engage { frames } => {
             let engaged = imu.map(|i| i.engaged).unwrap_or(false);
-            let indicator_color = if engaged {
-                Color::from_rgb(0.4, 0.85, 0.4)
+            let seconds_remaining = if engaged {
+                let frames_left = ENGAGE_FRAMES.saturating_sub(*frames);
+                (frames_left as f32 / 25.0).max(0.0)
             } else {
-                Color::from_rgb(0.35, 0.35, 0.35)
+                ENGAGE_FRAMES as f32 / 25.0
+            };
+            let countdown_text = if engaged {
+                format!("hold for {:.1}s more…", seconds_remaining)
+            } else {
+                format!("hold engagement pose for {:.1}s", seconds_remaining)
+            };
+            let plot = EngagementCircle {
+                engaged,
+                fill: (*frames as f32 / ENGAGE_FRAMES as f32).clamp(0.0, 1.0),
             };
             column![
-                text("Make your engagement pose and hold it.").size(20),
+                text("Make your engagement pose and hold it for 3 seconds.").size(20),
                 text(
-                    "By default that's fingers-spread. The big circle below turns green when the daemon detects engagement."
+                    "Default is fingers-spread. The disc below fills clockwise as you hold; releasing the pose resets it to zero."
                 )
                 .size(13),
                 Space::new().height(Length::Fixed(12.0)),
                 container(
-                    text(if engaged { "ENGAGED" } else { "idle" })
-                        .size(40)
-                        .style(move |_: &Theme| iced::widget::text::Style {
-                            color: Some(if engaged {
-                                Color::from_rgb(0.1, 0.3, 0.1)
-                            } else {
-                                Color::from_rgb(0.85, 0.85, 0.85)
-                            }),
-                        })
+                    canvas(plot)
+                        .width(Length::Fixed(220.0))
+                        .height(Length::Fixed(220.0))
                 )
-                .style(move |_: &Theme| container::Style {
-                    background: Some(indicator_color.into()),
-                    border: iced::Border {
-                        radius: 12.0.into(),
-                        ..Default::default()
-                    },
-                    ..container::Style::default()
-                })
-                .padding(40)
-                .center_x(Length::Fill),
-                Space::new().height(Length::Fixed(8.0)),
+                .center_x(Length::Fill)
+                .padding(8),
+                text(countdown_text).size(16),
+                Space::new().height(Length::Fixed(4.0)),
                 text(format!("last pose: {}", last_pose)).size(14),
-                text(format!("engaged frames: {} / {}", frames, ENGAGE_FRAMES)).size(12),
+                text(format!(
+                    "engaged frames: {} / {}",
+                    frames, ENGAGE_FRAMES
+                ))
+                .size(12),
             ]
             .spacing(6)
             .into()
