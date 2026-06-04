@@ -1,5 +1,5 @@
 use crate::leap::frame_telemetry;
-use crate::spatial::LeapPrimitiveTelemetry;
+use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPrimitiveTelemetry};
 
 const MIN_SIGNAL_DELTA: f32 = 24.0;
 const MIN_SIGNAL_FLOOR: u8 = 32;
@@ -19,8 +19,14 @@ pub fn detect_primitives(
             height,
             summary.mean_luma,
             summary.max_luma,
+            0,
+            0,
+            LeapAbsentReason::LowContrast,
         );
     }
+
+    let threshold = ((summary.mean_luma + MIN_SIGNAL_DELTA).min(summary.max_luma as f32))
+        .clamp(0.0, 255.0) as u8;
 
     if summary.max_luma as f32 <= summary.mean_luma + MIN_SIGNAL_DELTA {
         return empty_primitive(
@@ -29,14 +35,19 @@ pub fn detect_primitives(
             height,
             summary.mean_luma,
             summary.max_luma,
+            threshold,
+            0,
+            LeapAbsentReason::LowContrast,
         );
     }
 
-    let threshold = ((summary.mean_luma + MIN_SIGNAL_DELTA).min(summary.max_luma as f32))
-        .clamp(0.0, 255.0) as u8;
     let mut signal_pixels = 0u32;
     let mut sum_x = 0f32;
     let mut sum_y = 0f32;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
 
     for (idx, pair) in bytes.chunks_exact(2).take(sample_count).enumerate() {
         let luma = ((pair[0] as u16 + pair[1] as u16) / 2) as u8;
@@ -49,6 +60,10 @@ pub fn detect_primitives(
         signal_pixels = signal_pixels.saturating_add(1);
         sum_x += x as f32;
         sum_y += y as f32;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
     }
 
     let required_pixels = required_signal_pixels(width, height);
@@ -59,6 +74,9 @@ pub fn detect_primitives(
             height,
             summary.mean_luma,
             summary.max_luma,
+            threshold,
+            signal_pixels,
+            LeapAbsentReason::TooFewSignalPixels,
         );
     }
 
@@ -72,11 +90,20 @@ pub fn detect_primitives(
         height,
         mean_luma: summary.mean_luma,
         max_luma: summary.max_luma,
+        threshold,
         signal_pixels,
+        coverage: signal_pixels as f32 / sample_count as f32,
         presence: confidence >= 0.25,
         centroid_x: normalized_centroid(sum_x / signal_pixels as f32, width),
         centroid_y: normalized_centroid(sum_y / signal_pixels as f32, height),
+        bounding_box: Some(LeapBoundingBox {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }),
         confidence,
+        absent_reason: None,
     }
 }
 
@@ -86,6 +113,9 @@ fn empty_primitive(
     height: u32,
     mean_luma: f32,
     max_luma: u8,
+    threshold: u8,
+    signal_pixels: u32,
+    absent_reason: LeapAbsentReason,
 ) -> LeapPrimitiveTelemetry {
     LeapPrimitiveTelemetry {
         frame,
@@ -93,11 +123,19 @@ fn empty_primitive(
         height,
         mean_luma,
         max_luma,
-        signal_pixels: 0,
+        threshold,
+        signal_pixels,
+        coverage: if width == 0 || height == 0 {
+            0.0
+        } else {
+            signal_pixels as f32 / width.saturating_mul(height) as f32
+        },
         presence: false,
         centroid_x: -1.0,
         centroid_y: -1.0,
+        bounding_box: None,
         confidence: 0.0,
+        absent_reason: Some(absent_reason),
     }
 }
 
@@ -116,6 +154,7 @@ fn normalized_centroid(value: f32, extent: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spatial::{LeapAbsentReason, LeapBoundingBox};
 
     fn interleaved_frame(width: u32, height: u32, lit_pixels: &[(u32, u32)]) -> Vec<u8> {
         let mut bytes = vec![4u8; width as usize * height as usize * 2];
@@ -155,6 +194,47 @@ mod tests {
             primitive.confidence > 0.5,
             "confidence was {}",
             primitive.confidence
+        );
+    }
+
+    #[test]
+    fn bright_cluster_reports_threshold_coverage_and_bounds() {
+        let bytes = interleaved_frame(4, 4, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
+        let primitive = detect_primitives(9, 4, 4, &bytes);
+
+        assert_eq!(primitive.threshold, 87);
+        assert!((primitive.coverage - 0.25).abs() < 0.001);
+        assert_eq!(
+            primitive.bounding_box,
+            Some(LeapBoundingBox {
+                min_x: 1,
+                min_y: 1,
+                max_x: 2,
+                max_y: 2,
+            })
+        );
+        assert_eq!(primitive.absent_reason, None);
+    }
+
+    #[test]
+    fn low_contrast_frame_reports_absent_reason() {
+        let bytes = vec![30u8; 4 * 4 * 2];
+        let primitive = detect_primitives(10, 4, 4, &bytes);
+
+        assert!(!primitive.presence);
+        assert_eq!(primitive.absent_reason, Some(LeapAbsentReason::LowContrast));
+    }
+
+    #[test]
+    fn sparse_signal_reports_too_few_pixels() {
+        let bytes = interleaved_frame(8, 8, &[(3, 3)]);
+        let primitive = detect_primitives(11, 8, 8, &bytes);
+
+        assert!(!primitive.presence);
+        assert_eq!(primitive.signal_pixels, 1);
+        assert_eq!(
+            primitive.absent_reason,
+            Some(LeapAbsentReason::TooFewSignalPixels)
         );
     }
 

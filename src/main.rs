@@ -892,11 +892,15 @@ mod tests {
                 height: 240,
                 mean_luma: 12.0,
                 max_luma: 200,
+                threshold: 36,
                 signal_pixels: 42,
+                coverage: 0.01,
                 presence: true,
                 centroid_x: 0.25,
                 centroid_y: 0.75,
+                bounding_box: None,
                 confidence: 0.8,
+                absent_reason: None,
             },
         )));
         assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));

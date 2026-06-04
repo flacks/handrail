@@ -416,11 +416,15 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                     height: b.get_height(),
                     mean_luma: b.get_mean_luma(),
                     max_luma: b.get_max_luma(),
+                    threshold: 0,
                     signal_pixels: b.get_signal_pixels(),
+                    coverage: 0.0,
                     presence: b.get_presence(),
                     centroid_x: b.get_centroid_x(),
                     centroid_y: b.get_centroid_y(),
+                    bounding_box: None,
                     confidence: b.get_confidence(),
+                    absent_reason: None,
                 }))
             } else if source == "leap" {
                 Telemetry::RawTelemetry(RawTelemetry::LeapFrame(LeapFrameTelemetry {
@@ -746,11 +750,15 @@ mod tests {
                 height: 240,
                 mean_luma: 18.5,
                 max_luma: 242,
+                threshold: 43,
                 signal_pixels: 777,
+                coverage: 0.005,
                 presence: true,
                 centroid_x: 0.33,
                 centroid_y: 0.66,
+                bounding_box: None,
                 confidence: 0.87,
+                absent_reason: None,
             }));
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);

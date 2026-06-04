@@ -184,6 +184,43 @@ pub struct LeapPreviewTelemetry {
     pub threshold: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeapAbsentReason {
+    LowContrast,
+    TooFewSignalPixels,
+    FrameTooDark,
+    FrameSaturated,
+}
+
+impl LeapAbsentReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeapAbsentReason::LowContrast => "low_contrast",
+            LeapAbsentReason::TooFewSignalPixels => "too_few_signal_pixels",
+            LeapAbsentReason::FrameTooDark => "frame_too_dark",
+            LeapAbsentReason::FrameSaturated => "frame_saturated",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "low_contrast" => Some(LeapAbsentReason::LowContrast),
+            "too_few_signal_pixels" => Some(LeapAbsentReason::TooFewSignalPixels),
+            "frame_too_dark" => Some(LeapAbsentReason::FrameTooDark),
+            "frame_saturated" => Some(LeapAbsentReason::FrameSaturated),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeapBoundingBox {
+    pub min_x: u32,
+    pub min_y: u32,
+    pub max_x: u32,
+    pub max_y: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeapPrimitiveTelemetry {
     pub frame: u64,
@@ -191,13 +228,17 @@ pub struct LeapPrimitiveTelemetry {
     pub height: u32,
     pub mean_luma: f32,
     pub max_luma: u8,
+    pub threshold: u8,
     pub signal_pixels: u32,
+    pub coverage: f32,
     pub presence: bool,
     /// Normalized 0.0..=1.0 centroid X when presence is true; -1.0 otherwise.
     pub centroid_x: f32,
     /// Normalized 0.0..=1.0 centroid Y when presence is true; -1.0 otherwise.
     pub centroid_y: f32,
+    pub bounding_box: Option<LeapBoundingBox>,
     pub confidence: f32,
+    pub absent_reason: Option<LeapAbsentReason>,
 }
 
 pub fn myo_motion_event(dx: i32, dy: i32, active: bool, engaged: bool) -> InteractionEvent {
@@ -308,11 +349,20 @@ mod tests {
             height: 240,
             mean_luma: 12.0,
             max_luma: 240,
+            threshold: 36,
             signal_pixels: 128,
+            coverage: 0.1,
             presence: true,
             centroid_x: 0.25,
             centroid_y: 0.75,
+            bounding_box: Some(LeapBoundingBox {
+                min_x: 10,
+                min_y: 20,
+                max_x: 30,
+                max_y: 40,
+            }),
             confidence: 0.8,
+            absent_reason: None,
         };
 
         let event = leap_presence_event(&primitive);
@@ -334,11 +384,15 @@ mod tests {
             height: 240,
             mean_luma: 4.0,
             max_luma: 6,
+            threshold: 6,
             signal_pixels: 0,
+            coverage: 0.0,
             presence: false,
             centroid_x: -1.0,
             centroid_y: -1.0,
+            bounding_box: None,
             confidence: 0.0,
+            absent_reason: Some(LeapAbsentReason::LowContrast),
         };
 
         let event = leap_presence_event(&primitive);
