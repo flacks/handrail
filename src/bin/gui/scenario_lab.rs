@@ -86,6 +86,10 @@ pub fn typing_nearby_card(samples: &VecDeque<ImuScenarioSample>) -> ScenarioCard
         card.detail = "no idle samples yet; release engagement pose near the keyboard".into();
         return card;
     }
+    if idle_samples.len() < 25 {
+        card.detail = format!("collecting idle samples: {} / 25", idle_samples.len());
+        return card;
+    }
 
     let ghost_motion = idle_samples
         .iter()
@@ -133,6 +137,18 @@ mod tests {
         }
     }
 
+    fn idle_samples(total: usize, ghost_motion: usize) -> VecDeque<ImuScenarioSample> {
+        (0..total)
+            .map(|i| {
+                if i < ghost_motion {
+                    sample(1, 0, false)
+                } else {
+                    sample(0, 0, false)
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn default_scenarios_include_required_cards() {
         let cards = default_scenarios();
@@ -169,5 +185,42 @@ mod tests {
 
         assert_eq!(card.status, ScenarioStatus::Fail);
         assert_eq!(card.score, Some(0.0));
+    }
+
+    #[test]
+    fn typing_nearby_waits_for_enough_idle_samples() {
+        let samples = (0..24)
+            .map(|_| sample(0, 0, true))
+            .chain(std::iter::once(sample(0, 0, false)))
+            .collect();
+        let card = typing_nearby_card(&samples);
+
+        assert_eq!(card.status, ScenarioStatus::NotMeasured);
+        assert_eq!(card.score, None);
+        assert_eq!(card.detail, "collecting idle samples: 1 / 25");
+    }
+
+    #[test]
+    fn typing_nearby_passes_at_two_percent_boundary() {
+        let samples = idle_samples(50, 1);
+        let card = typing_nearby_card(&samples);
+
+        assert_eq!(card.status, ScenarioStatus::Pass);
+    }
+
+    #[test]
+    fn typing_nearby_watches_at_ten_percent_boundary() {
+        let samples = idle_samples(50, 5);
+        let card = typing_nearby_card(&samples);
+
+        assert_eq!(card.status, ScenarioStatus::Watch);
+    }
+
+    #[test]
+    fn typing_nearby_fails_above_ten_percent() {
+        let samples = idle_samples(50, 6);
+        let card = typing_nearby_card(&samples);
+
+        assert_eq!(card.status, ScenarioStatus::Fail);
     }
 }
