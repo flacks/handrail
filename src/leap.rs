@@ -24,6 +24,8 @@ pub struct LeapFrame {
 
 const LEAP_VENDOR_ID: &str = "f182";
 const LEAP_PRODUCT_ID: &str = "0003";
+const MAX_PREVIEW_WIDTH: u32 = 320;
+const MAX_PREVIEW_HEIGHT: u32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiscoverySource {
@@ -196,11 +198,11 @@ pub fn frame_telemetry(frame: u64, width: u32, height: u32, bytes: &[u8]) -> Lea
 // Kept for raw Leap stereo debug/preview paths even when the daemon only reports summaries.
 #[allow(dead_code)]
 pub fn split_interleaved_stereo(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut left = Vec::with_capacity(bytes.len() / 2);
-    let mut right = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    let mut left = Vec::with_capacity(bytes.len().div_ceil(2));
+    let mut right = Vec::with_capacity(bytes.len().div_ceil(2));
+    for pair in bytes.chunks(2) {
         left.push(pair[0]);
-        right.push(pair[1]);
+        right.push(pair.get(1).copied().unwrap_or(0));
     }
     (left, right)
 }
@@ -214,8 +216,21 @@ pub fn stereo_preview(
     preview_height: u32,
     threshold: u8,
 ) -> LeapPreviewTelemetry {
-    let preview_width = preview_width.clamp(1, width.max(1));
-    let preview_height = preview_height.clamp(1, height.max(1));
+    if width == 0 || height == 0 || bytes.is_empty() {
+        return LeapPreviewTelemetry {
+            frame,
+            source_width: width,
+            source_height: height,
+            preview_width: 0,
+            preview_height: 0,
+            left_rgba: Vec::new(),
+            right_rgba: Vec::new(),
+            threshold,
+        };
+    }
+
+    let preview_width = preview_width.clamp(1, width.min(MAX_PREVIEW_WIDTH));
+    let preview_height = preview_height.clamp(1, height.min(MAX_PREVIEW_HEIGHT));
     let (left, right) = split_interleaved_stereo(bytes);
 
     LeapPreviewTelemetry {
@@ -237,8 +252,17 @@ fn downsample_luma_to_rgba(
     preview_width: u32,
     preview_height: u32,
 ) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity(preview_width as usize * preview_height as usize * 4);
-    if source_width == 0 || source_height == 0 || luma.is_empty() {
+    let capacity = (preview_width as usize)
+        .checked_mul(preview_height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(0);
+    let mut rgba = Vec::with_capacity(capacity);
+    if source_width == 0
+        || source_height == 0
+        || preview_width == 0
+        || preview_height == 0
+        || luma.is_empty()
+    {
         return rgba;
     }
 
@@ -344,6 +368,58 @@ mod tests {
         assert_eq!(preview.preview_height, 1);
         assert_eq!(preview.left_rgba.len(), 2 * 4);
         assert_eq!(preview.right_rgba.len(), 2 * 4);
+    }
+
+    #[test]
+    fn stereo_preview_zero_source_dimensions_returns_empty_preview() {
+        let preview = stereo_preview(8, 0, 2, &[7, 17, 8, 18], 2, 1, 31);
+
+        assert_eq!(preview.preview_width, 0);
+        assert_eq!(preview.preview_height, 0);
+        assert!(preview.left_rgba.is_empty());
+        assert!(preview.right_rgba.is_empty());
+    }
+
+    #[test]
+    fn stereo_preview_empty_bytes_returns_empty_preview() {
+        let preview = stereo_preview(8, 2, 1, &[], 2, 1, 31);
+
+        assert_eq!(preview.preview_width, 0);
+        assert_eq!(preview.preview_height, 0);
+        assert!(preview.left_rgba.is_empty());
+        assert!(preview.right_rgba.is_empty());
+    }
+
+    #[test]
+    fn stereo_preview_short_or_odd_buffers_pad_missing_pixels_with_zero() {
+        let preview = stereo_preview(8, 2, 1, &[7, 17, 8], 2, 1, 31);
+
+        assert_eq!(preview.preview_width, 2);
+        assert_eq!(preview.preview_height, 1);
+        assert_eq!(preview.left_rgba, vec![7, 7, 7, 255, 8, 8, 8, 255]);
+        assert_eq!(preview.right_rgba, vec![17, 17, 17, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn stereo_preview_zero_requested_dimensions_clamps_to_one_when_source_is_valid() {
+        let preview = stereo_preview(8, 2, 1, &[7, 17, 8, 18], 0, 0, 31);
+
+        assert_eq!(preview.preview_width, 1);
+        assert_eq!(preview.preview_height, 1);
+        assert_eq!(preview.left_rgba, vec![7, 7, 7, 255]);
+        assert_eq!(preview.right_rgba, vec![17, 17, 17, 255]);
+    }
+
+    #[test]
+    fn stereo_preview_caps_requested_preview_dimensions() {
+        let bytes = vec![1; 640 * 480 * 2];
+
+        let preview = stereo_preview(8, 640, 480, &bytes, 999, 999, 31);
+
+        assert_eq!(preview.preview_width, 320);
+        assert_eq!(preview.preview_height, 240);
+        assert_eq!(preview.left_rgba.len(), 320 * 240 * 4);
+        assert_eq!(preview.right_rgba.len(), 320 * 240 * 4);
     }
 
     #[test]
