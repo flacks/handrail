@@ -24,7 +24,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
 }
 
 fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
-    let deck: Element<'_, Message> = match deck_layout_for(size) {
+    let layout = deck_layout_for(size);
+    let deck: Element<'_, Message> = match layout {
         DeckLayout::Portrait => column![
             raw_stereo_card(app),
             detector_card(app),
@@ -46,15 +47,19 @@ fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
         .into(),
     };
 
-    let shell = column![
-        control_band(app, deck_layout_for(size)),
-        deck,
-        scenario_strip(app)
+    let scroll_content = column![deck, scenario_strip(app)]
+        .spacing(PANEL_GAP)
+        .width(Length::Fill);
+
+    column![
+        control_band(app, layout),
+        scrollable(container(scroll_content).width(Length::Fill)).height(Length::Fill),
     ]
     .spacing(PANEL_GAP)
-    .padding(SHELL_PAD);
-
-    scrollable(container(shell).width(Length::Fill)).into()
+    .padding(SHELL_PAD)
+    .height(Length::Fill)
+    .width(Length::Fill)
+    .into()
 }
 
 fn deck_layout_for(size: Size) -> DeckLayout {
@@ -575,6 +580,18 @@ mod tests {
     fn portrait_control_band_is_taller_than_landscape() {
         assert!(
             control_band_height(DeckLayout::Portrait) > control_band_height(DeckLayout::Landscape)
+        );
+    }
+
+    #[test]
+    fn control_band_is_outside_scroll_region() {
+        let source = include_str!("mission_control.rs");
+        let obsolete_scroll_shell =
+            ["scrollable(container(shell)", ".width(Length::Fill))"].concat();
+
+        assert!(
+            !source.contains(&obsolete_scroll_shell),
+            "instrument deck controls must not be wrapped by the scrollable content shell"
         );
     }
 }
