@@ -6,12 +6,13 @@
 /// start driving the cursor.
 use handrail::{config, ipc};
 
+#[path = "gui/mission_control.rs"]
+mod mission_control;
 #[path = "gui/scenario_lab.rs"]
 mod scenario_lab;
 
 use iced::widget::{
-    Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, scrollable,
-    slider, text, text_input,
+    Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, text,
 };
 use iced::{
     Color, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme,
@@ -19,14 +20,12 @@ use iced::{
     keyboard::{self, Key, key::Named},
     mouse, stream,
     widget::{
-        Id as WidgetId,
         canvas::{Frame, Geometry, Path, Stroke},
         operation::{focus_next, focus_previous},
     },
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -50,7 +49,10 @@ pub fn main() -> iced::Result {
 }
 
 #[derive(Debug, Clone)]
-enum Message {
+// Mission Control ships before the advanced settings controls are re-homed,
+// so retain the message/update paths for that follow-up without rendering them.
+#[allow(dead_code)]
+pub(crate) enum Message {
     Telemetry(Telemetry),
     IpcReady(mpsc::Sender<Command>),
     IpcDropped,
@@ -116,7 +118,7 @@ enum Message {
     Noop,
 }
 
-struct App {
+pub(crate) struct App {
     socket_path: PathBuf,
     mode: OperatingMode,
     imu: ImuConfig,
@@ -206,10 +208,6 @@ impl CalibrationStage {
         }
     }
 }
-
-// IDs let `focus_next` / `focus_previous` cycle Tab between text inputs.
-static NEW_HEX_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("new-hex"));
-static NEW_NAME_ID: LazyLock<WidgetId> = LazyLock::new(|| WidgetId::new("new-name"));
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -601,325 +599,8 @@ impl App {
                 &self.imu,
             );
         }
-        let battery_str = match self.battery {
-            Some(level) => {
-                // Bucket into a quick visual indicator + percentage.
-                let bar = match level {
-                    91..=100 => "▮▮▮▮▮",
-                    71..=90 => "▮▮▮▮▯",
-                    51..=70 => "▮▮▮▯▯",
-                    31..=50 => "▮▮▯▯▯",
-                    11..=30 => "▮▯▯▯▯",
-                    _ => "▯▯▯▯▯",
-                };
-                format!("{bar}  {level}%")
-            }
-            None => "(no battery info)".into(),
-        };
-        let header = container(
-            column![
-                text("handrail calibration").size(28),
-                text(format!("status: {}", self.status)).size(14),
-                text(format!("battery: {battery_str}")).size(14),
-                text(format!("last pose: {}", self.last_pose)).size(14),
-                text(format!("last interaction: {}", self.last_interaction)).size(14),
-                text(format!("last raw telemetry: {}", self.last_raw_telemetry)).size(14),
-            ]
-            .spacing(4),
-        )
-        .padding(12);
 
-        let mode_label = container(
-            text(format!("MODE: {}", self.mode.as_str().to_uppercase()))
-                .size(20)
-                .color(if self.mode == OperatingMode::Mouse {
-                    Color::from_rgb(0.5, 0.9, 0.5)
-                } else {
-                    Color::from_rgb(0.9, 0.6, 0.4)
-                }),
-        )
-        .padding(8);
-
-        let mode_buttons = row![
-            button(text("Disabled (kill switch)"))
-                .on_press(Message::SetMode(OperatingMode::Disabled)),
-            button(text("Mouse mode")).on_press(Message::SetMode(OperatingMode::Mouse)),
-        ]
-        .spacing(8);
-
-        let device_summary = if self.devices.is_empty() {
-            column![text("devices: waiting for daemon snapshot").size(14)].spacing(4)
-        } else {
-            self.devices
-                .iter()
-                .fold(column![].spacing(4), |col, device| {
-                    col.push(
-                        text(format!(
-                            "{}: {} - {}",
-                            device.kind.as_str(),
-                            device.state.as_str(),
-                            device.message
-                        ))
-                        .size(14),
-                    )
-                })
-        };
-
-        let telemetry = match &self.last_imu {
-            Some(i) => format!(
-                "gyro [{:>6.1}, {:>6.1}, {:>6.1}] deg/s   |   cursor Δ ({:>3}, {:>3}) px   |   {}   |   {}",
-                i.gyroscope[0],
-                i.gyroscope[1],
-                i.gyroscope[2],
-                i.dx,
-                i.dy,
-                if i.mouse_active { "ACTIVE" } else { "inactive" },
-                if i.engaged { "ENGAGED" } else { "idle" },
-            ),
-            None => "(waiting for IMU frames)".into(),
-        };
-
-        // The primary tunable. Most users only need this slider.
-        let primary_slider = labeled_slider(
-            "sensitivity",
-            self.imu.sensitivity,
-            0.005..=1.0,
-            0.005,
-            Message::Sensitivity,
-        );
-
-        let advanced_button = button(text(if self.show_advanced {
-            "▾ hide advanced"
-        } else {
-            "▸ show advanced (deadzone / curve / 1€ filter / axis remap)"
-        }))
-        .on_press(Message::ToggleAdvanced);
-
-        let advanced_block: Element<_> = if self.show_advanced {
-            let mode_picker = row![
-                text("pointing:").width(Length::Fixed(160.0)),
-                pick_list(
-                    vec![PointingMode::Gyro, PointingMode::Quaternion],
-                    Some(self.imu.pointing_mode),
-                    Message::PointingMode,
-                )
-            ]
-            .spacing(8);
-
-            column![
-                mode_picker,
-                labeled_slider(
-                    "deadzone (deg/s)",
-                    self.imu.deadzone_deg_s,
-                    0.0..=50.0,
-                    0.5,
-                    Message::Deadzone,
-                ),
-                labeled_slider(
-                    "curve exponent",
-                    self.imu.curve_exponent,
-                    0.8..=2.5,
-                    0.05,
-                    Message::CurveExponent,
-                ),
-                labeled_slider(
-                    "1€ min_cutoff",
-                    self.imu.one_euro_min_cutoff,
-                    0.1..=10.0,
-                    0.1,
-                    Message::OneEuroMinCutoff,
-                ),
-                labeled_slider(
-                    "1€ beta",
-                    self.imu.one_euro_beta,
-                    0.0..=0.5,
-                    0.005,
-                    Message::OneEuroBeta,
-                ),
-                labeled_slider(
-                    "max Δpx / frame",
-                    self.imu.max_delta as f32,
-                    5.0..=200.0,
-                    1.0,
-                    Message::MaxDelta,
-                ),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            Space::new().height(Length::Fixed(0.0)).into()
-        };
-
-        let imu_sliders = column![primary_slider, advanced_button, advanced_block].spacing(8);
-
-        let gyro_axis_row: Element<_> = if self.show_advanced {
-            let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
-            column![
-                text("gyro axis remap (gyro mode only)").size(16),
-                row![
-                    text("cursor X ←").width(Length::Fixed(120.0)),
-                    pick_list(axes.clone(), Some(self.imu.gyro_x_axis), Message::GyroXAxis),
-                    checkbox(self.imu.gyro_invert_x)
-                        .label("invert")
-                        .on_toggle(Message::ToggleInvertX),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-                row![
-                    text("cursor Y ←").width(Length::Fixed(120.0)),
-                    pick_list(axes, Some(self.imu.gyro_y_axis), Message::GyroYAxis),
-                    checkbox(self.imu.gyro_invert_y)
-                        .label("invert")
-                        .on_toggle(Message::ToggleInvertY),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            ]
-            .spacing(4)
-            .into()
-        } else {
-            Space::new().height(Length::Fixed(0.0)).into()
-        };
-
-        let mut custom_rows =
-            column![text("custom pose bindings (hex → action)").size(16)].spacing(4);
-        for (i, b) in self.bindings.custom.iter().enumerate() {
-            custom_rows = custom_rows.push(
-                row![
-                    text(format!("{:#06x}", b.raw_hex)).width(Length::Fixed(80.0)),
-                    text(b.name.clone()).width(Length::Fixed(160.0)),
-                    pick_list(pose_action_options(), Some(b.action), move |a| {
-                        Message::CustomActionChange(i, a)
-                    }),
-                    button(text("✕")).on_press(Message::CustomRemove(i)),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            );
-        }
-        custom_rows = custom_rows.push(
-            row![
-                text_input("0x0400", &self.new_hex)
-                    .id(NEW_HEX_ID.clone())
-                    .on_input(Message::CustomHexEdit)
-                    .on_submit(Message::CustomAdd)
-                    .width(Length::Fixed(90.0)),
-                text_input("name (optional)", &self.new_name)
-                    .id(NEW_NAME_ID.clone())
-                    .on_input(Message::CustomNameEdit)
-                    .on_submit(Message::CustomAdd)
-                    .width(Length::Fixed(200.0)),
-                pick_list(
-                    pose_action_options(),
-                    Some(self.new_action),
-                    Message::CustomActionPick
-                ),
-                button(text("add")).on_press(Message::CustomAdd),
-                button(text(match self.last_pose_hex {
-                    Some(h) => format!("use seen ({:#06x})", h),
-                    None => "use seen (—)".to_string(),
-                }))
-                .on_press_maybe(self.last_pose_hex.map(|_| Message::UseLastPoseHex)),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-        );
-
-        // Sanity check: if engagement is required but no binding is set to
-        // EngagePointer, the cursor will never move. Surface this loudly.
-        let no_engage_binding = self.engagement_required
-            && !std::iter::once(self.bindings.fist)
-                .chain(std::iter::once(self.bindings.fingers_spread))
-                .chain(std::iter::once(self.bindings.wave_in))
-                .chain(std::iter::once(self.bindings.wave_out))
-                .chain(self.bindings.custom.iter().map(|c| c.action))
-                .any(|a| matches!(a, PoseAction::EngagePointer));
-        let engagement_warning: Element<_> = if no_engage_binding {
-            container(
-                text(
-                    "⚠  engagement is required but no pose is bound to EngagePointer — cursor will not move. Bind one of the four named poses or a custom hex to EngagePointer."
-                )
-                .style(|_: &Theme| iced::widget::text::Style {
-                    color: Some(Color::from_rgb(0.95, 0.55, 0.25)),
-                }),
-            )
-            .padding(8)
-            .into()
-        } else {
-            Space::new().height(Length::Fixed(0.0)).into()
-        };
-
-        let bindings = column![
-            text("pose bindings").size(18),
-            binding_row("fist", self.bindings.fist, Message::BindFist),
-            binding_row(
-                "fingers spread",
-                self.bindings.fingers_spread,
-                Message::BindFingersSpread
-            ),
-            binding_row("wave in", self.bindings.wave_in, Message::BindWaveIn),
-            binding_row("wave out", self.bindings.wave_out, Message::BindWaveOut),
-            row![
-                text("safety double-tap → disabled").width(Length::Fixed(280.0)),
-                button(text(if self.safety_double_tap_disable {
-                    "ON"
-                } else {
-                    "OFF"
-                }))
-                .on_press(Message::ToggleSafetyDoubleTap(
-                    !self.safety_double_tap_disable
-                ))
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            row![
-                text("engagement required (typing-safe)").width(Length::Fixed(280.0)),
-                button(text(if self.engagement_required {
-                    "ON"
-                } else {
-                    "OFF"
-                }))
-                .on_press(Message::ToggleEngagementRequired(!self.engagement_required))
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            Space::new().height(Length::Fixed(8.0)),
-            custom_rows,
-        ]
-        .spacing(6);
-
-        let buttons = row![
-            button(text("▶ calibrate")).on_press(Message::StartCalibration),
-            button(text("recenter")).on_press(Message::Recenter),
-            button(text("save config")).on_press(Message::SaveConfig),
-            button(text("reset to defaults")).on_press(Message::ResetDefaults),
-            button(text("vibrate short")).on_press(Message::VibrateShort),
-            button(text("vibrate medium")).on_press(Message::VibrateMedium),
-        ]
-        .spacing(8);
-
-        let shortcuts_help = text(
-            "keys:  Tab/Shift+Tab cycle text inputs · Enter submits · Ctrl+M Mouse · Ctrl+D Disabled · Ctrl+R recenter · Ctrl+S save · Ctrl+V vibrate · Ctrl+E toggle engagement · Ctrl+P pointing mode · Ctrl+A toggle advanced · Ctrl+0 reset defaults",
-        )
-        .size(11);
-
-        let body = column![
-            header,
-            container(device_summary).padding(12),
-            container(column![mode_label, mode_buttons].spacing(8)).padding(12),
-            container(text(telemetry).size(13)).padding(8),
-            engagement_warning,
-            container(imu_sliders).padding(12),
-            container(gyro_axis_row).padding(12),
-            container(bindings).padding(12),
-            container(buttons).padding(12),
-            Space::new().height(Length::Fixed(8.0)),
-            container(shortcuts_help).padding(8),
-            container(text(format!("socket: {}", self.socket_path.display())).size(11)).padding(8),
-        ]
-        .spacing(0);
-
-        scrollable(container(body).padding(0)).into()
+        mission_control::view(self)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1024,53 +705,6 @@ async fn run_ipc_pump(
             }
         }
     }
-}
-
-fn labeled_slider<'a>(
-    label: &'a str,
-    value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f32,
-    on_change: impl Fn(f32) -> Message + 'a,
-) -> Element<'a, Message> {
-    row![
-        text(label).width(Length::Fixed(160.0)),
-        slider(range, value, on_change).step(step),
-        text(format!("{value:.3}"))
-            .width(Length::Fixed(80.0))
-            .size(13),
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center)
-    .into()
-}
-
-fn binding_row<'a>(
-    label: &'a str,
-    value: PoseAction,
-    on_change: impl Fn(PoseAction) -> Message + 'a,
-) -> Element<'a, Message> {
-    row![
-        text(label).width(Length::Fixed(160.0)),
-        pick_list(pose_action_options(), Some(value), on_change),
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center)
-    .into()
-}
-
-fn pose_action_options() -> Vec<PoseAction> {
-    vec![
-        PoseAction::None,
-        PoseAction::LeftClick,
-        PoseAction::RightClick,
-        PoseAction::MiddleClick,
-        PoseAction::LeftButtonHold,
-        PoseAction::ScrollUp,
-        PoseAction::ScrollDown,
-        PoseAction::Recenter,
-        PoseAction::EngagePointer,
-    ]
 }
 
 /// Parse hex strings like "0x0400", "0400", "1024" into a u16. Accepts plain
