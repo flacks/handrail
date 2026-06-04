@@ -27,7 +27,7 @@ required-features = ["tui"]
 [features]
 default = []
 # Build the iced calibration GUI.
-gui = ["iced"]
+gui = ["iced", "iced/image"]
 # Build the ratatui terminal UI.
 tui = ["ratatui", "crossterm"]
 

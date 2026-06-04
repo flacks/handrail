@@ -144,6 +144,7 @@ pub(crate) struct App {
     devices: Vec<handrail::spatial::DeviceStatus>,
     last_interaction: String,
     last_raw_telemetry: String,
+    last_leap_preview: Option<handrail::spatial::LeapPreviewTelemetry>,
     cmd_tx: Option<mpsc::Sender<Command>>,
     /// Draft fields for "add custom pose" — hex like "0x0400", a name, action.
     new_hex: String,
@@ -227,6 +228,7 @@ impl App {
             devices: Vec::new(),
             last_interaction: "-".into(),
             last_raw_telemetry: "-".into(),
+            last_leap_preview: None,
             cmd_tx: None,
             new_hex: "0x0400".into(),
             new_name: String::new(),
@@ -332,6 +334,18 @@ impl App {
                                 primitive.signal_pixels, primitive.mean_luma, primitive.max_luma,
                             )
                         };
+                    }
+                    Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::LeapPreview(
+                        preview,
+                    )) => {
+                        self.last_raw_telemetry = format!(
+                            "Leap preview frame {} {}x{} threshold={}",
+                            preview.frame,
+                            preview.preview_width,
+                            preview.preview_height,
+                            preview.threshold,
+                        );
+                        self.last_leap_preview = Some(preview);
                     }
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::Myo { label }) => {
                         self.last_raw_telemetry = label;
@@ -1249,4 +1263,34 @@ fn calibration_view<'a>(
     )
     .padding(0)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handrail::spatial::{LeapPreviewTelemetry, RawTelemetry};
+
+    #[test]
+    fn gui_stores_latest_leap_preview() {
+        let (mut app, _) = App::new();
+        let preview = LeapPreviewTelemetry {
+            frame: 5,
+            source_width: 640,
+            source_height: 240,
+            preview_width: 2,
+            preview_height: 1,
+            left_rgba: vec![1, 1, 1, 255, 2, 2, 2, 255],
+            right_rgba: vec![3, 3, 3, 255, 4, 4, 4, 255],
+            threshold: 44,
+        };
+
+        let _ = app.update(Message::Telemetry(Telemetry::RawTelemetry(
+            RawTelemetry::LeapPreview(preview),
+        )));
+
+        let stored = app.last_leap_preview.as_ref().unwrap();
+        assert_eq!(stored.frame, 5);
+        assert_eq!(stored.threshold, 44);
+        assert_eq!(stored.left_rgba.len(), 8);
+    }
 }
