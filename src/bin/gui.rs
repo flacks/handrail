@@ -1273,7 +1273,7 @@ mod tests {
     #[test]
     fn gui_stores_latest_leap_preview() {
         let (mut app, _) = App::new();
-        let preview = LeapPreviewTelemetry {
+        let first_preview = LeapPreviewTelemetry {
             frame: 5,
             source_width: 640,
             source_height: 240,
@@ -1283,14 +1283,32 @@ mod tests {
             right_rgba: vec![3, 3, 3, 255, 4, 4, 4, 255],
             threshold: 44,
         };
+        let second_preview = LeapPreviewTelemetry {
+            frame: 6,
+            source_width: 640,
+            source_height: 240,
+            preview_width: 3,
+            preview_height: 1,
+            left_rgba: vec![5, 5, 5, 255, 6, 6, 6, 255, 7, 7, 7, 255],
+            right_rgba: vec![8, 8, 8, 255, 9, 9, 9, 255, 10, 10, 10, 255],
+            threshold: 55,
+        };
 
         let _ = app.update(Message::Telemetry(Telemetry::RawTelemetry(
-            RawTelemetry::LeapPreview(preview),
+            RawTelemetry::LeapPreview(first_preview),
+        )));
+        let _ = app.update(Message::Telemetry(Telemetry::RawTelemetry(
+            RawTelemetry::LeapPreview(second_preview),
         )));
 
         let stored = app.last_leap_preview.as_ref().unwrap();
-        assert_eq!(stored.frame, 5);
-        assert_eq!(stored.threshold, 44);
-        assert_eq!(stored.left_rgba.len(), 8);
+        assert_eq!(stored.frame, 6);
+        assert_eq!(stored.threshold, 55);
+        assert_eq!(stored.left_rgba.len(), 12);
+        assert_eq!(stored.right_rgba.len(), 12);
+        assert_eq!(
+            app.last_raw_telemetry,
+            "Leap preview frame 6 3x1 threshold=55"
+        );
     }
 }
