@@ -1,5 +1,7 @@
 use crate::leap::frame_telemetry;
-use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPrimitiveTelemetry};
+use crate::spatial::{
+    LeapAbsentReason, LeapBoundingBox, LeapFrameTelemetry, LeapPrimitiveTelemetry,
+};
 
 const MIN_SIGNAL_DELTA: f32 = 24.0;
 const MIN_SIGNAL_FLOOR: u8 = 32;
@@ -14,34 +16,14 @@ pub fn detect_primitives(
     let summary = frame_telemetry(frame, width, height, bytes);
     let sample_count = width.saturating_mul(height) as usize;
     if width == 0 || height == 0 || sample_count == 0 {
-        return empty_primitive(
-            summary.frame,
-            width,
-            height,
-            summary.mean_luma,
-            summary.max_luma,
-            0,
-            0,
-            0.0,
-            LeapAbsentReason::LowContrast,
-        );
+        return empty_primitive(&summary, 0, 0, 0.0, LeapAbsentReason::LowContrast);
     }
 
     let threshold = ((summary.mean_luma + MIN_SIGNAL_DELTA).min(summary.max_luma as f32))
         .clamp(0.0, 255.0) as u8;
 
     if summary.max_luma as f32 <= summary.mean_luma + MIN_SIGNAL_DELTA {
-        return empty_primitive(
-            summary.frame,
-            width,
-            height,
-            summary.mean_luma,
-            summary.max_luma,
-            threshold,
-            0,
-            0.0,
-            LeapAbsentReason::LowContrast,
-        );
+        return empty_primitive(&summary, threshold, 0, 0.0, LeapAbsentReason::LowContrast);
     }
 
     let mut signal_pixels = 0u32;
@@ -72,11 +54,7 @@ pub fn detect_primitives(
     let required_pixels = required_signal_pixels(width, height);
     if signal_pixels < required_pixels {
         return empty_primitive(
-            summary.frame,
-            width,
-            height,
-            summary.mean_luma,
-            summary.max_luma,
+            &summary,
             threshold,
             signal_pixels,
             0.0,
@@ -89,11 +67,7 @@ pub fn detect_primitives(
     let confidence = (contrast * 0.7 + coverage * 0.3).clamp(0.0, 1.0);
     if confidence < MIN_PRESENCE_CONFIDENCE {
         return empty_primitive(
-            summary.frame,
-            width,
-            height,
-            summary.mean_luma,
-            summary.max_luma,
+            &summary,
             threshold,
             signal_pixels,
             confidence,
@@ -125,28 +99,24 @@ pub fn detect_primitives(
 }
 
 fn empty_primitive(
-    frame: u64,
-    width: u32,
-    height: u32,
-    mean_luma: f32,
-    max_luma: u8,
+    summary: &LeapFrameTelemetry,
     threshold: u8,
     signal_pixels: u32,
     confidence: f32,
     absent_reason: LeapAbsentReason,
 ) -> LeapPrimitiveTelemetry {
     LeapPrimitiveTelemetry {
-        frame,
-        width,
-        height,
-        mean_luma,
-        max_luma,
+        frame: summary.frame,
+        width: summary.width,
+        height: summary.height,
+        mean_luma: summary.mean_luma,
+        max_luma: summary.max_luma,
         threshold,
         signal_pixels,
-        coverage: if width == 0 || height == 0 {
+        coverage: if summary.width == 0 || summary.height == 0 {
             0.0
         } else {
-            signal_pixels as f32 / width.saturating_mul(height) as f32
+            signal_pixels as f32 / summary.width.saturating_mul(summary.height) as f32
         },
         presence: false,
         centroid_x: -1.0,
