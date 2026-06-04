@@ -400,7 +400,7 @@ fn scenario_strip(app: &App) -> Element<'_, Message> {
     container(
         column![
             section_label("Scenario Strip"),
-            scrollable(cards).height(Length::Fixed(112.0))
+            scrollable(cards).horizontal().height(Length::Fixed(112.0))
         ]
         .spacing(8),
     )
