@@ -164,6 +164,73 @@ fn build_daemon_status(
     }
 }
 
+fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
+    build_daemon_status(
+        snap.mode,
+        snap.myo_enabled,
+        snap.last_status.connected,
+        snap.last_status.address.clone(),
+        snap.last_battery,
+        snap.leap_state,
+        snap.leap_message.clone(),
+        leap_quality(snap.last_leap_primitives.as_ref()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared_state_with_primitives(
+        last_leap_primitives: Option<LeapPrimitiveTelemetry>,
+    ) -> SharedState {
+        SharedState {
+            mode: OperatingMode::Disabled,
+            myo_enabled: true,
+            last_status: StatusTelemetry {
+                connected: false,
+                address: None,
+                message: "disconnected".into(),
+            },
+            last_battery: None,
+            leap_state: DeviceState::Streaming,
+            leap_message: "streaming".into(),
+            last_raw_telemetry: None,
+            last_leap_primitives,
+        }
+    }
+
+    fn leap_quality_from_status(status: &spatial::DaemonStatus) -> Option<f32> {
+        status
+            .devices
+            .iter()
+            .find(|device| device.kind == DeviceKind::Leap)
+            .and_then(|device| device.quality)
+    }
+
+    #[test]
+    fn daemon_status_from_state_reflects_current_leap_quality() {
+        let without_primitives = daemon_status_from_state(&shared_state_with_primitives(None));
+        assert_eq!(leap_quality_from_status(&without_primitives), None);
+
+        let with_primitives = daemon_status_from_state(&shared_state_with_primitives(Some(
+            LeapPrimitiveTelemetry {
+                frame: 1,
+                width: 640,
+                height: 240,
+                mean_luma: 12.0,
+                max_luma: 200,
+                signal_pixels: 42,
+                presence: true,
+                centroid_x: 0.25,
+                centroid_y: 0.75,
+                confidence: 0.8,
+            },
+        )));
+        assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -298,12 +365,15 @@ async fn main() -> Result<()> {
                     let raw = RawTelemetry::Myo {
                         label: label.clone(),
                     };
-                    {
+                    let status = {
                         let mut guard = state.blocking_lock();
                         guard.leap_state = DeviceState::Error;
                         guard.leap_message = label;
                         guard.last_raw_telemetry = Some(raw.clone());
-                    }
+                        guard.last_leap_primitives = None;
+                        daemon_status_from_state(&guard)
+                    };
+                    let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
                     let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
                     return;
                 }
@@ -326,7 +396,7 @@ async fn main() -> Result<()> {
                         );
                         let raw_frame = RawTelemetry::LeapFrame(t.clone());
                         let raw_primitives = RawTelemetry::LeapPrimitives(primitives.clone());
-                        {
+                        let status = {
                             let mut guard = state.blocking_lock();
                             guard.leap_state = DeviceState::Streaming;
                             guard.leap_message = if primitives.presence {
@@ -341,7 +411,9 @@ async fn main() -> Result<()> {
                             };
                             guard.last_raw_telemetry = Some(raw_primitives.clone());
                             guard.last_leap_primitives = Some(primitives.clone());
-                        }
+                            daemon_status_from_state(&guard)
+                        };
+                        let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
                         let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_frame));
                         let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_primitives));
                         let _ = telemetry_tx.send(Telemetry::Interaction(
@@ -358,12 +430,15 @@ async fn main() -> Result<()> {
                         let raw = RawTelemetry::Myo {
                             label: label.clone(),
                         };
-                        {
+                        let status = {
                             let mut guard = state.blocking_lock();
                             guard.leap_state = DeviceState::Error;
                             guard.leap_message = label;
                             guard.last_raw_telemetry = Some(raw.clone());
-                        }
+                            guard.last_leap_primitives = None;
+                            daemon_status_from_state(&guard)
+                        };
+                        let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
                         let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
                     }
                 }
@@ -708,16 +783,7 @@ async fn handle_control(
             if let Some(level) = snap.last_battery {
                 let _ = telemetry_tx.send(Telemetry::Battery(level));
             }
-            let daemon_status = build_daemon_status(
-                snap.mode,
-                snap.myo_enabled,
-                snap.last_status.connected,
-                snap.last_status.address.clone(),
-                snap.last_battery,
-                snap.leap_state,
-                snap.leap_message.clone(),
-                leap_quality(snap.last_leap_primitives.as_ref()),
-            );
+            let daemon_status = daemon_status_from_state(&snap);
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
             if let Some(raw) = snap.last_raw_telemetry.clone() {
                 let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
