@@ -299,17 +299,22 @@ impl App {
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::LeapPrimitives(
                         primitive,
                     )) => {
-                        self.last_raw_telemetry = format!(
-                            "primitives frame {} {}x{} signal={} present={} centroid=({:.2},{:.2}) confidence={:.0}%",
-                            primitive.frame,
-                            primitive.width,
-                            primitive.height,
-                            primitive.signal_pixels,
-                            primitive.presence,
-                            primitive.centroid_x,
-                            primitive.centroid_y,
-                            primitive.confidence * 100.0
-                        );
+                        self.last_raw_telemetry = if primitive.presence {
+                            format!(
+                                "Leap hand {:.0}% centroid=({:.2}, {:.2}) signal={} mean={:.1} max={}",
+                                primitive.confidence * 100.0,
+                                primitive.centroid_x,
+                                primitive.centroid_y,
+                                primitive.signal_pixels,
+                                primitive.mean_luma,
+                                primitive.max_luma,
+                            )
+                        } else {
+                            format!(
+                                "Leap no hand signal={} mean={:.1} max={}",
+                                primitive.signal_pixels, primitive.mean_luma, primitive.max_luma,
+                            )
+                        };
                     }
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::Myo { label }) => {
                         self.last_raw_telemetry = label;
