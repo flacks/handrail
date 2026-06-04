@@ -98,6 +98,7 @@ struct RawTelemetryUpdate {
   bboxMaxX @21 :Int32;
   bboxMaxY @22 :Int32;
   absentReason @23 :Text;
+  bboxPresent @24 :Bool;
 }
 
 struct Telemetry {

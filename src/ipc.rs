@@ -195,11 +195,13 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_threshold(primitive.threshold);
                         b.set_coverage(primitive.coverage);
                         if let Some(bounds) = primitive.bounding_box {
+                            b.set_bbox_present(true);
                             b.set_bbox_min_x(bounds.min_x as i32);
                             b.set_bbox_min_y(bounds.min_y as i32);
                             b.set_bbox_max_x(bounds.max_x as i32);
                             b.set_bbox_max_y(bounds.max_y as i32);
                         } else {
+                            b.set_bbox_present(false);
                             b.set_bbox_min_x(-1);
                             b.set_bbox_min_y(-1);
                             b.set_bbox_max_x(-1);
@@ -457,6 +459,7 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                     centroid_x: b.get_centroid_x(),
                     centroid_y: b.get_centroid_y(),
                     bounding_box: decode_bounding_box(
+                        b.get_bbox_present(),
                         b.get_bbox_min_x(),
                         b.get_bbox_min_y(),
                         b.get_bbox_max_x(),
@@ -603,8 +606,14 @@ fn decode_optional_battery(value: i16) -> Option<u8> {
     }
 }
 
-fn decode_bounding_box(min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Option<LeapBoundingBox> {
-    if min_x < 0 || min_y < 0 || max_x < 0 || max_y < 0 {
+fn decode_bounding_box(
+    present: bool,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+) -> Option<LeapBoundingBox> {
+    if !present || min_x < 0 || min_y < 0 || max_x < 0 || max_y < 0 {
         None
     } else {
         Some(LeapBoundingBox {
@@ -890,6 +899,34 @@ mod tests {
                     primitive.absent_reason,
                     Some(LeapAbsentReason::TooFewSignalPixels)
                 );
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_primitive_defaults_do_not_fabricate_bbox() {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut root = msg.init_root::<schema::telemetry::Builder>();
+            let mut raw = root.reborrow().init_raw_telemetry();
+            raw.set_source("leap_primitives");
+            raw.set_label("hand_absent");
+            raw.set_frame(14);
+            raw.set_width(640);
+            raw.set_height(240);
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, msg).await.unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(primitive)) => {
+                assert_eq!(primitive.frame, 14);
+                assert_eq!(primitive.bounding_box, None);
             }
             other => panic!("wrong variant: {:?}", other),
         }
