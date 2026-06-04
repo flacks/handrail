@@ -1,6 +1,6 @@
 @0xb8c35e7fa92043d1;
 
-# Cap'n Proto schema for the myo-mouse daemon's IPC. The daemon listens on a
+# Handrail daemon IPC. The daemon listens on a
 # Unix domain socket and exchanges length-prefixed capnp messages with each
 # connected client (GUI or TUI). The wire format is `serialize_packed`'s
 # default framing — every read_message / write_message call corresponds to a
@@ -47,13 +47,52 @@ struct BatteryUpdate {
   level @0 :UInt8;                    # 0..=100 percent
 }
 
+struct DeviceStatusUpdate {
+  kind    @0 :Text;      # "myo" | "leap"
+  state   @1 :Text;      # "disabled" | "disconnected" | "connecting" | "connected" | "streaming" | "error"
+  label   @2 :Text;
+  message @3 :Text;
+  battery @4 :Int16;     # -1 = unknown, otherwise 0..=100
+  quality @5 :Float32;   # -1.0 = unknown, otherwise 0.0..=1.0
+}
+
+struct DaemonStatusUpdate {
+  mode     @0 :Text;
+  devices  @1 :List(DeviceStatusUpdate);
+  warnings @2 :List(Text);
+}
+
+struct InteractionUpdate {
+  kind            @0 :Text;    # see spatial::InteractionKind
+  source          @1 :Text;    # see spatial::DeviceKind
+  coordinateSpace @2 :Text;    # see spatial::CoordinateSpace
+  confidence      @3 :Float32;
+  label           @4 :Text;
+  dx              @5 :Int32;
+  dy              @6 :Int32;
+}
+
+struct RawTelemetryUpdate {
+  source    @0 :Text;
+  label     @1 :Text;
+  frame     @2 :UInt64;
+  width     @3 :UInt32;
+  height    @4 :UInt32;
+  bytesUsed @5 :UInt64;
+  meanLuma  @6 :Float32;
+  maxLuma   @7 :UInt8;
+}
+
 struct Telemetry {
   union {
-    imu     @0 :ImuFrame;
-    pose    @1 :PoseEvent;
-    status  @2 :StatusUpdate;
-    mode    @3 :ModeUpdate;
-    battery @4 :BatteryUpdate;
+    imu          @0 :ImuFrame;
+    pose         @1 :PoseEvent;
+    status       @2 :StatusUpdate;
+    mode         @3 :ModeUpdate;
+    battery      @4 :BatteryUpdate;
+    daemonStatus @5 :DaemonStatusUpdate;
+    interaction  @6 :InteractionUpdate;
+    rawTelemetry @7 :RawTelemetryUpdate;
   }
 }
 

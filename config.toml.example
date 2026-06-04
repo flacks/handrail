@@ -1,12 +1,12 @@
-# myo-mouse configuration file
+# handrail configuration file
 # Copy to config.toml and adjust to taste.
 # All fields are optional — omit any to use the built-in default.
 #
-# Run: myo-mouse --config config.toml
-# Live-tune via the iced GUI: myo-mouse-gui
+# Run: handrail --config config.toml
+# Live-tune via the iced GUI: handrail-gui
 
 # Bluetooth address of your specific Myo armband.
-# If commented out, myo-mouse auto-discovers the first Myo in range.
+# If commented out, handrail auto-discovers the first Myo in range.
 # Find your Myo's address with: bluetoothctl → scan on → (note the address)
 #device_address = "C1:A1:02:AB:CD:EF"
 
@@ -14,8 +14,22 @@
 scan_timeout_secs = 15
 
 # IPC socket the daemon exposes for the calibration GUI. Defaults to
-# $XDG_RUNTIME_DIR/myo-mouse.sock. Comment out to disable IPC entirely.
-#ipc_socket = "/run/user/1000/myo-mouse.sock"
+# $XDG_RUNTIME_DIR/handrail.sock. Comment out to disable IPC entirely.
+#ipc_socket = "/run/user/1000/handrail.sock"
+
+# -----------------------------------------------------------------------------
+# Input sources
+# -----------------------------------------------------------------------------
+[sources.myo]
+enabled = true
+
+# Leap Motion v1 support is experimental. The controller appears as a UVC/V4L2
+# camera on Linux. The default observed path is /dev/video5 with 640x240 YUYV.
+[sources.leap]
+enabled = false
+device_path = "/dev/video5"
+width = 640
+height = 240
 
 # ─────────────────────────────────────────────────────────────────────────────
 # IMU / cursor movement settings
@@ -79,14 +93,14 @@ require_unlock = false
 # Pose bindings — the Myo classifier's poses map to these actions.
 # Recommended for tandem input (touchpad does the clicks):
 #   - fist           → "left_button_hold"   (drag)
-#   - fingers_spread → "middle_click"        (overview / paste)
+#   - fingers_spread → "engage_pointer"      (hold to steer)
 #   - wave_in        → "scroll_up"
 #   - wave_out       → "scroll_down"
-# Other valid actions: "none", "left_click", "right_click", "recenter".
+# Other valid actions: "none", "left_click", "right_click", "middle_click", "recenter".
 # ─────────────────────────────────────────────────────────────────────────────
 [gestures.bindings]
 fist = "left_button_hold"
-fingers_spread = "middle_click"
+fingers_spread = "engage_pointer"
 wave_in = "scroll_up"
 wave_out = "scroll_down"
 
@@ -94,7 +108,7 @@ wave_out = "scroll_down"
 # Tandem-input setup (read this!)
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# myo-mouse is designed to coexist with your laptop's touchpad, not replace
+# handrail is designed to coexist with your laptop's touchpad, not replace
 # it. The Myo drives the cursor; the touchpad drives clicks. Configure
 # libinput so taps map to mouse buttons:
 #
@@ -103,7 +117,7 @@ wave_out = "scroll_down"
 #   3-finger tap → middle click
 #
 # On NixOS (with this project's module):
-#   module.myo-mouse.touchpadTapToClick = true;  # default
+#   module.handrail.touchpadTapToClick = true;  # default
 #
 # Manual setup (other distros):
 #   /etc/X11/xorg.conf.d/40-libinput.conf →

@@ -34,7 +34,7 @@ impl VirtualMouse {
 
         let device = VirtualDeviceBuilder::new()
             .context("Failed to create VirtualDeviceBuilder — is /dev/uinput accessible? (check uinput group membership)")?
-            .name("myo-mouse")
+            .name("handrail")
             .with_keys(&keys)
             .context("Failed to set button capabilities")?
             .with_relative_axes(&rel_axes)

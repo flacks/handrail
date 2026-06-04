@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// All tunables for myo-mouse. Sane defaults mean the binary works out of the box.
+/// All tunables for handrail. Sane defaults mean the binary works out of the box.
 /// Override via a TOML config file passed with `--config`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -24,6 +24,9 @@ pub struct Config {
     /// settings and stream telemetry. None disables IPC.
     #[serde(default = "defaults::ipc_socket_path")]
     pub ipc_socket: Option<PathBuf>,
+
+    #[serde(default)]
+    pub sources: SourceConfig,
 
     #[serde(default)]
     pub imu: ImuConfig,
@@ -63,6 +66,58 @@ pub enum OperatingMode {
     #[default]
     Disabled,
     Mouse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceConfig {
+    #[serde(default)]
+    pub myo: MyoSourceConfig,
+    #[serde(default)]
+    pub leap: LeapSourceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyoSourceConfig {
+    #[serde(default = "defaults::enabled")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeapSourceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "defaults::leap_device_path")]
+    pub device_path: Option<String>,
+    #[serde(default = "defaults::leap_width")]
+    pub width: u32,
+    #[serde(default = "defaults::leap_height")]
+    pub height: u32,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            myo: MyoSourceConfig::default(),
+            leap: LeapSourceConfig::default(),
+        }
+    }
+}
+
+impl Default for MyoSourceConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Default for LeapSourceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device_path: defaults::leap_device_path(),
+            width: defaults::leap_width(),
+            height: defaults::leap_height(),
+        }
+    }
 }
 
 impl OperatingMode {
@@ -376,6 +431,7 @@ impl Default for Config {
             initial_mode: OperatingMode::default(),
             scan_timeout_secs: defaults::scan_timeout_secs(),
             ipc_socket: defaults::ipc_socket_path(),
+            sources: SourceConfig::default(),
             imu: ImuConfig::default(),
             gestures: GestureConfig::default(),
         }
@@ -383,14 +439,14 @@ impl Default for Config {
 }
 
 /// XDG-compliant default location for the persisted config.
-/// $XDG_CONFIG_HOME/myo-mouse/config.toml — falls back to
-/// $HOME/.config/myo-mouse/config.toml. Returns None only on truly
+/// $XDG_CONFIG_HOME/handrail/config.toml — falls back to
+/// $HOME/.config/handrail/config.toml. Returns None only on truly
 /// stripped-down environments with neither var set.
 pub fn default_config_path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("myo-mouse").join("config.toml"))
+        .map(|d| d.join("handrail").join("config.toml"))
 }
 
 impl Config {
@@ -422,12 +478,24 @@ mod defaults {
         15
     }
     pub fn ipc_socket_path() -> Option<PathBuf> {
-        // $XDG_RUNTIME_DIR/myo-mouse.sock on systemd-user systems; falls back
+        // $XDG_RUNTIME_DIR/handrail.sock on systemd-user systems; falls back
         // to /tmp.
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        Some(dir.join("myo-mouse.sock"))
+        Some(dir.join("handrail.sock"))
+    }
+    pub fn enabled() -> bool {
+        true
+    }
+    pub fn leap_device_path() -> Option<String> {
+        Some("/dev/video5".into())
+    }
+    pub fn leap_width() -> u32 {
+        640
+    }
+    pub fn leap_height() -> u32 {
+        240
     }
     pub fn deadzone_deg_s() -> f32 {
         // Below this gyro magnitude, no cursor motion is emitted. Raised
@@ -529,7 +597,7 @@ mod tests {
 
     #[test]
     fn config_save_creates_parent_dir() {
-        // The XDG default lives at $XDG_CONFIG_HOME/myo-mouse/config.toml,
+        // The XDG default lives at $XDG_CONFIG_HOME/handrail/config.toml,
         // and that intermediate directory may not exist on first run.
         let root = tempdir_for_test();
         let nested = root.join("nested").join("dir").join("config.toml");
@@ -540,10 +608,51 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn config_defaults_enable_myo_and_disable_leap() {
+        let cfg = Config::default();
+        assert!(cfg.sources.myo.enabled);
+        assert!(!cfg.sources.leap.enabled);
+        assert_eq!(cfg.sources.leap.device_path.as_deref(), Some("/dev/video5"));
+    }
+
+    #[test]
+    fn old_config_without_sources_still_loads() {
+        let toml = r#"
+scan_timeout_secs = 15
+
+[imu]
+pointing_mode = "gyro"
+deadzone_deg_s = 25.0
+sensitivity = 0.18
+curve_exponent = 1.4
+ema_alpha = 0.3
+one_euro_min_cutoff = 0.4
+one_euro_beta = 0.10
+max_delta = 80
+
+[gestures]
+pose_hold_ms = 80
+require_unlock = false
+safety_double_tap_disable = false
+engagement_required = true
+
+[gestures.bindings]
+fist = "left_button_hold"
+fingers_spread = "engage_pointer"
+wave_in = "scroll_up"
+wave_out = "scroll_down"
+custom = []
+"#;
+        let cfg: Config = toml::from_str(toml).expect("old config should parse");
+        assert!(cfg.sources.myo.enabled);
+        assert!(!cfg.sources.leap.enabled);
+    }
+
     fn tempdir_for_test() -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
-            "myo-mouse-test-{}",
+            "handrail-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

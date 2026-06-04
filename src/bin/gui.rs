@@ -1,10 +1,10 @@
-/// myo-mouse-gui: iced calibration GUI for the myo-mouse daemon.
+/// handrail-gui: iced calibration GUI for the handrail daemon.
 ///
 /// Connects to the daemon's Unix capnp socket, streams telemetry, and gives
 /// the user explicit control over the daemon's `OperatingMode`. The mouse
 /// is **disabled by default** — you must click the "Mouse" button up top to
 /// start driving the cursor.
-use myo_mouse::{config, ipc};
+use handrail::{config, ipc};
 
 use iced::widget::{
     Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, scrollable,
@@ -39,7 +39,7 @@ pub fn main() -> iced::Result {
         Theme::Dark
     }
     iced::application(App::new, App::update, App::view)
-        .title("myo-mouse calibration")
+        .title("handrail calibration")
         .subscription(App::subscription)
         .theme(dark_theme)
         .run()
@@ -135,6 +135,9 @@ struct App {
     last_imu: Option<ImuTelemetry>,
     /// Latest battery level percent (0..=100). None = not yet reported.
     battery: Option<u8>,
+    devices: Vec<handrail::spatial::DeviceStatus>,
+    last_interaction: String,
+    last_raw_telemetry: String,
     cmd_tx: Option<mpsc::Sender<Command>>,
     /// Draft fields for "add custom pose" — hex like "0x0400", a name, action.
     new_hex: String,
@@ -217,6 +220,9 @@ impl App {
             last_pose: "—".into(),
             last_imu: None,
             battery: None,
+            devices: Vec::new(),
+            last_interaction: "-".into(),
+            last_raw_telemetry: "-".into(),
             cmd_tx: None,
             new_hex: "0x0400".into(),
             new_name: String::new(),
@@ -265,6 +271,34 @@ impl App {
                     }
                     Telemetry::Mode(m) => self.mode = m,
                     Telemetry::Battery(level) => self.battery = Some(level),
+                    Telemetry::DaemonStatus(status) => {
+                        self.devices = status.devices;
+                    }
+                    Telemetry::Interaction(event) => {
+                        self.last_interaction = format!(
+                            "{} from {} ({:.0}%): {} dx={} dy={}",
+                            event.kind.as_str(),
+                            event.source.as_str(),
+                            event.confidence * 100.0,
+                            event.label,
+                            event.dx,
+                            event.dy
+                        );
+                    }
+                    Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::LeapFrame(frame)) => {
+                        self.last_raw_telemetry = format!(
+                            "frame {} {}x{} bytes={} mean={:.1} max={}",
+                            frame.frame,
+                            frame.width,
+                            frame.height,
+                            frame.bytes_used,
+                            frame.mean_luma,
+                            frame.max_luma
+                        );
+                    }
+                    Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::Myo { label }) => {
+                        self.last_raw_telemetry = label;
+                    }
                 }
                 Task::none()
             }
@@ -545,10 +579,12 @@ impl App {
         };
         let header = container(
             column![
-                text("myo-mouse calibration").size(28),
+                text("handrail calibration").size(28),
                 text(format!("status: {}", self.status)).size(14),
                 text(format!("battery: {battery_str}")).size(14),
                 text(format!("last pose: {}", self.last_pose)).size(14),
+                text(format!("last interaction: {}", self.last_interaction)).size(14),
+                text(format!("last raw telemetry: {}", self.last_raw_telemetry)).size(14),
             ]
             .spacing(4),
         )
@@ -571,6 +607,24 @@ impl App {
             button(text("Mouse mode")).on_press(Message::SetMode(OperatingMode::Mouse)),
         ]
         .spacing(8);
+
+        let device_summary = if self.devices.is_empty() {
+            column![text("devices: waiting for daemon snapshot").size(14)].spacing(4)
+        } else {
+            self.devices
+                .iter()
+                .fold(column![].spacing(4), |col, device| {
+                    col.push(
+                        text(format!(
+                            "{}: {} - {}",
+                            device.kind.as_str(),
+                            device.state.as_str(),
+                            device.message
+                        ))
+                        .size(14),
+                    )
+                })
+        };
 
         let telemetry = match &self.last_imu {
             Some(i) => format!(
@@ -812,6 +866,7 @@ impl App {
 
         let body = column![
             header,
+            container(device_summary).padding(12),
             container(column![mode_label, mode_buttons].spacing(8)).padding(12),
             container(text(telemetry).size(13)).padding(8),
             engagement_warning,
@@ -1252,7 +1307,7 @@ fn calibration_view<'a>(
 ) -> Element<'a, Message> {
     let header = container(
         column![
-            text("calibrate myo-mouse").size(28),
+            text("calibrate handrail").size(28),
             text(stage.label()).size(16),
             progress_bar(0.0..=1.0, stage.progress()).girth(Length::Fixed(12.0)),
         ]

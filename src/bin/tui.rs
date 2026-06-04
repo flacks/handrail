@@ -1,4 +1,4 @@
-/// myo-mouse-tui: terminal calibration UI for the myo-mouse daemon.
+/// handrail-tui: terminal calibration UI for the handrail daemon.
 ///
 /// Connects to the daemon's Unix capnp socket. Same role as the iced GUI —
 /// flip OperatingMode, watch IMU live, recenter, save config — but in a
@@ -19,7 +19,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use myo_mouse::{
+use handrail::{
     config::{
         CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode,
         PoseAction, PoseBindings,
@@ -197,6 +197,9 @@ async fn run_loop(
                 Telemetry::Battery(level) => {
                     state.battery = Some(level);
                 }
+                Telemetry::DaemonStatus(_) => {}
+                Telemetry::Interaction(_) => {}
+                Telemetry::RawTelemetry(_) => {}
             },
             Ok(Some(TuiEvent::Disconnected)) => {
                 state.status = "(daemon socket disconnected, retrying…)".into();
@@ -489,7 +492,7 @@ fn draw_header(f: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         None => "battery —".into(),
     };
     let title = format!(
-        "myo-mouse  ·  battery: {battery}  ·  socket: {}",
+        "handrail  ·  battery: {battery}  ·  socket: {}",
         state.socket_path.display()
     );
     let p = Paragraph::new(title).block(Block::default().borders(Borders::BOTTOM));

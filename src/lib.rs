@@ -1,4 +1,4 @@
-//! Library facade for myo-mouse.
+//! Library facade for handrail.
 //!
 //! Exposes the modules shared between the daemon (`src/main.rs`) and the
 //! optional iced GUI / ratatui TUI binaries. Anything that's pure daemon
@@ -12,11 +12,15 @@
 #[allow(non_snake_case)]
 #[allow(non_camel_case_types)]
 #[allow(unused_imports)]
-pub mod myo_mouse_capnp {
-    include!(concat!(env!("OUT_DIR"), "/myo_mouse_capnp.rs"));
+pub mod handrail_capnp {
+    include!(concat!(env!("OUT_DIR"), "/handrail_capnp.rs"));
 }
 
 pub mod config;
 pub mod filters;
+pub mod input;
 pub mod ipc;
+pub mod leap;
+pub mod output;
 pub mod protocol;
+pub mod spatial;

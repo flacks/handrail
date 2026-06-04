@@ -1,11 +1,11 @@
-# NixOS module for myo-mouse as a systemd user service.
+# NixOS module for handrail as a systemd user service.
 #
 # Usage in your NixOS configuration:
 #
-#   imports = [ inputs.myo-mouse.nixosModules.myo-mouse ];
-#   module.myo-mouse.enable = true;
-#   module.myo-mouse.user = "jean";
-#   module.myo-mouse.touchpadTapToClick = true;  # 1/2/3-finger = L/R/M click
+#   imports = [ inputs.handrail.nixosModules.handrail ];
+#   module.handrail.enable = true;
+#   module.handrail.user = "jean";
+#   module.handrail.touchpadTapToClick = true;  # 1/2/3-finger = L/R/M click
 #
 # One-time system requirements (auto-applied when this module is enabled):
 #   hardware.uinput.enable = true;
@@ -26,11 +26,11 @@
 }:
 
 let
-  cfg = config.module.myo-mouse;
+  cfg = config.module.handrail;
 in
 {
-  options.module.myo-mouse = {
-    enable = lib.mkEnableOption "myo-mouse Myo armband daemon";
+  options.module.handrail = {
+    enable = lib.mkEnableOption "Handrail spatial input daemon";
 
     user = lib.mkOption {
       type = lib.types.str;
@@ -40,7 +40,7 @@ in
     configFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Path to a myo-mouse TOML config file. If null, uses built-in defaults.";
+      description = "Path to a handrail TOML config file. If null, uses built-in defaults.";
     };
 
     deviceAddress = lib.mkOption {
@@ -72,7 +72,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Install the iced calibration GUI (`myo-mouse-gui`) into the user's
+        Install the iced calibration GUI (`handrail-gui`) into the user's
         environment. Off by default to keep the closure small.
       '';
     };
@@ -105,15 +105,12 @@ in
     };
 
     environment.systemPackages = lib.optionals cfg.installGui [
-      (inputs.myo-mouse.packages.${pkgs.system}.default.overrideAttrs (_: {
-        # The GUI binary requires the `gui` cargo feature.
-        cargoExtraArgs = "--features gui";
-      }))
+      inputs.handrail.packages.${pkgs.system}.gui
     ];
 
     # Systemd user service
-    systemd.user.services.myo-mouse = {
-      description = "myo-mouse: Myo armband virtual mouse daemon";
+    systemd.user.services.handrail = {
+      description = "Handrail spatial input daemon";
       wantedBy = [ "graphical-session.target" ];
       after = [
         "graphical-session.target"
@@ -134,16 +131,16 @@ in
               ++ lib.optional (cfg.deviceAddress != null) "--device ${cfg.deviceAddress}"
             );
           in
-          "${inputs.myo-mouse.packages.${pkgs.system}.default}/bin/myo-mouse ${args}";
+          "${inputs.handrail.packages.${pkgs.system}.default}/bin/handrail ${args}";
 
         # Security hardening. Keep RuntimeDirectory writable so the IPC socket
-        # at $XDG_RUNTIME_DIR/myo-mouse.sock can be created.
+        # at $XDG_RUNTIME_DIR/handrail.sock can be created.
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         PrivateTmp = true;
         PrivateNetwork = false; # needs Bluetooth
-        RuntimeDirectory = "myo-mouse";
+        RuntimeDirectory = "handrail";
       };
     };
   };

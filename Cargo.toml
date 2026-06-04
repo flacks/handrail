@@ -1,26 +1,26 @@
 [package]
-name = "myo-mouse"
+name = "handrail"
 version = "0.1.0"
 edition = "2024"
-description = "Myo armband → Linux virtual mouse via BLE GATT + uinput"
+description = "Unified Myo and Leap spatial input daemon"
 license = "MIT"
 build = "build.rs"
 
 [lib]
-name = "myo_mouse"
+name = "handrail"
 path = "src/lib.rs"
 
 [[bin]]
-name = "myo-mouse"
+name = "handrail"
 path = "src/main.rs"
 
 [[bin]]
-name = "myo-mouse-gui"
+name = "handrail-gui"
 path = "src/bin/gui.rs"
 required-features = ["gui"]
 
 [[bin]]
-name = "myo-mouse-tui"
+name = "handrail-tui"
 path = "src/bin/tui.rs"
 required-features = ["tui"]
 
@@ -37,6 +37,9 @@ bluer = { version = "0.17", features = ["full"] }
 
 # Virtual input device (uinput)
 evdev = "0.12"
+
+# Linux V4L2 capture for Leap Motion v1 raw frames.
+v4l = { version = "0.14", features = ["v4l2"] }
 
 # Async runtime + bridges
 tokio = { version = "1", features = ["full"] }

@@ -1,6 +1,6 @@
 /// IPC: Cap'n Proto messages over a Unix domain socket.
 ///
-/// The schema lives in `proto/myo_mouse.capnp` and is compiled at build time
+/// The schema lives in `proto/handrail.capnp` and is compiled at build time
 /// by `build.rs`. We re-export the generated module as `schema` and provide
 /// async read/write helpers that bridge `tokio` Unix sockets to capnp's
 /// `futures::AsyncRead`/`AsyncWrite`-based serializers via `tokio_util::compat`.
@@ -16,19 +16,23 @@ use crate::config::{
     CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode, PoseAction,
     PoseBindings,
 };
+use crate::spatial::{
+    CoordinateSpace, DaemonStatus, DeviceKind, DeviceState, DeviceStatus, InteractionEvent,
+    InteractionKind, LeapFrameTelemetry, RawTelemetry,
+};
 
 // The generated capnp module lives at the crate root (lib.rs in library
 // builds; or main.rs in the daemon binary build) because the codegen emits
-// absolute `crate::myo_mouse_capnp::...` paths. Use a non-pub `use` so this
+// absolute `crate::handrail_capnp::...` paths. Use a non-pub `use` so this
 // works whether the upstream module is `pub` (lib.rs) or private (main.rs).
-use crate::myo_mouse_capnp as schema;
+use crate::handrail_capnp as schema;
 
 /// Default socket path — mirrors `Config::default()`.
 pub fn default_socket_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("myo-mouse.sock")
+    dir.join("handrail.sock")
 }
 
 // ───── Plain-Rust mirrors of the capnp message variants ─────────────────
@@ -46,6 +50,9 @@ pub enum Telemetry {
     Mode(OperatingMode),
     /// Battery level percentage (0..=100).
     Battery(u8),
+    DaemonStatus(DaemonStatus),
+    Interaction(InteractionEvent),
+    RawTelemetry(RawTelemetry),
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +134,45 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 let mut b = root.reborrow().init_battery();
                 b.set_level(*level);
             }
+            Telemetry::DaemonStatus(status) => {
+                let b = root.reborrow().init_daemon_status();
+                fill_daemon_status(b, status);
+            }
+            Telemetry::Interaction(event) => {
+                let mut b = root.reborrow().init_interaction();
+                b.set_kind(event.kind.as_str());
+                b.set_source(event.source.as_str());
+                b.set_coordinate_space(event.coordinate_space.as_str());
+                b.set_confidence(event.confidence);
+                b.set_label(event.label.as_str());
+                b.set_dx(event.dx);
+                b.set_dy(event.dy);
+            }
+            Telemetry::RawTelemetry(raw) => {
+                let mut b = root.reborrow().init_raw_telemetry();
+                match raw {
+                    RawTelemetry::Myo { label } => {
+                        b.set_source("myo");
+                        b.set_label(label.as_str());
+                        b.set_frame(0);
+                        b.set_width(0);
+                        b.set_height(0);
+                        b.set_bytes_used(0);
+                        b.set_mean_luma(-1.0);
+                        b.set_max_luma(0);
+                    }
+                    RawTelemetry::LeapFrame(frame) => {
+                        b.set_source("leap");
+                        b.set_label("");
+                        b.set_frame(frame.frame);
+                        b.set_width(frame.width);
+                        b.set_height(frame.height);
+                        b.set_bytes_used(frame.bytes_used as u64);
+                        b.set_mean_luma(frame.mean_luma);
+                        b.set_max_luma(frame.max_luma);
+                    }
+                }
+            }
         }
     }
     msg
@@ -165,6 +211,27 @@ fn set_f32_list(mut list: capnp::primitive_list::Builder<f32>, src: &[f32]) {
     for (i, v) in src.iter().enumerate() {
         list.set(i as u32, *v);
     }
+}
+
+fn fill_daemon_status(mut b: schema::daemon_status_update::Builder, status: &DaemonStatus) {
+    b.set_mode(status.mode.as_str());
+    let mut devices = b.reborrow().init_devices(status.devices.len() as u32);
+    for (i, device) in status.devices.iter().enumerate() {
+        fill_device_status(devices.reborrow().get(i as u32), device);
+    }
+    let mut warnings = b.init_warnings(status.warnings.len() as u32);
+    for (i, warning) in status.warnings.iter().enumerate() {
+        warnings.set(i as u32, warning.as_str());
+    }
+}
+
+fn fill_device_status(mut b: schema::device_status_update::Builder, device: &DeviceStatus) {
+    b.set_kind(device.kind.as_str());
+    b.set_state(device.state.as_str());
+    b.set_label(device.label.as_str());
+    b.set_message(device.message.as_str());
+    b.set_battery(device.battery.map(i16::from).unwrap_or(-1));
+    b.set_quality(device.quality.unwrap_or(-1.0));
 }
 
 fn fill_imu_config(mut b: schema::imu_config::Builder, c: &ImuConfig) {
@@ -288,6 +355,42 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
             let b = b?;
             Telemetry::Battery(b.get_level())
         }
+        Which::DaemonStatus(b) => Telemetry::DaemonStatus(read_daemon_status(b?)?),
+        Which::Interaction(b) => {
+            let b = b?;
+            let kind = b.get_kind()?.to_str()?;
+            let source = b.get_source()?.to_str()?;
+            let coordinate_space = b.get_coordinate_space()?.to_str()?;
+            Telemetry::Interaction(InteractionEvent {
+                kind: InteractionKind::parse(kind).unwrap_or(InteractionKind::Intent),
+                source: DeviceKind::parse(source).unwrap_or(DeviceKind::Myo),
+                coordinate_space: CoordinateSpace::parse(coordinate_space)
+                    .unwrap_or(CoordinateSpace::Device),
+                confidence: b.get_confidence(),
+                label: b.get_label()?.to_string()?,
+                dx: b.get_dx(),
+                dy: b.get_dy(),
+            })
+        }
+        Which::RawTelemetry(b) => {
+            let b = b?;
+            let source = b.get_source()?.to_str()?;
+            if source == "leap" {
+                Telemetry::RawTelemetry(RawTelemetry::LeapFrame(LeapFrameTelemetry {
+                    frame: b.get_frame(),
+                    width: b.get_width(),
+                    height: b.get_height(),
+                    bytes_used: usize::try_from(b.get_bytes_used())
+                        .context("raw telemetry bytesUsed does not fit usize")?,
+                    mean_luma: b.get_mean_luma(),
+                    max_luma: b.get_max_luma(),
+                }))
+            } else {
+                Telemetry::RawTelemetry(RawTelemetry::Myo {
+                    label: b.get_label()?.to_string()?,
+                })
+            }
+        }
     })
 }
 
@@ -367,6 +470,47 @@ fn read_gesture_config(b: schema::gesture_config::Reader<'_>) -> Result<GestureC
             custom,
         },
     })
+}
+
+fn read_daemon_status(b: schema::daemon_status_update::Reader<'_>) -> Result<DaemonStatus> {
+    let device_list = b.get_devices()?;
+    let mut devices = Vec::with_capacity(device_list.len() as usize);
+    for i in 0..device_list.len() {
+        let row = device_list.get(i);
+        devices.push(DeviceStatus {
+            kind: DeviceKind::parse(row.get_kind()?.to_str()?).unwrap_or(DeviceKind::Myo),
+            state: DeviceState::parse(row.get_state()?.to_str()?)
+                .unwrap_or(DeviceState::Disconnected),
+            label: row.get_label()?.to_string()?,
+            message: row.get_message()?.to_string()?,
+            battery: decode_optional_battery(row.get_battery()),
+            quality: if row.get_quality() < 0.0 {
+                None
+            } else {
+                Some(row.get_quality())
+            },
+        });
+    }
+
+    let warning_list = b.get_warnings()?;
+    let mut warnings = Vec::with_capacity(warning_list.len() as usize);
+    for i in 0..warning_list.len() {
+        warnings.push(warning_list.get(i)?.to_string()?);
+    }
+
+    Ok(DaemonStatus {
+        mode: b.get_mode()?.to_string()?,
+        devices,
+        warnings,
+    })
+}
+
+fn decode_optional_battery(value: i16) -> Option<u8> {
+    if value < 0 {
+        None
+    } else {
+        u8::try_from(value).ok()
+    }
 }
 
 fn read_f32_array(list: capnp::primitive_list::Reader<'_, f32>) -> Result<[f32; 4]> {
@@ -474,6 +618,72 @@ mod tests {
         let mut read_cursor = Cursor::new(buf.as_slice());
         let back = read_command(&mut read_cursor).await.unwrap();
         assert!(matches!(back, Command::SetMode(OperatingMode::Mouse)));
+    }
+
+    #[tokio::test]
+    async fn interaction_telemetry_round_trips() {
+        use crate::spatial::{CoordinateSpace, DeviceKind, InteractionEvent, InteractionKind};
+
+        let original = Telemetry::Interaction(InteractionEvent {
+            kind: InteractionKind::Motion,
+            source: DeviceKind::Myo,
+            coordinate_space: CoordinateSpace::Desktop,
+            confidence: 0.75,
+            label: "myo_pointer_engaged".into(),
+            dx: 8,
+            dy: -3,
+        });
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::Interaction(event) => {
+                assert_eq!(event.kind, InteractionKind::Motion);
+                assert_eq!(event.source, DeviceKind::Myo);
+                assert_eq!(event.coordinate_space, CoordinateSpace::Desktop);
+                assert!((event.confidence - 0.75).abs() < 1e-5);
+                assert_eq!(event.label, "myo_pointer_engaged");
+                assert_eq!(event.dx, 8);
+                assert_eq!(event.dy, -3);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_telemetry_round_trips() {
+        use crate::spatial::{LeapFrameTelemetry, RawTelemetry};
+
+        let original = Telemetry::RawTelemetry(RawTelemetry::LeapFrame(LeapFrameTelemetry {
+            frame: 11,
+            width: 640,
+            height: 240,
+            bytes_used: 307200,
+            mean_luma: 21.5,
+            max_luma: 240,
+        }));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapFrame(frame)) => {
+                assert_eq!(frame.frame, 11);
+                assert_eq!(frame.width, 640);
+                assert_eq!(frame.height, 240);
+                assert_eq!(frame.bytes_used, 307200);
+                assert!((frame.mean_luma - 21.5).abs() < 1e-5);
+                assert_eq!(frame.max_luma, 240);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
     }
 
     #[tokio::test]

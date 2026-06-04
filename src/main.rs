@@ -1,15 +1,15 @@
-/// myo-mouse: Myo armband → Linux virtual mouse
+/// handrail: Unified Myo and Leap spatial input daemon
 ///
 /// Connects to a Myo armband via BLE GATT and drives a Linux uinput virtual
 /// mouse from its IMU + classifier data. The daemon runs as a backgrounded
-/// service and is controlled by the GUI (`myo-mouse-gui`) or TUI
-/// (`myo-mouse-tui`) over a Cap'n Proto IPC socket.
+/// service and is controlled by the GUI (`handrail-gui`) or TUI
+/// (`handrail-tui`) over a Cap'n Proto IPC socket.
 ///
 /// Mouse mode is **disabled by default**. The cursor only moves once the
 /// active client switches the daemon's `OperatingMode` to `Mouse`. Pair with
 /// libinput tap-to-click on the touchpad for fast L/R/M clicks.
 // The generated capnp module is included at the crate root so the codegen's
-// absolute `crate::myo_mouse_capnp::...` paths resolve. Both the daemon
+// absolute `crate::handrail_capnp::...` paths resolve. Both the daemon
 // binary and the library declare their own copy because they are separate
 // crates that happen to share source files.
 #[allow(clippy::all)]
@@ -17,8 +17,8 @@
 #[allow(non_snake_case)]
 #[allow(non_camel_case_types)]
 #[allow(unused_imports)]
-mod myo_mouse_capnp {
-    include!(concat!(env!("OUT_DIR"), "/myo_mouse_capnp.rs"));
+mod handrail_capnp {
+    include!(concat!(env!("OUT_DIR"), "/handrail_capnp.rs"));
 }
 
 mod ble;
@@ -36,8 +36,12 @@ mod imu;
 mod input;
 #[allow(dead_code)]
 mod ipc;
+mod leap;
+mod output;
 #[allow(dead_code)]
 mod protocol;
+#[allow(dead_code)]
+mod spatial;
 
 use anyhow::{Context, Result};
 use ble::BleCommand;
@@ -45,8 +49,9 @@ use clap::Parser;
 use config::OperatingMode;
 use gestures::{Action, ButtonState, GestureProcessor};
 use imu::{ArmOrientation, ImuProcessor};
-use input::VirtualMouse;
 use ipc::{Command, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry};
+use output::{PointerOutput, PointerOutputDevice};
+use spatial::{DeviceKind, DeviceState, DeviceStatus, RawTelemetry};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::{UnixListener, UnixStream};
@@ -57,8 +62,8 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "myo-mouse",
-    about = "Myo armband → Linux virtual mouse via BLE GATT + uinput",
+    name = "handrail",
+    about = "Unified Myo and Leap spatial input daemon",
     version
 )]
 struct Cli {
@@ -71,7 +76,7 @@ struct Cli {
     #[arg(short, long, default_value = "info")]
     log_level: String,
 
-    /// Override the IPC socket path (defaults to $XDG_RUNTIME_DIR/myo-mouse.sock).
+    /// Override the IPC socket path (defaults to $XDG_RUNTIME_DIR/handrail.sock).
     /// Pass "none" to disable IPC entirely.
     #[arg(long)]
     ipc_socket: Option<String>,
@@ -97,9 +102,58 @@ enum ControlMsg {
 /// Shared daemon state surfaced to the IPC layer for snapshots.
 struct SharedState {
     mode: OperatingMode,
+    myo_enabled: bool,
     last_status: StatusTelemetry,
     /// Last battery level we heard from the band (None = never read).
     last_battery: Option<u8>,
+    leap_state: DeviceState,
+    leap_message: String,
+    last_raw_telemetry: Option<RawTelemetry>,
+}
+
+fn build_daemon_status(
+    mode: config::OperatingMode,
+    myo_enabled: bool,
+    myo_connected: bool,
+    myo_address: Option<String>,
+    battery: Option<u8>,
+    leap_state: DeviceState,
+    leap_message: String,
+) -> spatial::DaemonStatus {
+    let mut devices = Vec::new();
+    devices.push(DeviceStatus {
+        kind: DeviceKind::Myo,
+        state: if !myo_enabled {
+            DeviceState::Disabled
+        } else if myo_connected {
+            DeviceState::Connected
+        } else {
+            DeviceState::Disconnected
+        },
+        label: myo_address.unwrap_or_else(|| "Myo armband".into()),
+        message: if !myo_enabled {
+            "disabled".into()
+        } else if myo_connected {
+            "connected".into()
+        } else {
+            "disconnected".into()
+        },
+        battery,
+        quality: None,
+    });
+    devices.push(DeviceStatus {
+        kind: DeviceKind::Leap,
+        state: leap_state,
+        label: "Leap Motion Controller".into(),
+        message: leap_message,
+        battery: None,
+        quality: None,
+    });
+    spatial::DaemonStatus {
+        mode: mode.as_str().into(),
+        devices,
+        warnings: Vec::new(),
+    }
 }
 
 #[tokio::main]
@@ -111,10 +165,10 @@ async fn main() -> Result<()> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level)))
         .init();
 
-    info!("myo-mouse starting");
+    info!("handrail starting");
 
     // Resolve the config path: explicit --config wins, otherwise fall back
-    // to $XDG_CONFIG_HOME/myo-mouse/config.toml. We persist any GUI/TUI
+    // to $XDG_CONFIG_HOME/handrail/config.toml. We persist any GUI/TUI
     // edits back to whichever path resolved, so calibration tweaks survive
     // a daemon restart without the user having to think about file paths.
     let resolved_config_path: Option<PathBuf> =
@@ -158,21 +212,39 @@ async fn main() -> Result<()> {
         cfg.initial_mode
     );
 
-    let mouse = Arc::new(Mutex::new(VirtualMouse::new()?));
+    let myo_enabled = cfg.sources.myo.enabled;
+    let mouse = Arc::new(Mutex::new(PointerOutputDevice::new(myo_enabled)?));
     let imu_proc = Arc::new(Mutex::new(ImuProcessor::new(cfg.imu.clone())));
     let gesture_proc = Arc::new(Mutex::new(GestureProcessor::new(
         cfg.gestures.clone(),
         cfg.initial_mode,
     )));
     let live_config = Arc::new(Mutex::new(cfg.clone()));
+    let leap_enabled = cfg.sources.leap.enabled;
     let state = Arc::new(Mutex::new(SharedState {
         mode: cfg.initial_mode,
+        myo_enabled,
         last_status: StatusTelemetry {
             connected: false,
             address: None,
-            message: "starting".into(),
+            message: if myo_enabled {
+                "starting".into()
+            } else {
+                "disabled".into()
+            },
         },
         last_battery: None,
+        leap_state: if leap_enabled {
+            DeviceState::Connecting
+        } else {
+            DeviceState::Disabled
+        },
+        leap_message: if leap_enabled {
+            "starting".into()
+        } else {
+            "disabled".into()
+        },
+        last_raw_telemetry: None,
     }));
 
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
@@ -180,12 +252,60 @@ async fn main() -> Result<()> {
     let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
     let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel::<BleCommand>(16);
 
-    let device_address = cfg.device_address.clone();
-    tokio::spawn(async move {
-        if let Err(e) = ble::run(device_address, ble_evt_tx, ble_cmd_rx).await {
-            error!("BLE task fatal error: {e:#}");
-        }
-    });
+    let _ble_evt_tx_keepalive = if myo_enabled {
+        let device_address = cfg.device_address.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ble::run(device_address, ble_evt_tx, ble_cmd_rx).await {
+                error!("BLE task fatal error: {e:#}");
+            }
+        });
+        None
+    } else {
+        info!("Myo source disabled; BLE task not started");
+        drop(ble_cmd_rx);
+        Some(ble_evt_tx)
+    };
+
+    if cfg.sources.leap.enabled {
+        let telemetry_tx = telemetry_tx.clone();
+        let state = state.clone();
+        let leap_cfg = leap::LeapConfig {
+            device_path: cfg
+                .sources
+                .leap
+                .device_path
+                .clone()
+                .unwrap_or_else(|| "/dev/video5".into()),
+            width: cfg.sources.leap.width,
+            height: cfg.sources.leap.height,
+        };
+        tokio::task::spawn_blocking(move || match leap::capture_once(&leap_cfg) {
+            Ok(frame) => {
+                let t = leap::frame_telemetry(frame.frame, frame.width, frame.height, &frame.bytes);
+                let raw = RawTelemetry::LeapFrame(t.clone());
+                {
+                    let mut guard = state.blocking_lock();
+                    guard.leap_state = DeviceState::Streaming;
+                    guard.leap_message = format!("captured frame {}", t.frame);
+                    guard.last_raw_telemetry = Some(raw.clone());
+                }
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+            }
+            Err(e) => {
+                let label = format!("leap capture failed: {e:#}");
+                let raw = RawTelemetry::Myo {
+                    label: label.clone(),
+                };
+                {
+                    let mut guard = state.blocking_lock();
+                    guard.leap_state = DeviceState::Error;
+                    guard.leap_message = label;
+                    guard.last_raw_telemetry = Some(raw.clone());
+                }
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+            }
+        });
+    }
 
     if let Some(socket_path) = cfg.ipc_socket.clone() {
         let telemetry_tx = telemetry_tx.clone();
@@ -197,7 +317,9 @@ async fn main() -> Result<()> {
         });
     }
 
-    info!("Waiting for Myo connection...");
+    if myo_enabled {
+        info!("Waiting for Myo connection...");
+    }
     let mut imu_frame_count: u64 = 0;
 
     loop {
@@ -226,6 +348,7 @@ async fn main() -> Result<()> {
                 if let Some(ctl) = ctl {
                     handle_control(
                         ctl,
+                        &mouse,
                         &imu_proc,
                         &gesture_proc,
                         &live_config,
@@ -244,7 +367,7 @@ async fn main() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn handle_ble_event(
     event: ble::MyoEvent,
-    mouse: &Arc<Mutex<VirtualMouse>>,
+    mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
     state: &Arc<Mutex<SharedState>>,
@@ -329,6 +452,12 @@ async fn handle_ble_event(
                     bias_gyro,
                     at_rest,
                 }));
+                let _ = telemetry_tx.send(Telemetry::Interaction(spatial::myo_motion_event(
+                    dx,
+                    dy,
+                    mouse_active,
+                    engaged,
+                )));
             }
         }
 
@@ -363,9 +492,13 @@ async fn handle_ble_event(
             };
             let mouse_active = gesture_proc.lock().await.mouse_active();
             let _ = telemetry_tx.send(Telemetry::Pose(PoseTelemetry {
-                pose: pose_label,
+                pose: pose_label.clone(),
                 mouse_active,
             }));
+            let _ = telemetry_tx.send(Telemetry::Interaction(spatial::myo_pose_event(
+                pose_label,
+                mouse_active,
+            )));
 
             apply_actions(
                 mouse,
@@ -387,7 +520,7 @@ async fn handle_ble_event(
 }
 
 async fn apply_actions(
-    mouse: &Arc<Mutex<VirtualMouse>>,
+    mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
     ble_cmd_tx: &mpsc::Sender<BleCommand>,
@@ -436,6 +569,7 @@ async fn apply_actions(
 #[allow(clippy::too_many_arguments)]
 async fn handle_control(
     ctl: ControlMsg,
+    mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
     live_config: &Arc<Mutex<config::Config>>,
@@ -449,8 +583,23 @@ async fn handle_control(
             let release_actions = gesture_proc.lock().await.set_mode(target);
             // Release any held buttons cleanly when leaving Mouse mode.
             for action in release_actions {
-                if let Action::LeftButton(ButtonState::Released) = action {
-                    let _ = imu_proc; // no-op, kept for symmetry
+                let result = match action {
+                    Action::LeftButton(state) => mouse
+                        .lock()
+                        .await
+                        .left_button(state == ButtonState::Pressed),
+                    Action::RightButton(state) => mouse
+                        .lock()
+                        .await
+                        .right_button(state == ButtonState::Pressed),
+                    Action::MiddleButton(state) => mouse
+                        .lock()
+                        .await
+                        .middle_button(state == ButtonState::Pressed),
+                    _ => Ok(()),
+                };
+                if let Err(e) = result {
+                    error!("Input action failed: {e:#}");
                 }
             }
             state.lock().await.mode = target;
@@ -492,6 +641,19 @@ async fn handle_control(
             let _ = telemetry_tx.send(Telemetry::Mode(snap.mode));
             if let Some(level) = snap.last_battery {
                 let _ = telemetry_tx.send(Telemetry::Battery(level));
+            }
+            let daemon_status = build_daemon_status(
+                snap.mode,
+                snap.myo_enabled,
+                snap.last_status.connected,
+                snap.last_status.address.clone(),
+                snap.last_battery,
+                snap.leap_state,
+                snap.leap_message.clone(),
+            );
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
+            if let Some(raw) = snap.last_raw_telemetry.clone() {
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
             }
         }
     }

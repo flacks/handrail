@@ -1,5 +1,5 @@
 {
-  description = "myo-mouse: Myo armband → Linux virtual mouse daemon";
+  description = "handrail: Unified Myo and Leap spatial input daemon";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -57,11 +57,15 @@
           nativeBuildInputs = with pkgs; [
             pkg-config
             capnproto
+            llvmPackages.libclang
           ];
 
           buildInputs = with pkgs; [
             dbus
           ];
+
+          libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
+          bindgenExtraClangArgs = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
 
           # Extra runtime libs required by the iced GUI (winit dlopens these
           # at runtime — they are NOT linked at build time).
@@ -90,31 +94,33 @@
 
           commonArgs = {
             inherit src nativeBuildInputs buildInputs;
+            LIBCLANG_PATH = libclangPath;
+            BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          myo-mouse = craneLib.buildPackage (
+          handrail = craneLib.buildPackage (
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoExtraArgs = "--bin myo-mouse";
+              cargoExtraArgs = "--bin handrail";
             }
           );
 
-          myo-mouse-gui =
-            pkgs.runCommand "myo-mouse-gui"
+          handrail-gui =
+            pkgs.runCommand "handrail-gui"
               {
                 nativeBuildInputs = [ pkgs.makeWrapper ];
               }
               ''
                 mkdir -p $out/bin
-                makeWrapper ${myo-mouse-with-gui}/bin/myo-mouse-gui $out/bin/myo-mouse-gui \
+                makeWrapper ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui \
                   --prefix LD_LIBRARY_PATH : ${guiLibPath}
-                ln -s ${myo-mouse}/bin/myo-mouse $out/bin/myo-mouse
+                ln -s ${handrail}/bin/handrail $out/bin/handrail
               '';
 
-          myo-mouse-with-gui = craneLib.buildPackage (
+          handrail-with-gui = craneLib.buildPackage (
             commonArgs
             // {
               inherit cargoArtifacts;
@@ -207,9 +213,9 @@
 
           # ── packages ─────────────────────────────────────────────────────
           packages = {
-            default = myo-mouse;
-            daemon = myo-mouse;
-            gui = myo-mouse-gui;
+            default = handrail;
+            daemon = handrail;
+            gui = handrail-gui;
           };
 
           # ── dev shell ────────────────────────────────────────────────────
@@ -227,6 +233,7 @@
               # Input device debugging
               pkgs.evtest # inspect /dev/input/eventN
               pkgs.libevdev # evemu-describe
+              pkgs.v4l-utils # v4l2-ctl for Leap Motion raw frame debugging
 
               # Cargo dev tools
               pkgs.cargo-watch
@@ -234,6 +241,8 @@
             ];
 
             PKG_CONFIG_PATH = "${pkgs.dbus.dev}/lib/pkgconfig";
+            LIBCLANG_PATH = libclangPath;
+            BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
             LD_LIBRARY_PATH = guiLibPath;
 
             shellHook = ''
@@ -241,7 +250,7 @@
               ${config.pre-commit.installationScript}
 
               echo ""
-              echo "myo-mouse dev shell"
+              echo "handrail dev shell"
               echo "-------------------"
               echo "  nix fmt                            format the whole tree"
               echo "  nix flake check                    run pre-commit + clippy + tests"
@@ -262,7 +271,7 @@
           # ── checks ───────────────────────────────────────────────────────
           # `nix flake check` runs all of these in parallel.
           checks = {
-            inherit myo-mouse;
+            inherit handrail;
 
             clippy = craneLib.cargoClippy (
               commonArgs
@@ -279,7 +288,7 @@
         };
 
       flake = {
-        nixosModules.myo-mouse = import ./nixos/module.nix;
+        nixosModules.handrail = import ./nixos/module.nix;
 
         # ── Hydra CI ─────────────────────────────────────────────────────
         # Linux x86_64 only — bluer pulls in BlueZ and the GUI runtime libs
