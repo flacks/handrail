@@ -1,14 +1,15 @@
-use super::{App, Message};
+use super::{App, LeapPreviewImages, Message};
 use handrail::config::OperatingMode;
-use handrail::spatial::{DeviceKind, LeapPreviewTelemetry};
-use iced::widget::image::{FilterMethod, Handle};
+use handrail::spatial::LeapPrimitiveTelemetry;
+use iced::widget::image::FilterMethod;
 use iced::widget::{button, column, container, image, responsive, row, scrollable, text};
 use iced::{Color, ContentFit, Element, Length, Size};
 
 const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
-const CONTROL_BAND_HEIGHT: f32 = 132.0;
+const LANDSCAPE_CONTROL_BAND_HEIGHT: f32 = 132.0;
+const PORTRAIT_CONTROL_BAND_HEIGHT: f32 = 220.0;
 const CARD_MIN_HEIGHT: f32 = 188.0;
 const PREVIEW_HEIGHT: f32 = 132.0;
 
@@ -68,6 +69,13 @@ fn fixed_percent(value: Option<f32>) -> String {
     value
         .map(|v| format!("{:>4.0}%", v.clamp(0.0, 1.0) * 100.0))
         .unwrap_or_else(|| " ---%".into())
+}
+
+fn control_band_height(layout: DeckLayout) -> f32 {
+    match layout {
+        DeckLayout::Portrait => PORTRAIT_CONTROL_BAND_HEIGHT,
+        DeckLayout::Landscape => LANDSCAPE_CONTROL_BAND_HEIGHT,
+    }
 }
 
 fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
@@ -155,37 +163,41 @@ fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
     .spacing(8)
     .width(Length::FillPortion(2));
 
-    let compact_controls = row![
-        button(text("DISABLED"))
-            .width(Length::Fixed(96.0))
-            .on_press(Message::SetMode(OperatingMode::Disabled)),
-        button(text("MOUSE"))
-            .width(Length::Fixed(76.0))
-            .on_press(Message::SetMode(OperatingMode::Mouse)),
-        button(text("RECENTER"))
-            .width(Length::Fixed(96.0))
-            .on_press(Message::Recenter),
-        button(text("SAVE"))
-            .width(Length::Fixed(72.0))
-            .on_press(Message::SaveConfig),
+    let portrait_controls = column![
+        row![
+            button(text("DISABLED"))
+                .width(Length::Fixed(96.0))
+                .on_press(Message::SetMode(OperatingMode::Disabled)),
+            button(text("MOUSE"))
+                .width(Length::Fixed(76.0))
+                .on_press(Message::SetMode(OperatingMode::Mouse)),
+        ]
+        .spacing(8),
+        row![
+            button(text("RECENTER"))
+                .width(Length::Fixed(96.0))
+                .on_press(Message::Recenter),
+            button(text("SAVE"))
+                .width(Length::Fixed(72.0))
+                .on_press(Message::SaveConfig),
+        ]
+        .spacing(8),
         button(text("CALIBRATE"))
-            .width(Length::Fixed(104.0))
+            .width(Length::Fixed(184.0))
             .on_press(Message::StartCalibration),
     ]
     .spacing(8);
 
     let content: Element<'_, Message> = match layout {
-        DeckLayout::Portrait => {
-            column![row![identity, status].spacing(PANEL_GAP), compact_controls]
-                .spacing(8)
-                .into()
-        }
+        DeckLayout::Portrait => column![identity, status, portrait_controls]
+            .spacing(8)
+            .into(),
         DeckLayout::Landscape => row![identity, status, controls].spacing(PANEL_GAP).into(),
     };
 
     container(content)
         .padding(PANEL_PAD)
-        .height(Length::Fixed(CONTROL_BAND_HEIGHT))
+        .height(Length::Fixed(control_band_height(layout)))
         .width(Length::Fill)
         .into()
 }
@@ -207,7 +219,7 @@ fn raw_stereo_card(app: &App) -> Element<'_, Message> {
     ]
     .spacing(9);
 
-    if let Some(preview) = app.last_leap_preview.as_ref() {
+    if let Some(preview) = app.last_leap_preview_images.as_ref() {
         content = content
             .push(row![preview_image(preview, true), preview_image(preview, false)].spacing(8))
             .push(
@@ -239,68 +251,55 @@ fn raw_stereo_card(app: &App) -> Element<'_, Message> {
         .into()
 }
 
-fn preview_image(preview: &LeapPreviewTelemetry, left: bool) -> Element<'_, Message> {
-    let pixels = if left {
-        &preview.left_rgba
+fn preview_image(preview: &LeapPreviewImages, left: bool) -> Element<'_, Message> {
+    let handle = if left {
+        preview.left.clone()
     } else {
-        &preview.right_rgba
+        preview.right.clone()
     };
-    let expected_len = preview.preview_width as usize * preview.preview_height as usize * 4;
 
-    if expected_len == pixels.len() {
-        let handle = Handle::from_rgba(
-            preview.preview_width,
-            preview.preview_height,
-            pixels.clone(),
-        );
-        container(
-            image(handle)
-                .width(Length::Fill)
-                .height(Length::Fixed(PREVIEW_HEIGHT))
-                .content_fit(ContentFit::Contain)
-                .filter_method(FilterMethod::Nearest),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(PREVIEW_HEIGHT))
-        .into()
-    } else {
-        container(text("invalid preview buffer").size(12))
+    container(
+        image(handle)
             .width(Length::Fill)
             .height(Length::Fixed(PREVIEW_HEIGHT))
-            .into()
-    }
+            .content_fit(ContentFit::Contain)
+            .filter_method(FilterMethod::Nearest),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(PREVIEW_HEIGHT))
+    .into()
 }
 
 fn detector_card(app: &App) -> Element<'_, Message> {
-    let leap = app
-        .devices
-        .iter()
-        .find(|device| device.kind == DeviceKind::Leap);
-    let presence = leap
-        .map(|device| device.state.as_str().to_uppercase())
-        .unwrap_or_else(|| "WAITING".into());
-    let trust = leap.and_then(|device| device.quality);
-    let detector_summary = app
-        .last_leap_preview
-        .as_ref()
-        .map(|preview| {
-            format!(
-                "raw frame {:>6}, threshold {:>3}, stereo {}x{}",
-                preview.frame, preview.threshold, preview.preview_width, preview.preview_height
-            )
-        })
-        .unwrap_or_else(|| stable_text("no raw Leap detector frame yet", 42));
+    let primitive = app.last_leap_primitives.as_ref();
+    let presence = primitive
+        .map(|primitive| if primitive.presence { "YES" } else { "NO " })
+        .unwrap_or("---");
+    let confidence = primitive.map(|primitive| primitive.confidence);
+    let coverage = primitive.map(|primitive| primitive.coverage);
+    let signal = primitive
+        .map(|primitive| format!("{:>6}", primitive.signal_pixels))
+        .unwrap_or_else(|| "------".into());
+    let detector_summary = primitive
+        .map(detector_summary)
+        .unwrap_or_else(|| stable_text("no Leap primitive detector frame yet", 58));
 
     container(
         column![
             section_label("Detector Overlay"),
-            text("Presence / trust / raw detector")
+            text("Primitive detector state")
                 .size(20)
                 .color(Color::from_rgb(0.88, 0.96, 0.94)),
             row![
-                metric("Presence", format!("{:<10}", stable_text(&presence, 10))),
-                metric("Trust", fixed_percent(trust)),
-                metric("Threshold", detector_threshold(app)),
+                metric("Presence", presence.into()),
+                metric("Confidence", fixed_percent(confidence)),
+                metric("Signal", signal),
+            ]
+            .spacing(8),
+            row![
+                metric("Coverage", fixed_percent(coverage)),
+                metric("Threshold", detector_threshold(primitive)),
+                metric("Centroid", detector_centroid(primitive)),
             ]
             .spacing(8),
             text(detector_summary).size(12),
@@ -313,11 +312,53 @@ fn detector_card(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn detector_threshold(app: &App) -> String {
-    app.last_leap_preview
-        .as_ref()
-        .map(|preview| format!("{:>3}", preview.threshold))
+fn detector_threshold(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    primitive
+        .map(|primitive| format!("{:>3}", primitive.threshold))
         .unwrap_or_else(|| "---".into())
+}
+
+fn detector_centroid(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    primitive
+        .filter(|primitive| primitive.presence)
+        .map(|primitive| format!("{:.2},{:.2}", primitive.centroid_x, primitive.centroid_y))
+        .unwrap_or_else(|| "--,--".into())
+}
+
+fn detector_summary(primitive: &LeapPrimitiveTelemetry) -> String {
+    if primitive.presence {
+        let bounds = primitive
+            .bounding_box
+            .map(|bounds| {
+                format!(
+                    "bbox {}:{}-{}:{}",
+                    bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y
+                )
+            })
+            .unwrap_or_else(|| "bbox --:---:--".into());
+
+        format!(
+            "frame {:>6}, present, signal {:>6}, {}, mean {:>5.1}, max {:>3}",
+            primitive.frame,
+            primitive.signal_pixels,
+            bounds,
+            primitive.mean_luma,
+            primitive.max_luma
+        )
+    } else {
+        let reason = primitive
+            .absent_reason
+            .map(|reason| reason.as_str())
+            .unwrap_or("unknown");
+        format!(
+            "frame {:>6}, absent: {}, signal {:>6}, mean {:>5.1}, max {:>3}",
+            primitive.frame,
+            reason,
+            primitive.signal_pixels,
+            primitive.mean_luma,
+            primitive.max_luma
+        )
+    }
 }
 
 fn myo_output_card(app: &App) -> Element<'_, Message> {
@@ -528,5 +569,12 @@ mod tests {
             fixed_percent(Some(0.99)).len()
         );
         assert_eq!(fixed_percent(None).len(), fixed_percent(Some(0.42)).len());
+    }
+
+    #[test]
+    fn portrait_control_band_is_taller_than_landscape() {
+        assert!(
+            control_band_height(DeckLayout::Portrait) > control_band_height(DeckLayout::Landscape)
+        );
     }
 }

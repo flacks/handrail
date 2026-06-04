@@ -11,6 +11,7 @@ mod mission_control;
 #[path = "gui/scenario_lab.rs"]
 mod scenario_lab;
 
+use iced::widget::image::Handle;
 use iced::widget::{
     Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, text,
 };
@@ -145,6 +146,8 @@ pub(crate) struct App {
     last_interaction: String,
     last_raw_telemetry: String,
     last_leap_preview: Option<handrail::spatial::LeapPreviewTelemetry>,
+    last_leap_primitives: Option<handrail::spatial::LeapPrimitiveTelemetry>,
+    last_leap_preview_images: Option<LeapPreviewImages>,
     cmd_tx: Option<mpsc::Sender<Command>>,
     /// Draft fields for "add custom pose" — hex like "0x0400", a name, action.
     new_hex: String,
@@ -159,6 +162,40 @@ pub(crate) struct App {
     motion_trail: VecDeque<(f32, f32)>,
     scenario_samples: VecDeque<ImuScenarioSample>,
     scenario_cards: Vec<ScenarioCard>,
+}
+
+pub(crate) struct LeapPreviewImages {
+    pub frame: u64,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub threshold: u8,
+    pub left: Handle,
+    pub right: Handle,
+}
+
+impl LeapPreviewImages {
+    fn from_preview(preview: &handrail::spatial::LeapPreviewTelemetry) -> Self {
+        Self {
+            frame: preview.frame,
+            source_width: preview.source_width,
+            source_height: preview.source_height,
+            preview_width: preview.preview_width,
+            preview_height: preview.preview_height,
+            threshold: preview.threshold,
+            left: Handle::from_rgba(
+                preview.preview_width,
+                preview.preview_height,
+                preview.left_rgba.clone(),
+            ),
+            right: Handle::from_rgba(
+                preview.preview_width,
+                preview.preview_height,
+                preview.right_rgba.clone(),
+            ),
+        }
+    }
 }
 
 /// Stages of the calibration wizard. Each one accumulates frames toward
@@ -229,6 +266,8 @@ impl App {
             last_interaction: "-".into(),
             last_raw_telemetry: "-".into(),
             last_leap_preview: None,
+            last_leap_primitives: None,
+            last_leap_preview_images: None,
             cmd_tx: None,
             new_hex: "0x0400".into(),
             new_name: String::new(),
@@ -334,6 +373,7 @@ impl App {
                                 primitive.signal_pixels, primitive.mean_luma, primitive.max_luma,
                             )
                         };
+                        self.last_leap_primitives = Some(primitive);
                     }
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::LeapPreview(
                         preview,
@@ -345,6 +385,8 @@ impl App {
                             preview.preview_height,
                             preview.threshold,
                         );
+                        self.last_leap_preview_images =
+                            Some(LeapPreviewImages::from_preview(&preview));
                         self.last_leap_preview = Some(preview);
                     }
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::Myo { label }) => {
@@ -1268,7 +1310,7 @@ fn calibration_view<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use handrail::spatial::{LeapPreviewTelemetry, RawTelemetry};
+    use handrail::spatial::{LeapPreviewTelemetry, LeapPrimitiveTelemetry, RawTelemetry};
 
     #[test]
     fn gui_stores_latest_leap_preview() {
@@ -1310,5 +1352,60 @@ mod tests {
             app.last_raw_telemetry,
             "Leap preview frame 6 3x1 threshold=55"
         );
+    }
+
+    #[test]
+    fn gui_stores_latest_leap_primitives() {
+        let (mut app, _) = App::new();
+        let primitive = LeapPrimitiveTelemetry {
+            frame: 17,
+            width: 640,
+            height: 240,
+            mean_luma: 12.5,
+            max_luma: 220,
+            threshold: 38,
+            signal_pixels: 1234,
+            coverage: 0.08,
+            presence: true,
+            centroid_x: 0.42,
+            centroid_y: 0.57,
+            bounding_box: None,
+            confidence: 0.73,
+            absent_reason: None,
+        };
+
+        let _ = app.update(Message::Telemetry(Telemetry::RawTelemetry(
+            RawTelemetry::LeapPrimitives(primitive),
+        )));
+
+        let stored = app.last_leap_primitives.as_ref().unwrap();
+        assert_eq!(stored.frame, 17);
+        assert!(stored.presence);
+        assert_eq!(stored.signal_pixels, 1234);
+    }
+
+    #[test]
+    fn gui_caches_latest_leap_preview_images() {
+        let (mut app, _) = App::new();
+        let preview = LeapPreviewTelemetry {
+            frame: 8,
+            source_width: 640,
+            source_height: 240,
+            preview_width: 2,
+            preview_height: 1,
+            left_rgba: vec![1, 1, 1, 255, 2, 2, 2, 255],
+            right_rgba: vec![3, 3, 3, 255, 4, 4, 4, 255],
+            threshold: 41,
+        };
+
+        let _ = app.update(Message::Telemetry(Telemetry::RawTelemetry(
+            RawTelemetry::LeapPreview(preview),
+        )));
+
+        let images = app.last_leap_preview_images.as_ref().unwrap();
+        assert_eq!(images.frame, 8);
+        assert_eq!(images.preview_width, 2);
+        assert_eq!(images.preview_height, 1);
+        assert_eq!(images.threshold, 41);
     }
 }
