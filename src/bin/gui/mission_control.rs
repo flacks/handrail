@@ -1,19 +1,54 @@
 use super::{App, Message};
 use handrail::config::OperatingMode;
-use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Color, Element, Length};
+use handrail::spatial::{DeviceKind, LeapPreviewTelemetry};
+use iced::widget::image::{FilterMethod, Handle};
+use iced::widget::{button, column, container, image, responsive, row, scrollable, text};
+use iced::{Color, ContentFit, Element, Length, Size};
 
 const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
+const CONTROL_BAND_HEIGHT: f32 = 132.0;
+const CARD_MIN_HEIGHT: f32 = 188.0;
+const PREVIEW_HEIGHT: f32 = 132.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeckLayout {
+    Portrait,
+    Landscape,
+}
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let shell = row![
-        device_rail(app),
-        column![fusion_canvas(app), scenario_strip(app)]
-            .spacing(PANEL_GAP)
-            .width(Length::FillPortion(2)),
-        explanation_panel(app),
+    responsive(move |size| instrument_deck(app, size)).into()
+}
+
+fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
+    let deck: Element<'_, Message> = match deck_layout_for(size) {
+        DeckLayout::Portrait => column![
+            raw_stereo_card(app),
+            detector_card(app),
+            myo_output_card(app),
+            explanation_panel(app),
+        ]
+        .spacing(PANEL_GAP)
+        .width(Length::Fill)
+        .into(),
+        DeckLayout::Landscape => row![
+            column![raw_stereo_card(app), detector_card(app)]
+                .spacing(PANEL_GAP)
+                .width(Length::FillPortion(2)),
+            myo_output_card(app),
+            explanation_panel(app),
+        ]
+        .spacing(PANEL_GAP)
+        .width(Length::Fill)
+        .into(),
+    };
+
+    let shell = column![
+        control_band(app, deck_layout_for(size)),
+        deck,
+        scenario_strip(app)
     ]
     .spacing(PANEL_GAP)
     .padding(SHELL_PAD);
@@ -21,14 +56,44 @@ pub fn view(app: &App) -> Element<'_, Message> {
     scrollable(container(shell).width(Length::Fill)).into()
 }
 
-fn device_rail(app: &App) -> Element<'_, Message> {
+fn deck_layout_for(size: Size) -> DeckLayout {
+    if size.width < 860.0 || size.height > size.width * 1.15 {
+        DeckLayout::Portrait
+    } else {
+        DeckLayout::Landscape
+    }
+}
+
+fn fixed_percent(value: Option<f32>) -> String {
+    value
+        .map(|v| format!("{:>4.0}%", v.clamp(0.0, 1.0) * 100.0))
+        .unwrap_or_else(|| " ---%".into())
+}
+
+fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
     let battery = app
         .battery
         .map(|level| format!("BAT {:>3}%", level))
         .unwrap_or_else(|| "BAT  --%".into());
     let mode_color = mode_color(app.mode);
+    let device_summary = if app.devices.is_empty() {
+        "devices: waiting for snapshot".to_string()
+    } else {
+        app.devices
+            .iter()
+            .map(|device| {
+                format!(
+                    "{}:{} {}",
+                    device.kind.as_str(),
+                    device.state.as_str(),
+                    fixed_percent(device.quality)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
 
-    let mut rail = column![
+    let identity = column![
         text("HANDRAIL")
             .size(13)
             .color(Color::from_rgb(0.52, 0.72, 0.78)),
@@ -38,83 +103,224 @@ fn device_rail(app: &App) -> Element<'_, Message> {
         text(format!("MODE {:>8}", app.mode.as_str().to_uppercase()))
             .size(16)
             .color(mode_color),
-        text(format!("LINK {}", app.status)).size(12),
-        text(battery).size(12),
     ]
-    .spacing(6);
+    .spacing(4)
+    .width(match layout {
+        DeckLayout::Portrait => Length::Fixed(188.0),
+        DeckLayout::Landscape => Length::Fixed(220.0),
+    });
 
-    rail = rail.push(section_label("Device Rail"));
-    if app.devices.is_empty() {
-        rail = rail.push(device_card(
-            "Daemon",
-            "connecting",
-            "waiting for snapshot",
-            None,
-        ));
-    } else {
-        for device in &app.devices {
-            rail = rail.push(device_card(
-                device.kind.as_str(),
-                device.state.as_str(),
-                &device.message,
-                device.quality,
-            ));
-        }
-    }
+    let status = column![
+        section_label("IPC / Devices"),
+        text(format!("LINK {:<18}", stable_text(&app.status, 18))).size(12),
+        text(format!(
+            "{}  {:<38}",
+            battery,
+            stable_text(&device_summary, 38)
+        ))
+        .size(12),
+    ]
+    .spacing(6)
+    .width(Length::FillPortion(2));
+
+    let mode_buttons = row![
+        button(text("DISABLED"))
+            .width(Length::Fixed(96.0))
+            .on_press(Message::SetMode(OperatingMode::Disabled)),
+        button(text("MOUSE"))
+            .width(Length::Fixed(76.0))
+            .on_press(Message::SetMode(OperatingMode::Mouse)),
+    ]
+    .spacing(8);
+    let action_buttons = row![
+        button(text("RECENTER"))
+            .width(Length::Fixed(96.0))
+            .on_press(Message::Recenter),
+        button(text("SAVE"))
+            .width(Length::Fixed(72.0))
+            .on_press(Message::SaveConfig),
+        button(text("CALIBRATE"))
+            .width(Length::Fixed(104.0))
+            .on_press(Message::StartCalibration),
+    ]
+    .spacing(8);
 
     let controls = column![
         text("Pointer authority")
             .size(13)
             .color(Color::from_rgb(0.66, 0.82, 0.84)),
-        row![
-            button(text("DISABLED")).on_press(Message::SetMode(OperatingMode::Disabled)),
-            button(text("MOUSE")).on_press(Message::SetMode(OperatingMode::Mouse)),
-        ]
-        .spacing(8),
-        button(text("RECENTER")).on_press(Message::Recenter),
+        mode_buttons,
+        action_buttons,
+    ]
+    .spacing(8)
+    .width(Length::FillPortion(2));
+
+    let compact_controls = row![
+        button(text("DISABLED"))
+            .width(Length::Fixed(96.0))
+            .on_press(Message::SetMode(OperatingMode::Disabled)),
+        button(text("MOUSE"))
+            .width(Length::Fixed(76.0))
+            .on_press(Message::SetMode(OperatingMode::Mouse)),
+        button(text("RECENTER"))
+            .width(Length::Fixed(96.0))
+            .on_press(Message::Recenter),
+        button(text("SAVE"))
+            .width(Length::Fixed(72.0))
+            .on_press(Message::SaveConfig),
+        button(text("CALIBRATE"))
+            .width(Length::Fixed(104.0))
+            .on_press(Message::StartCalibration),
     ]
     .spacing(8);
 
-    container(rail.push(controls))
+    let content: Element<'_, Message> = match layout {
+        DeckLayout::Portrait => {
+            column![row![identity, status].spacing(PANEL_GAP), compact_controls]
+                .spacing(8)
+                .into()
+        }
+        DeckLayout::Landscape => row![identity, status, controls].spacing(PANEL_GAP).into(),
+    };
+
+    container(content)
         .padding(PANEL_PAD)
-        .width(Length::FillPortion(1))
+        .height(Length::Fixed(CONTROL_BAND_HEIGHT))
+        .width(Length::Fill)
         .into()
 }
 
-fn device_card<'a>(
-    name: &'a str,
-    state: &'a str,
-    message: &'a str,
-    quality: Option<f32>,
-) -> Element<'a, Message> {
-    let quality_text = quality
-        .map(|q| format!("TRUST {:>3.0}%", q.clamp(0.0, 1.0) * 100.0))
-        .unwrap_or_else(|| "TRUST  --%".into());
+fn stable_text(value: &str, width: usize) -> String {
+    let mut clipped: String = value.chars().take(width).collect();
+    if clipped.len() < width {
+        clipped.push_str(&" ".repeat(width - clipped.len()));
+    }
+    clipped
+}
+
+fn raw_stereo_card(app: &App) -> Element<'_, Message> {
+    let mut content = column![
+        section_label("Raw Stereo"),
+        text("Leap infrared preview")
+            .size(22)
+            .color(Color::from_rgb(0.88, 0.96, 0.94)),
+    ]
+    .spacing(9);
+
+    if let Some(preview) = app.last_leap_preview.as_ref() {
+        content = content
+            .push(row![preview_image(preview, true), preview_image(preview, false)].spacing(8))
+            .push(
+                text(format!(
+                    "FRAME {:>6}  SRC {:>4}x{:<4}  PREVIEW {:>3}x{:<3}  THRESH {:>3}",
+                    preview.frame,
+                    preview.source_width,
+                    preview.source_height,
+                    preview.preview_width,
+                    preview.preview_height,
+                    preview.threshold,
+                ))
+                .size(12),
+            );
+    } else {
+        content = content
+            .push(
+                container(text("waiting for raw Leap preview").size(13))
+                    .height(Length::Fixed(PREVIEW_HEIGHT))
+                    .width(Length::Fill),
+            )
+            .push(text("FRAME ------  SRC ----x----  PREVIEW ---x---  THRESH ---").size(12));
+    }
+
+    container(content)
+        .padding(PANEL_PAD)
+        .height(Length::Fixed(CARD_MIN_HEIGHT + 56.0))
+        .width(Length::Fill)
+        .into()
+}
+
+fn preview_image(preview: &LeapPreviewTelemetry, left: bool) -> Element<'_, Message> {
+    let pixels = if left {
+        &preview.left_rgba
+    } else {
+        &preview.right_rgba
+    };
+    let expected_len = preview.preview_width as usize * preview.preview_height as usize * 4;
+
+    if expected_len == pixels.len() {
+        let handle = Handle::from_rgba(
+            preview.preview_width,
+            preview.preview_height,
+            pixels.clone(),
+        );
+        container(
+            image(handle)
+                .width(Length::Fill)
+                .height(Length::Fixed(PREVIEW_HEIGHT))
+                .content_fit(ContentFit::Contain)
+                .filter_method(FilterMethod::Nearest),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(PREVIEW_HEIGHT))
+        .into()
+    } else {
+        container(text("invalid preview buffer").size(12))
+            .width(Length::Fill)
+            .height(Length::Fixed(PREVIEW_HEIGHT))
+            .into()
+    }
+}
+
+fn detector_card(app: &App) -> Element<'_, Message> {
+    let leap = app
+        .devices
+        .iter()
+        .find(|device| device.kind == DeviceKind::Leap);
+    let presence = leap
+        .map(|device| device.state.as_str().to_uppercase())
+        .unwrap_or_else(|| "WAITING".into());
+    let trust = leap.and_then(|device| device.quality);
+    let detector_summary = app
+        .last_leap_preview
+        .as_ref()
+        .map(|preview| {
+            format!(
+                "raw frame {:>6}, threshold {:>3}, stereo {}x{}",
+                preview.frame, preview.threshold, preview.preview_width, preview.preview_height
+            )
+        })
+        .unwrap_or_else(|| stable_text("no raw Leap detector frame yet", 42));
 
     container(
         column![
+            section_label("Detector Overlay"),
+            text("Presence / trust / raw detector")
+                .size(20)
+                .color(Color::from_rgb(0.88, 0.96, 0.94)),
             row![
-                text(name.to_uppercase())
-                    .size(17)
-                    .color(Color::from_rgb(0.88, 0.96, 0.94)),
-                text(state.to_uppercase())
-                    .size(12)
-                    .color(status_color(state)),
+                metric("Presence", format!("{:<10}", stable_text(&presence, 10))),
+                metric("Trust", fixed_percent(trust)),
+                metric("Threshold", detector_threshold(app)),
             ]
-            .spacing(10),
-            text(message).size(12),
-            text(quality_text)
-                .size(12)
-                .color(Color::from_rgb(0.49, 0.84, 0.90)),
+            .spacing(8),
+            text(detector_summary).size(12),
         ]
-        .spacing(4),
+        .spacing(9),
     )
-    .padding(12)
+    .padding(PANEL_PAD)
+    .height(Length::Fixed(CARD_MIN_HEIGHT))
     .width(Length::Fill)
     .into()
 }
 
-fn fusion_canvas(app: &App) -> Element<'_, Message> {
+fn detector_threshold(app: &App) -> String {
+    app.last_leap_preview
+        .as_ref()
+        .map(|preview| format!("{:>3}", preview.threshold))
+        .unwrap_or_else(|| "---".into())
+}
+
+fn myo_output_card(app: &App) -> Element<'_, Message> {
     let telemetry = app
         .last_imu
         .as_ref()
@@ -140,8 +346,8 @@ fn fusion_canvas(app: &App) -> Element<'_, Message> {
 
     container(
         column![
-            section_label("Fusion Canvas"),
-            text("Myo aim vector + Leap intent envelope")
+            section_label("Myo Output"),
+            text("Aim trace + pointer output")
                 .size(24)
                 .color(Color::from_rgb(0.88, 0.96, 0.94)),
             text(aim_trace)
@@ -160,7 +366,7 @@ fn fusion_canvas(app: &App) -> Element<'_, Message> {
         .spacing(9),
     )
     .padding(18)
-    .height(Length::FillPortion(2))
+    .height(Length::Fixed(CARD_MIN_HEIGHT + 56.0))
     .width(Length::Fill)
     .into()
 }
@@ -245,13 +451,12 @@ fn explanation_panel(app: &App) -> Element<'_, Message> {
                 .size(14)
                 .color(Color::from_rgb(0.49, 0.84, 0.90)),
             text("Shows how strongly Handrail trusts the combined device interpretation.").size(12),
-            button(text("SAVE CONFIG")).on_press(Message::SaveConfig),
-            button(text("CALIBRATE MYO")).on_press(Message::StartCalibration),
         ]
         .spacing(8),
     )
     .padding(PANEL_PAD)
-    .width(Length::FillPortion(1))
+    .height(Length::Fixed(CARD_MIN_HEIGHT + 56.0))
+    .width(Length::Fill)
     .into()
 }
 
@@ -295,10 +500,33 @@ fn mode_color(mode: OperatingMode) -> Color {
     }
 }
 
-fn status_color(state: &str) -> Color {
-    match state {
-        "streaming" | "connected" => Color::from_rgb(0.45, 0.9, 0.55),
-        "error" | "disconnected" => Color::from_rgb(0.95, 0.35, 0.30),
-        _ => Color::from_rgb(0.95, 0.65, 0.35),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::Size;
+
+    #[test]
+    fn portrait_bounds_stack_deck_cards() {
+        assert_eq!(
+            deck_layout_for(Size::new(560.0, 980.0)),
+            DeckLayout::Portrait
+        );
+    }
+
+    #[test]
+    fn landscape_bounds_use_columns() {
+        assert_eq!(
+            deck_layout_for(Size::new(1280.0, 760.0)),
+            DeckLayout::Landscape
+        );
+    }
+
+    #[test]
+    fn metric_value_width_is_stable_for_normal_updates() {
+        assert_eq!(
+            fixed_percent(Some(0.0)).len(),
+            fixed_percent(Some(0.99)).len()
+        );
+        assert_eq!(fixed_percent(None).len(), fixed_percent(Some(0.42)).len());
     }
 }
