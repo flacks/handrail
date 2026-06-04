@@ -834,8 +834,62 @@ mod tests {
                 assert!((primitive.confidence - 0.87).abs() < 1e-5);
                 assert_eq!(primitive.threshold, 42);
                 assert!((primitive.coverage - 0.125).abs() < 1e-5);
-                assert_eq!(primitive.bounding_box.unwrap().min_x, 10);
+                let bounding_box = primitive.bounding_box.unwrap();
+                assert_eq!(bounding_box.min_x, 10);
+                assert_eq!(bounding_box.min_y, 11);
+                assert_eq!(bounding_box.max_x, 20);
+                assert_eq!(bounding_box.max_y, 21);
                 assert_eq!(primitive.absent_reason, None);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_absent_reason_telemetry_round_trips() {
+        use crate::spatial::{LeapAbsentReason, LeapPrimitiveTelemetry, RawTelemetry};
+
+        let original =
+            Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(LeapPrimitiveTelemetry {
+                frame: 13,
+                width: 640,
+                height: 240,
+                mean_luma: 8.5,
+                max_luma: 64,
+                threshold: 44,
+                signal_pixels: 3,
+                coverage: 0.01,
+                presence: false,
+                centroid_x: -1.0,
+                centroid_y: -1.0,
+                bounding_box: None,
+                confidence: 0.12,
+                absent_reason: Some(LeapAbsentReason::TooFewSignalPixels),
+            }));
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(primitive)) => {
+                assert_eq!(primitive.frame, 13);
+                assert_eq!(primitive.threshold, 44);
+                assert_eq!(primitive.signal_pixels, 3);
+                assert!((primitive.coverage - 0.01).abs() < 1e-5);
+                assert!(!primitive.presence);
+                assert!((primitive.centroid_x - -1.0).abs() < 1e-5);
+                assert!((primitive.centroid_y - -1.0).abs() < 1e-5);
+                assert_eq!(primitive.bounding_box, None);
+                assert!((primitive.confidence - 0.12).abs() < 1e-5);
+                assert_eq!(
+                    primitive.absent_reason,
+                    Some(LeapAbsentReason::TooFewSignalPixels)
+                );
             }
             other => panic!("wrong variant: {:?}", other),
         }
