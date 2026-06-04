@@ -138,11 +138,19 @@ mod tests {
         let cards = default_scenarios();
         let titles: Vec<_> = cards.iter().map(|c| c.title).collect();
 
-        assert_eq!(cards.len(), 8);
-        assert!(titles.contains(&"Precision pointing"));
-        assert!(titles.contains(&"Click without drift"));
-        assert!(titles.contains(&"Typing nearby"));
-        assert!(titles.contains(&"Fatigue posture"));
+        assert_eq!(
+            titles,
+            vec![
+                "Precision pointing",
+                "Fast traversal",
+                "Click without drift",
+                "Drag and drop",
+                "Scrolling",
+                "Typing nearby",
+                "Mode switching",
+                "Fatigue posture",
+            ]
+        );
     }
 
     #[test]
