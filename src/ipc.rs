@@ -18,7 +18,8 @@ use crate::config::{
 };
 use crate::spatial::{
     CoordinateSpace, DaemonStatus, DeviceKind, DeviceState, DeviceStatus, InteractionEvent,
-    InteractionKind, LeapFrameTelemetry, LeapPrimitiveTelemetry, RawTelemetry,
+    InteractionKind, LeapAbsentReason, LeapBoundingBox, LeapFrameTelemetry, LeapPreviewTelemetry,
+    LeapPrimitiveTelemetry, RawTelemetry,
 };
 
 // The generated capnp module lives at the crate root (lib.rs in library
@@ -191,18 +192,40 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_centroid_y(primitive.centroid_y);
                         b.set_signal_pixels(primitive.signal_pixels);
                         b.set_confidence(primitive.confidence);
+                        b.set_threshold(primitive.threshold);
+                        b.set_coverage(primitive.coverage);
+                        if let Some(bounds) = primitive.bounding_box {
+                            b.set_bbox_min_x(bounds.min_x as i32);
+                            b.set_bbox_min_y(bounds.min_y as i32);
+                            b.set_bbox_max_x(bounds.max_x as i32);
+                            b.set_bbox_max_y(bounds.max_y as i32);
+                        } else {
+                            b.set_bbox_min_x(-1);
+                            b.set_bbox_min_y(-1);
+                            b.set_bbox_max_x(-1);
+                            b.set_bbox_max_y(-1);
+                        }
+                        b.set_absent_reason(
+                            primitive
+                                .absent_reason
+                                .map(LeapAbsentReason::as_str)
+                                .unwrap_or(""),
+                        );
                     }
                     RawTelemetry::LeapPreview(preview) => {
                         b.set_source("leap_preview");
-                        b.set_label("");
+                        b.set_label("stereo_preview");
                         b.set_frame(preview.frame);
                         b.set_width(preview.source_width);
                         b.set_height(preview.source_height);
                         b.set_bytes_used(
                             preview.left_rgba.len() as u64 + preview.right_rgba.len() as u64,
                         );
-                        b.set_mean_luma(-1.0);
-                        b.set_max_luma(0);
+                        b.set_preview_width(preview.preview_width);
+                        b.set_preview_height(preview.preview_height);
+                        b.set_left_rgba(&preview.left_rgba);
+                        b.set_right_rgba(&preview.right_rgba);
+                        b.set_threshold(preview.threshold);
                     }
                 }
             }
@@ -409,22 +432,38 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
         Which::RawTelemetry(b) => {
             let b = b?;
             let source = b.get_source()?.to_str()?;
-            if source == "leap_primitives" {
+            if source == "leap_preview" {
+                Telemetry::RawTelemetry(RawTelemetry::LeapPreview(LeapPreviewTelemetry {
+                    frame: b.get_frame(),
+                    source_width: b.get_width(),
+                    source_height: b.get_height(),
+                    preview_width: b.get_preview_width(),
+                    preview_height: b.get_preview_height(),
+                    left_rgba: b.get_left_rgba()?.to_vec(),
+                    right_rgba: b.get_right_rgba()?.to_vec(),
+                    threshold: b.get_threshold(),
+                }))
+            } else if source == "leap_primitives" {
                 Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(LeapPrimitiveTelemetry {
                     frame: b.get_frame(),
                     width: b.get_width(),
                     height: b.get_height(),
                     mean_luma: b.get_mean_luma(),
                     max_luma: b.get_max_luma(),
-                    threshold: 0,
+                    threshold: b.get_threshold(),
                     signal_pixels: b.get_signal_pixels(),
-                    coverage: 0.0,
+                    coverage: b.get_coverage(),
                     presence: b.get_presence(),
                     centroid_x: b.get_centroid_x(),
                     centroid_y: b.get_centroid_y(),
-                    bounding_box: None,
+                    bounding_box: decode_bounding_box(
+                        b.get_bbox_min_x(),
+                        b.get_bbox_min_y(),
+                        b.get_bbox_max_x(),
+                        b.get_bbox_max_y(),
+                    ),
                     confidence: b.get_confidence(),
-                    absent_reason: None,
+                    absent_reason: LeapAbsentReason::parse(b.get_absent_reason()?.to_str()?),
                 }))
             } else if source == "leap" {
                 Telemetry::RawTelemetry(RawTelemetry::LeapFrame(LeapFrameTelemetry {
@@ -561,6 +600,19 @@ fn decode_optional_battery(value: i16) -> Option<u8> {
         None
     } else {
         u8::try_from(value).ok()
+    }
+}
+
+fn decode_bounding_box(min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Option<LeapBoundingBox> {
+    if min_x < 0 || min_y < 0 || max_x < 0 || max_y < 0 {
+        None
+    } else {
+        Some(LeapBoundingBox {
+            min_x: min_x as u32,
+            min_y: min_y as u32,
+            max_x: max_x as u32,
+            max_y: max_y as u32,
+        })
     }
 }
 
@@ -750,13 +802,18 @@ mod tests {
                 height: 240,
                 mean_luma: 18.5,
                 max_luma: 242,
-                threshold: 43,
+                threshold: 42,
                 signal_pixels: 777,
-                coverage: 0.005,
+                coverage: 0.125,
                 presence: true,
                 centroid_x: 0.33,
                 centroid_y: 0.66,
-                bounding_box: None,
+                bounding_box: Some(crate::spatial::LeapBoundingBox {
+                    min_x: 10,
+                    min_y: 11,
+                    max_x: 20,
+                    max_y: 21,
+                }),
                 confidence: 0.87,
                 absent_reason: None,
             }));
@@ -775,6 +832,46 @@ mod tests {
                 assert!((primitive.centroid_x - 0.33).abs() < 1e-5);
                 assert!((primitive.centroid_y - 0.66).abs() < 1e-5);
                 assert!((primitive.confidence - 0.87).abs() < 1e-5);
+                assert_eq!(primitive.threshold, 42);
+                assert!((primitive.coverage - 0.125).abs() < 1e-5);
+                assert_eq!(primitive.bounding_box.unwrap().min_x, 10);
+                assert_eq!(primitive.absent_reason, None);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_preview_telemetry_round_trips() {
+        use crate::spatial::{LeapPreviewTelemetry, RawTelemetry};
+
+        let original = Telemetry::RawTelemetry(RawTelemetry::LeapPreview(LeapPreviewTelemetry {
+            frame: 22,
+            source_width: 640,
+            source_height: 240,
+            preview_width: 2,
+            preview_height: 1,
+            left_rgba: vec![1, 1, 1, 255, 2, 2, 2, 255],
+            right_rgba: vec![3, 3, 3, 255, 4, 4, 4, 255],
+            threshold: 41,
+        }));
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapPreview(preview)) => {
+                assert_eq!(preview.frame, 22);
+                assert_eq!(preview.source_width, 640);
+                assert_eq!(preview.preview_width, 2);
+                assert_eq!(preview.left_rgba, vec![1, 1, 1, 255, 2, 2, 2, 255]);
+                assert_eq!(preview.right_rgba, vec![3, 3, 3, 255, 4, 4, 4, 255]);
+                assert_eq!(preview.threshold, 41);
             }
             other => panic!("wrong variant: {:?}", other),
         }

@@ -87,6 +87,17 @@ struct RawTelemetryUpdate {
   centroidY    @10 :Float32;
   signalPixels @11 :UInt32;
   confidence   @12 :Float32;
+  previewWidth @13 :UInt32;
+  previewHeight @14 :UInt32;
+  leftRgba @15 :Data;
+  rightRgba @16 :Data;
+  threshold @17 :UInt8;
+  coverage @18 :Float32;
+  bboxMinX @19 :Int32;
+  bboxMinY @20 :Int32;
+  bboxMaxX @21 :Int32;
+  bboxMaxY @22 :Int32;
+  absentReason @23 :Text;
 }
 
 struct Telemetry {
