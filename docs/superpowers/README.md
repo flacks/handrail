@@ -12,6 +12,7 @@ This directory holds durable design and implementation notes for Handrail. They 
 
 ## Implementation Plans
 
+- [Leap Diagnostics Instrument Deck Implementation](plans/2026-06-04-leap-diagnostics-instrument-deck-implementation.md)
 - [Myo + Leap Fusion Mission Control Implementation](plans/2026-06-04-myo-leap-fusion-mission-control-implementation.md)
 - [Stable Leap Discovery Implementation](plans/2026-06-03-stable-leap-discovery-implementation.md)
 - [Unified Spatial Input Daemon Implementation](plans/2026-06-03-unified-spatial-input-daemon-implementation.md)
