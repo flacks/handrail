@@ -67,7 +67,7 @@ fn valid_payload_bytes(buf: &[u8], bytesused: u32) -> Vec<u8> {
 }
 
 pub fn capture_once(config: &LeapConfig) -> Result<LeapFrame> {
-    let mut dev = Device::with_path(&config.device_path)
+    let dev = Device::with_path(&config.device_path)
         .with_context(|| format!("failed to open Leap V4L2 device {}", config.device_path))?;
 
     let mut fmt = dev.format().context("failed to read Leap V4L2 format")?;
@@ -78,7 +78,7 @@ pub fn capture_once(config: &LeapConfig) -> Result<LeapFrame> {
         .set_format(&fmt)
         .context("failed to set Leap V4L2 format")?;
 
-    let mut stream = Stream::with_buffers(&mut dev, Type::VideoCapture, 4)
+    let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)
         .context("failed to create Leap V4L2 mmap stream")?;
     let (buf, meta) = stream.next().context("failed to capture Leap V4L2 frame")?;
 

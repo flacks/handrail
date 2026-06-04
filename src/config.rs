@@ -68,7 +68,7 @@ pub enum OperatingMode {
     Mouse,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SourceConfig {
     #[serde(default)]
     pub myo: MyoSourceConfig,
@@ -92,15 +92,6 @@ pub struct LeapSourceConfig {
     pub width: u32,
     #[serde(default = "defaults::leap_height")]
     pub height: u32,
-}
-
-impl Default for SourceConfig {
-    fn default() -> Self {
-        Self {
-            myo: MyoSourceConfig::default(),
-            leap: LeapSourceConfig::default(),
-        }
-    }
 }
 
 impl Default for MyoSourceConfig {
