@@ -296,6 +296,21 @@ impl App {
                             frame.max_luma
                         );
                     }
+                    Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::LeapPrimitives(
+                        primitive,
+                    )) => {
+                        self.last_raw_telemetry = format!(
+                            "primitives frame {} {}x{} signal={} present={} centroid=({:.2},{:.2}) confidence={:.0}%",
+                            primitive.frame,
+                            primitive.width,
+                            primitive.height,
+                            primitive.signal_pixels,
+                            primitive.presence,
+                            primitive.centroid_x,
+                            primitive.centroid_y,
+                            primitive.confidence * 100.0
+                        );
+                    }
                     Telemetry::RawTelemetry(handrail::spatial::RawTelemetry::Myo { label }) => {
                         self.last_raw_telemetry = label;
                     }

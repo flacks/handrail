@@ -18,7 +18,7 @@ use crate::config::{
 };
 use crate::spatial::{
     CoordinateSpace, DaemonStatus, DeviceKind, DeviceState, DeviceStatus, InteractionEvent,
-    InteractionKind, LeapFrameTelemetry, RawTelemetry,
+    InteractionKind, LeapFrameTelemetry, LeapPrimitiveTelemetry, RawTelemetry,
 };
 
 // The generated capnp module lives at the crate root (lib.rs in library
@@ -170,6 +170,25 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_bytes_used(frame.bytes_used as u64);
                         b.set_mean_luma(frame.mean_luma);
                         b.set_max_luma(frame.max_luma);
+                    }
+                    RawTelemetry::LeapPrimitives(primitive) => {
+                        b.set_source("leap_primitives");
+                        b.set_label(if primitive.presence {
+                            "hand_present"
+                        } else {
+                            "hand_absent"
+                        });
+                        b.set_frame(primitive.frame);
+                        b.set_width(primitive.width);
+                        b.set_height(primitive.height);
+                        b.set_bytes_used(0);
+                        b.set_mean_luma(primitive.mean_luma);
+                        b.set_max_luma(primitive.max_luma);
+                        b.set_presence(primitive.presence);
+                        b.set_centroid_x(primitive.centroid_x);
+                        b.set_centroid_y(primitive.centroid_y);
+                        b.set_signal_pixels(primitive.signal_pixels);
+                        b.set_confidence(primitive.confidence);
                     }
                 }
             }
@@ -375,7 +394,20 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
         Which::RawTelemetry(b) => {
             let b = b?;
             let source = b.get_source()?.to_str()?;
-            if source == "leap" {
+            if source == "leap_primitives" {
+                Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(LeapPrimitiveTelemetry {
+                    frame: b.get_frame(),
+                    width: b.get_width(),
+                    height: b.get_height(),
+                    mean_luma: b.get_mean_luma(),
+                    max_luma: b.get_max_luma(),
+                    signal_pixels: b.get_signal_pixels(),
+                    presence: b.get_presence(),
+                    centroid_x: b.get_centroid_x(),
+                    centroid_y: b.get_centroid_y(),
+                    confidence: b.get_confidence(),
+                }))
+            } else if source == "leap" {
                 Telemetry::RawTelemetry(RawTelemetry::LeapFrame(LeapFrameTelemetry {
                     frame: b.get_frame(),
                     width: b.get_width(),
@@ -681,6 +713,43 @@ mod tests {
                 assert_eq!(frame.bytes_used, 307200);
                 assert!((frame.mean_luma - 21.5).abs() < 1e-5);
                 assert_eq!(frame.max_luma, 240);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_primitive_telemetry_round_trips() {
+        use crate::spatial::{LeapPrimitiveTelemetry, RawTelemetry};
+
+        let original =
+            Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(LeapPrimitiveTelemetry {
+                frame: 12,
+                width: 640,
+                height: 240,
+                mean_luma: 18.5,
+                max_luma: 242,
+                signal_pixels: 777,
+                presence: true,
+                centroid_x: 0.33,
+                centroid_y: 0.66,
+                confidence: 0.87,
+            }));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapPrimitives(primitive)) => {
+                assert_eq!(primitive.frame, 12);
+                assert_eq!(primitive.signal_pixels, 777);
+                assert!(primitive.presence);
+                assert!((primitive.centroid_x - 0.33).abs() < 1e-5);
+                assert!((primitive.centroid_y - 0.66).abs() < 1e-5);
+                assert!((primitive.confidence - 0.87).abs() < 1e-5);
             }
             other => panic!("wrong variant: {:?}", other),
         }

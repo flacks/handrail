@@ -73,14 +73,19 @@ struct InteractionUpdate {
 }
 
 struct RawTelemetryUpdate {
-  source    @0 :Text;
-  label     @1 :Text;
-  frame     @2 :UInt64;
-  width     @3 :UInt32;
-  height    @4 :UInt32;
-  bytesUsed @5 :UInt64;
-  meanLuma  @6 :Float32;
-  maxLuma   @7 :UInt8;
+  source       @0 :Text;
+  label        @1 :Text;
+  frame        @2 :UInt64;
+  width        @3 :UInt32;
+  height       @4 :UInt32;
+  bytesUsed    @5 :UInt64;
+  meanLuma     @6 :Float32;
+  maxLuma      @7 :UInt8;
+  presence     @8 :Bool;
+  centroidX    @9 :Float32;
+  centroidY    @10 :Float32;
+  signalPixels @11 :UInt32;
+  confidence   @12 :Float32;
 }
 
 struct Telemetry {

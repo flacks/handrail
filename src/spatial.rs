@@ -158,6 +158,7 @@ impl InteractionKind {
 pub enum RawTelemetry {
     Myo { label: String },
     LeapFrame(LeapFrameTelemetry),
+    LeapPrimitives(LeapPrimitiveTelemetry),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
