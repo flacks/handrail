@@ -322,8 +322,18 @@ async fn main() -> Result<()> {
                             frame.height,
                             &frame.bytes,
                         );
+                        let preview = leap::stereo_preview(
+                            frame.frame,
+                            frame.width,
+                            frame.height,
+                            &frame.bytes,
+                            160,
+                            120,
+                            primitives.threshold,
+                        );
                         let raw_frame = RawTelemetry::LeapFrame(t.clone());
                         let raw_primitives = RawTelemetry::LeapPrimitives(primitives.clone());
+                        let raw_preview = RawTelemetry::LeapPreview(preview);
                         let status = {
                             let mut guard = state.blocking_lock();
                             guard.leap_state = DeviceState::Streaming;
@@ -344,6 +354,7 @@ async fn main() -> Result<()> {
                         let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
                         let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_frame));
                         let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_primitives));
+                        let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_preview));
                         let _ = telemetry_tx.send(Telemetry::Interaction(
                             spatial::leap_presence_event(&primitives),
                         ));
@@ -904,6 +915,47 @@ mod tests {
             },
         )));
         assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
+    }
+
+    #[test]
+    fn daemon_status_uses_extended_leap_confidence() {
+        let snap = SharedState {
+            mode: OperatingMode::Disabled,
+            myo_enabled: true,
+            last_status: StatusTelemetry {
+                connected: false,
+                address: None,
+                message: "disconnected".into(),
+            },
+            last_battery: None,
+            leap_state: DeviceState::Streaming,
+            leap_message: "hand present 87% at (0.33, 0.66)".into(),
+            last_raw_telemetry: None,
+            last_leap_primitives: Some(LeapPrimitiveTelemetry {
+                frame: 1,
+                width: 640,
+                height: 240,
+                mean_luma: 18.5,
+                max_luma: 242,
+                threshold: 42,
+                signal_pixels: 777,
+                coverage: 0.005,
+                presence: true,
+                centroid_x: 0.33,
+                centroid_y: 0.66,
+                bounding_box: None,
+                confidence: 0.87,
+                absent_reason: None,
+            }),
+        };
+
+        let status = daemon_status_from_state(&snap);
+        let leap = status
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Leap)
+            .unwrap();
+        assert_eq!(leap.quality, Some(0.87));
     }
 
     #[test]
