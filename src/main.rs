@@ -269,40 +269,75 @@ async fn main() -> Result<()> {
     if cfg.sources.leap.enabled {
         let telemetry_tx = telemetry_tx.clone();
         let state = state.clone();
-        let leap_cfg = leap::LeapConfig {
-            device_path: cfg
-                .sources
-                .leap
-                .device_path
-                .clone()
-                .unwrap_or_else(|| "/dev/video5".into()),
-            width: cfg.sources.leap.width,
-            height: cfg.sources.leap.height,
-        };
-        tokio::task::spawn_blocking(move || match leap::capture_once(&leap_cfg) {
-            Ok(frame) => {
-                let t = leap::frame_telemetry(frame.frame, frame.width, frame.height, &frame.bytes);
-                let raw = RawTelemetry::LeapFrame(t.clone());
-                {
-                    let mut guard = state.blocking_lock();
-                    guard.leap_state = DeviceState::Streaming;
-                    guard.leap_message = format!("captured frame {}", t.frame);
-                    guard.last_raw_telemetry = Some(raw.clone());
+        let leap_device_path = cfg.sources.leap.device_path.clone();
+        let leap_width = cfg.sources.leap.width;
+        let leap_height = cfg.sources.leap.height;
+        tokio::task::spawn_blocking(move || {
+            let leap_cfg = match leap::resolve_device_path(leap_device_path.as_deref()) {
+                Ok(device_path) => {
+                    let device_path = device_path.to_string_lossy().into_owned();
+                    info!(device_path = %device_path, "Leap V4L2 device resolved");
+                    leap::LeapConfig {
+                        device_path,
+                        width: leap_width,
+                        height: leap_height,
+                    }
                 }
-                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
-            }
-            Err(e) => {
-                let label = format!("leap capture failed: {e:#}");
-                let raw = RawTelemetry::Myo {
-                    label: label.clone(),
-                };
-                {
-                    let mut guard = state.blocking_lock();
-                    guard.leap_state = DeviceState::Error;
-                    guard.leap_message = label;
-                    guard.last_raw_telemetry = Some(raw.clone());
+                Err(e) => {
+                    error!(error = %e, "Leap discovery failed");
+                    let label = format!("{e:#}");
+                    let raw = RawTelemetry::Myo {
+                        label: label.clone(),
+                    };
+                    {
+                        let mut guard = state.blocking_lock();
+                        guard.leap_state = DeviceState::Error;
+                        guard.leap_message = label;
+                        guard.last_raw_telemetry = Some(raw.clone());
+                    }
+                    let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+                    return;
                 }
-                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+            };
+
+            match leap::capture_once(&leap_cfg) {
+                Ok(frame) => {
+                    let t =
+                        leap::frame_telemetry(frame.frame, frame.width, frame.height, &frame.bytes);
+                    let raw = RawTelemetry::LeapFrame(t.clone());
+                    {
+                        let mut guard = state.blocking_lock();
+                        guard.leap_state = DeviceState::Streaming;
+                        guard.leap_message =
+                            format!("captured frame {} from {}", t.frame, leap_cfg.device_path);
+                        guard.last_raw_telemetry = Some(raw.clone());
+                    }
+                    info!(
+                        frame = t.frame,
+                        device_path = %leap_cfg.device_path,
+                        bytes_used = t.bytes_used,
+                        "Leap frame captured"
+                    );
+                    let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+                }
+                Err(e) => {
+                    error!(
+                        error = %e,
+                        device_path = %leap_cfg.device_path,
+                        "Leap capture failed"
+                    );
+                    let label = format!("leap capture failed: {e:#}");
+                    let raw = RawTelemetry::Myo {
+                        label: label.clone(),
+                    };
+                    {
+                        let mut guard = state.blocking_lock();
+                        guard.leap_state = DeviceState::Error;
+                        guard.leap_message = label;
+                        guard.last_raw_telemetry = Some(raw.clone());
+                    }
+                    let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+                }
             }
         });
     }

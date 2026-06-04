@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
 use v4l::{
     FourCC, buffer::Type, io::mmap::Stream, io::traits::CaptureStream, prelude::*, video::Capture,
 };
@@ -18,6 +20,148 @@ pub struct LeapFrame {
     pub width: u32,
     pub height: u32,
     pub bytes: Vec<u8>,
+}
+
+const LEAP_VENDOR_ID: &str = "f182";
+const LEAP_PRODUCT_ID: &str = "0003";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoverySource {
+    ById,
+    VideoNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceCandidate {
+    path: PathBuf,
+    source: DiscoverySource,
+    vendor_id: Option<String>,
+    product_id: Option<String>,
+    has_capture: bool,
+}
+
+fn is_leap_capture(candidate: &DeviceCandidate) -> bool {
+    matches!(
+        candidate.source,
+        DiscoverySource::ById | DiscoverySource::VideoNode
+    ) && candidate.vendor_id.as_deref() == Some(LEAP_VENDOR_ID)
+        && candidate.product_id.as_deref() == Some(LEAP_PRODUCT_ID)
+        && candidate.has_capture
+}
+
+fn select_device_path(
+    override_path: Option<&str>,
+    by_id_candidates: Vec<DeviceCandidate>,
+    video_candidates: Vec<DeviceCandidate>,
+) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        return Ok(PathBuf::from(path));
+    }
+
+    by_id_candidates
+        .into_iter()
+        .chain(video_candidates)
+        .find(is_leap_capture)
+        .map(|candidate| candidate.path)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Leap discovery failed: no f182:0003 V4L capture device found")
+        })
+}
+
+fn looks_like_leap_by_id_capture(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.contains("Leap_Motion_Controller") && name.ends_with("video-index0"))
+        .unwrap_or(false)
+}
+
+fn video_node_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let suffix = name.strip_prefix("video")?;
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn sysfs_usb_id(video_name: &str, id_file: &str) -> Option<String> {
+    let path = PathBuf::from("/sys/class/video4linux")
+        .join(video_name)
+        .join("device")
+        .join("..")
+        .join(id_file);
+    read_trimmed(&path)
+}
+
+fn has_video_capture(path: &Path) -> bool {
+    Device::with_path(path)
+        .and_then(|dev| dev.query_caps())
+        .map(|caps| {
+            caps.capabilities
+                .contains(v4l::capability::Flags::VIDEO_CAPTURE)
+        })
+        .unwrap_or(false)
+}
+
+fn candidate_from_path(path: PathBuf, source: DiscoverySource) -> DeviceCandidate {
+    let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let video_name = video_node_name(&resolved).or_else(|| video_node_name(&path));
+    let vendor_id = video_name
+        .as_deref()
+        .and_then(|name| sysfs_usb_id(name, "idVendor"));
+    let product_id = video_name
+        .as_deref()
+        .and_then(|name| sysfs_usb_id(name, "idProduct"));
+
+    DeviceCandidate {
+        path,
+        source,
+        vendor_id,
+        product_id,
+        has_capture: has_video_capture(&resolved),
+    }
+}
+
+fn by_id_candidates() -> Vec<DeviceCandidate> {
+    let dir = Path::new("/dev/v4l/by-id");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| looks_like_leap_by_id_capture(path))
+        .map(|path| candidate_from_path(path, DiscoverySource::ById))
+        .collect();
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    candidates
+}
+
+fn video_node_candidates() -> Vec<DeviceCandidate> {
+    let dir = Path::new("/dev");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| video_node_name(path).is_some())
+        .map(|path| candidate_from_path(path, DiscoverySource::VideoNode))
+        .collect();
+    candidates.sort_by(|a, b| a.path.cmp(&b.path));
+    candidates
+}
+
+pub fn resolve_device_path(override_path: Option<&str>) -> Result<PathBuf> {
+    select_device_path(override_path, by_id_candidates(), video_node_candidates())
 }
 
 pub fn frame_telemetry(frame: u64, width: u32, height: u32, bytes: &[u8]) -> LeapFrameTelemetry {
@@ -93,6 +237,23 @@ pub fn capture_once(config: &LeapConfig) -> Result<LeapFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn candidate(
+        path: &str,
+        source: DiscoverySource,
+        vendor: &str,
+        product: &str,
+        has_capture: bool,
+    ) -> DeviceCandidate {
+        DeviceCandidate {
+            path: PathBuf::from(path),
+            source,
+            vendor_id: Some(vendor.into()),
+            product_id: Some(product.into()),
+            has_capture,
+        }
+    }
 
     #[test]
     fn split_interleaved_stereo_splits_left_and_right_bytes() {
@@ -116,5 +277,115 @@ mod tests {
     fn valid_payload_bytes_clamps_bytesused_to_buffer_length() {
         assert_eq!(valid_payload_bytes(&[1, 2, 3, 4], 2), vec![1, 2]);
         assert_eq!(valid_payload_bytes(&[1, 2, 3, 4], 9), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn select_device_uses_explicit_override_without_scanning() {
+        let selected = select_device_path(Some("/tmp/manual-leap"), Vec::new(), Vec::new())
+            .expect("override should select immediately");
+
+        assert_eq!(selected, PathBuf::from("/tmp/manual-leap"));
+    }
+
+    #[test]
+    fn select_device_prefers_matching_by_id_capture_node() {
+        let selected = select_device_path(
+            None,
+            vec![candidate(
+                "/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index0",
+                DiscoverySource::ById,
+                "f182",
+                "0003",
+                true,
+            )],
+            vec![candidate(
+                "/dev/video9",
+                DiscoverySource::VideoNode,
+                "f182",
+                "0003",
+                true,
+            )],
+        )
+        .expect("matching by-id node should be selected");
+
+        assert_eq!(
+            selected,
+            PathBuf::from("/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index0")
+        );
+    }
+
+    #[test]
+    fn select_device_ignores_metadata_only_leap_node() {
+        let selected = select_device_path(
+            None,
+            vec![candidate(
+                "/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index1",
+                DiscoverySource::ById,
+                "f182",
+                "0003",
+                false,
+            )],
+            vec![candidate(
+                "/dev/video5",
+                DiscoverySource::VideoNode,
+                "f182",
+                "0003",
+                true,
+            )],
+        )
+        .expect("capture-capable fallback should be selected");
+
+        assert_eq!(selected, PathBuf::from("/dev/video5"));
+    }
+
+    #[test]
+    fn select_device_ignores_non_leap_capture_cameras() {
+        let err = select_device_path(
+            None,
+            Vec::new(),
+            vec![candidate(
+                "/dev/video0",
+                DiscoverySource::VideoNode,
+                "1234",
+                "5678",
+                true,
+            )],
+        )
+        .expect_err("non-Leap camera should not match");
+
+        assert!(
+            err.to_string()
+                .contains("no f182:0003 V4L capture device found"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn by_id_name_must_identify_leap_capture_index() {
+        assert!(looks_like_leap_by_id_capture(Path::new(
+            "/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index0"
+        )));
+        assert!(!looks_like_leap_by_id_capture(Path::new(
+            "/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index1"
+        )));
+        assert!(!looks_like_leap_by_id_capture(Path::new(
+            "/dev/v4l/by-id/usb-8SSC21D67479V1SR42X0BE6_Integrated_Camera_0001-video-index0"
+        )));
+    }
+
+    #[test]
+    fn video_node_name_requires_video_prefix_and_number() {
+        assert_eq!(
+            video_node_name(Path::new("/dev/video5")).as_deref(),
+            Some("video5")
+        );
+        assert_eq!(
+            video_node_name(Path::new("/dev/not-video")).as_deref(),
+            None
+        );
+        assert_eq!(
+            video_node_name(Path::new("/dev/video-metadata")).as_deref(),
+            None
+        );
     }
 }

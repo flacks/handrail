@@ -133,13 +133,15 @@ in
           in
           "${inputs.handrail.packages.${pkgs.system}.default}/bin/handrail ${args}";
 
-        # Security hardening. Keep RuntimeDirectory writable so the IPC socket
-        # at $XDG_RUNTIME_DIR/handrail.sock can be created.
+        # Security hardening. The IPC socket lives directly under
+        # $XDG_RUNTIME_DIR/handrail.sock, so allow writes to the user runtime
+        # dir while keeping the rest of the filesystem strict.
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = "read-only";
         PrivateTmp = true;
         PrivateNetwork = false; # needs Bluetooth
+        ReadWritePaths = [ "%t" ];
         RuntimeDirectory = "handrail";
       };
     };

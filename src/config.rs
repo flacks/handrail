@@ -480,7 +480,7 @@ mod defaults {
         true
     }
     pub fn leap_device_path() -> Option<String> {
-        Some("/dev/video5".into())
+        None
     }
     pub fn leap_width() -> u32 {
         640
@@ -604,7 +604,7 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.sources.myo.enabled);
         assert!(!cfg.sources.leap.enabled);
-        assert_eq!(cfg.sources.leap.device_path.as_deref(), Some("/dev/video5"));
+        assert_eq!(cfg.sources.leap.device_path, None);
     }
 
     #[test]
