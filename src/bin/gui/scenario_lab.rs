@@ -19,11 +19,13 @@ pub struct ScenarioCard {
     pub detail: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ImuScenarioSample {
     pub dx: i32,
     pub dy: i32,
     pub mouse_active: bool,
+    pub pointer_active: bool,
     pub engaged: bool,
 }
 
@@ -33,6 +35,7 @@ impl From<&ImuTelemetry> for ImuScenarioSample {
             dx: value.dx,
             dy: value.dy,
             mouse_active: value.mouse_active,
+            pointer_active: value.pointer_active,
             engaged: value.engaged,
         }
     }
@@ -93,7 +96,7 @@ pub fn typing_nearby_card(samples: &VecDeque<ImuScenarioSample>) -> ScenarioCard
 
     let ghost_motion = idle_samples
         .iter()
-        .filter(|s| s.mouse_active && (s.dx.abs() + s.dy.abs()) > 0)
+        .filter(|s| s.pointer_active && (s.dx.abs() + s.dy.abs()) > 0)
         .count();
     let ratio = ghost_motion as f32 / idle_samples.len() as f32;
     let score = (1.0 - ratio).clamp(0.0, 1.0);
@@ -129,10 +132,20 @@ mod tests {
     use super::*;
 
     fn sample(dx: i32, dy: i32, engaged: bool) -> ImuScenarioSample {
+        sample_with_pointer(dx, dy, engaged, true)
+    }
+
+    fn sample_with_pointer(
+        dx: i32,
+        dy: i32,
+        engaged: bool,
+        pointer_active: bool,
+    ) -> ImuScenarioSample {
         ImuScenarioSample {
             dx,
             dy,
             mouse_active: true,
+            pointer_active,
             engaged,
         }
     }
@@ -185,6 +198,17 @@ mod tests {
 
         assert_eq!(card.status, ScenarioStatus::Fail);
         assert_eq!(card.score, Some(0.0));
+    }
+
+    #[test]
+    fn typing_nearby_passes_when_raw_motion_is_not_pointer_output() {
+        let samples = (0..30)
+            .map(|_| sample_with_pointer(1, 0, false, false))
+            .collect();
+        let card = typing_nearby_card(&samples);
+
+        assert_eq!(card.status, ScenarioStatus::Pass);
+        assert_eq!(card.score, Some(1.0));
     }
 
     #[test]

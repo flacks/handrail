@@ -26,6 +26,7 @@ struct ImuFrame {
   engaged       @7 :Bool;             # engagement pose currently held
   biasGyro      @8 :List(Float32);   # [bx, by, bz] deg/s — current bias estimate
   atRest        @9 :Bool;             # rest gate is currently engaged
+  pointerActive @10 :Bool;            # true when this IMU frame was authorized to move the cursor
 }
 
 struct PoseEvent {

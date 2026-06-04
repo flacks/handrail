@@ -64,6 +64,7 @@ pub struct ImuTelemetry {
     pub dx: i32,
     pub dy: i32,
     pub mouse_active: bool,
+    pub pointer_active: bool,
     pub engaged: bool,
     /// Current bias estimate the daemon's IMU pipeline has converged on.
     pub bias_gyro: [f32; 3],
@@ -108,6 +109,7 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 b.set_dx(i.dx);
                 b.set_dy(i.dy);
                 b.set_active(i.mouse_active);
+                b.set_pointer_active(i.pointer_active);
                 b.set_engaged(i.engaged);
                 b.set_at_rest(i.at_rest);
                 set_f32_list(b.reborrow().init_orientation(4), &i.orientation);
@@ -340,6 +342,7 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 dx: b.get_dx(),
                 dy: b.get_dy(),
                 mouse_active: b.get_active(),
+                pointer_active: b.get_pointer_active(),
                 engaged: b.get_engaged(),
                 bias_gyro,
                 at_rest: b.get_at_rest(),
@@ -612,6 +615,7 @@ mod tests {
             dx: 4,
             dy: -2,
             mouse_active: true,
+            pointer_active: true,
             engaged: true,
             bias_gyro: [0.5, -0.25, 0.1],
             at_rest: true,
@@ -629,6 +633,7 @@ mod tests {
                 assert_eq!(i.dx, 4);
                 assert_eq!(i.dy, -2);
                 assert!(i.mouse_active);
+                assert!(i.pointer_active);
                 assert!(i.engaged);
                 assert!(i.at_rest);
                 assert!((i.bias_gyro[0] - 0.5).abs() < 1e-5);

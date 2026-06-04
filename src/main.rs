@@ -455,8 +455,13 @@ async fn handle_ble_event(
                 address: Some(addr.to_string()),
                 message: "connected".to_string(),
             };
-            state.lock().await.last_status = status.clone();
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.last_status = status.clone();
+                daemon_status_from_state(&guard)
+            };
             let _ = telemetry_tx.send(Telemetry::Status(status));
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
 
         ble::MyoEvent::Disconnected => {
@@ -468,8 +473,13 @@ async fn handle_ble_event(
                 address: None,
                 message: "disconnected".to_string(),
             };
-            state.lock().await.last_status = status.clone();
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.last_status = status.clone();
+                daemon_status_from_state(&guard)
+            };
             let _ = telemetry_tx.send(Telemetry::Status(status));
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
 
         ble::MyoEvent::Imu(imu) => {
@@ -517,6 +527,7 @@ async fn handle_ble_event(
                     dx,
                     dy,
                     mouse_active,
+                    pointer_active,
                     engaged,
                     bias_gyro,
                     at_rest,
@@ -582,8 +593,13 @@ async fn handle_ble_event(
 
         ble::MyoEvent::Battery(level) => {
             info!("Battery: {level}%");
-            state.lock().await.last_battery = Some(level);
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.last_battery = Some(level);
+                daemon_status_from_state(&guard)
+            };
             let _ = telemetry_tx.send(Telemetry::Battery(level));
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
     }
 }
@@ -671,10 +687,15 @@ async fn handle_control(
                     error!("Input action failed: {e:#}");
                 }
             }
-            state.lock().await.mode = target;
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.mode = target;
+                daemon_status_from_state(&guard)
+            };
             live_config.lock().await.initial_mode = target;
             info!("Mode → {}", target);
             let _ = telemetry_tx.send(Telemetry::Mode(target));
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
         ControlMsg::SetImuConfig(c) => {
             imu_proc.lock().await.set_config(c.clone());
@@ -852,6 +873,13 @@ mod tests {
             .and_then(|device| device.quality)
     }
 
+    fn myo_status_from_status(status: &spatial::DaemonStatus) -> Option<&DeviceStatus> {
+        status
+            .devices
+            .iter()
+            .find(|device| device.kind == DeviceKind::Myo)
+    }
+
     #[test]
     fn daemon_status_from_state_reflects_current_leap_quality() {
         let without_primitives = daemon_status_from_state(&shared_state_with_primitives(None));
@@ -872,5 +900,26 @@ mod tests {
             },
         )));
         assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
+    }
+
+    #[test]
+    fn daemon_status_from_state_reflects_current_myo_status() {
+        let mut state = shared_state_with_primitives(None);
+        state.mode = OperatingMode::Mouse;
+        state.last_status = StatusTelemetry {
+            connected: true,
+            address: Some("AA:BB:CC:DD:EE:FF".into()),
+            message: "connected".into(),
+        };
+        state.last_battery = Some(72);
+
+        let status = daemon_status_from_state(&state);
+        let myo = myo_status_from_status(&status).expect("Myo device should be present");
+
+        assert_eq!(status.mode, "mouse");
+        assert_eq!(myo.state, DeviceState::Connected);
+        assert_eq!(myo.label, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(myo.message, "connected");
+        assert_eq!(myo.battery, Some(72));
     }
 }
