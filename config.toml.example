@@ -1,9 +1,15 @@
-# handrail configuration file
-# Copy to config.toml and adjust to taste.
-# All fields are optional — omit any to use the built-in default.
+# handrail reference configuration
+#
+# All fields are optional: omit any field to use the built-in default. The
+# daemon starts from built-in defaults unless a config path is supplied or an
+# XDG config has been saved explicitly.
+#
+# Do not keep machine-local config.toml files in the repo root. Use the GUI/TUI
+# Save action to write the resolved config under your XDG config directory, or
+# pass a one-off file explicitly while debugging.
 #
 # Run: handrail --config config.toml
-# Live-tune via the iced GUI: handrail-gui
+# Live-tune and save via the Iced GUI: handrail-gui
 
 # Bluetooth address of your specific Myo armband.
 # If commented out, handrail auto-discovers the first Myo in range.
@@ -24,10 +30,13 @@ scan_timeout_secs = 15
 enabled = true
 
 # Leap Motion v1 support is experimental. The controller appears as a UVC/V4L2
-# camera on Linux. The default observed path is /dev/video5 with 640x240 YUYV.
+# camera on Linux. With device_path omitted, handrail auto-discovers the stable
+# capture node by /dev/v4l/by-id metadata or the Leap USB ID (f182:0003).
+# Set device_path only as a manual override for unusual systems or debugging;
+# dynamic /dev/videoN names are not stable across boots.
 [sources.leap]
 enabled = false
-device_path = "/dev/video5"
+#device_path = "/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index0"
 width = 640
 height = 240
 

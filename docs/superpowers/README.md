@@ -1,0 +1,15 @@
+# Handrail Design Notes
+
+This directory holds durable design and implementation notes for Handrail. They are written for future maintainers and agents who need to continue work without the original conversation context.
+
+## Current Specs
+
+- [Myo + Leap Fusion Mission Control Design](specs/2026-06-04-myo-leap-fusion-mission-control-design.md)
+- [Stable Leap Discovery Design](specs/2026-06-03-stable-leap-discovery-design.md)
+- [Unified Spatial Input Daemon Design](specs/2026-06-03-unified-spatial-input-daemon-design.md)
+- [Myo Mouse Brownfield Handoff](specs/2026-05-14-myo-mouse-brownfield-handoff.md)
+
+## Implementation Plans
+
+- [Stable Leap Discovery Implementation](plans/2026-06-03-stable-leap-discovery-implementation.md)
+- [Unified Spatial Input Daemon Implementation](plans/2026-06-03-unified-spatial-input-daemon-implementation.md)
