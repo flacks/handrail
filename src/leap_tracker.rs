@@ -1,0 +1,150 @@
+use crate::leap::frame_telemetry;
+use crate::spatial::LeapPrimitiveTelemetry;
+
+const MIN_SIGNAL_DELTA: f32 = 24.0;
+const MIN_SIGNAL_FLOOR: u8 = 32;
+
+pub fn detect_primitives(
+    frame: u64,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> LeapPrimitiveTelemetry {
+    let summary = frame_telemetry(frame, width, height, bytes);
+    let sample_count = width.saturating_mul(height) as usize;
+    if width == 0 || height == 0 || sample_count == 0 {
+        return empty_primitive(
+            summary.frame,
+            width,
+            height,
+            summary.mean_luma,
+            summary.max_luma,
+        );
+    }
+
+    let threshold = ((summary.mean_luma + MIN_SIGNAL_DELTA).min(summary.max_luma as f32))
+        .clamp(0.0, 255.0) as u8;
+    let mut signal_pixels = 0u32;
+    let mut sum_x = 0f32;
+    let mut sum_y = 0f32;
+
+    for (idx, pair) in bytes.chunks_exact(2).take(sample_count).enumerate() {
+        let luma = ((pair[0] as u16 + pair[1] as u16) / 2) as u8;
+        if luma < MIN_SIGNAL_FLOOR || luma < threshold {
+            continue;
+        }
+
+        let x = (idx as u32) % width;
+        let y = (idx as u32) / width;
+        signal_pixels = signal_pixels.saturating_add(1);
+        sum_x += x as f32;
+        sum_y += y as f32;
+    }
+
+    let required_pixels = required_signal_pixels(width, height);
+    if signal_pixels < required_pixels {
+        return empty_primitive(
+            summary.frame,
+            width,
+            height,
+            summary.mean_luma,
+            summary.max_luma,
+        );
+    }
+
+    let contrast = ((summary.max_luma as f32 - summary.mean_luma) / 128.0).clamp(0.0, 1.0);
+    let coverage = (signal_pixels as f32 / sample_count as f32 * 20.0).clamp(0.0, 1.0);
+    let confidence = (contrast * 0.7 + coverage * 0.3).clamp(0.0, 1.0);
+
+    LeapPrimitiveTelemetry {
+        frame: summary.frame,
+        width,
+        height,
+        mean_luma: summary.mean_luma,
+        max_luma: summary.max_luma,
+        signal_pixels,
+        presence: confidence >= 0.25,
+        centroid_x: normalized_centroid(sum_x / signal_pixels as f32, width),
+        centroid_y: normalized_centroid(sum_y / signal_pixels as f32, height),
+        confidence,
+    }
+}
+
+fn empty_primitive(
+    frame: u64,
+    width: u32,
+    height: u32,
+    mean_luma: f32,
+    max_luma: u8,
+) -> LeapPrimitiveTelemetry {
+    LeapPrimitiveTelemetry {
+        frame,
+        width,
+        height,
+        mean_luma,
+        max_luma,
+        signal_pixels: 0,
+        presence: false,
+        centroid_x: -1.0,
+        centroid_y: -1.0,
+        confidence: 0.0,
+    }
+}
+
+fn required_signal_pixels(width: u32, height: u32) -> u32 {
+    (width.saturating_mul(height) / 300).clamp(4, 64)
+}
+
+fn normalized_centroid(value: f32, extent: u32) -> f32 {
+    if extent <= 1 {
+        0.0
+    } else {
+        (value / (extent - 1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interleaved_frame(width: u32, height: u32, lit_pixels: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = vec![4u8; width as usize * height as usize * 2];
+        for &(x, y) in lit_pixels {
+            let idx = (y * width + x) as usize * 2;
+            bytes[idx] = 240;
+            bytes[idx + 1] = 240;
+        }
+        bytes
+    }
+
+    #[test]
+    fn dark_frame_reports_no_presence() {
+        let bytes = interleaved_frame(4, 4, &[]);
+        let primitive = detect_primitives(1, 4, 4, &bytes);
+
+        assert!(!primitive.presence);
+        assert_eq!(primitive.signal_pixels, 0);
+        assert_eq!(primitive.centroid_x, -1.0);
+        assert_eq!(primitive.centroid_y, -1.0);
+        assert_eq!(primitive.confidence, 0.0);
+    }
+
+    #[test]
+    fn bright_cluster_reports_presence_and_centroid() {
+        let bytes = interleaved_frame(4, 4, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
+        let primitive = detect_primitives(9, 4, 4, &bytes);
+
+        assert!(primitive.presence);
+        assert_eq!(primitive.frame, 9);
+        assert_eq!(primitive.width, 4);
+        assert_eq!(primitive.height, 4);
+        assert_eq!(primitive.signal_pixels, 4);
+        assert!((primitive.centroid_x - 0.5).abs() < 0.01);
+        assert!((primitive.centroid_y - 0.5).abs() < 0.01);
+        assert!(
+            primitive.confidence > 0.5,
+            "confidence was {}",
+            primitive.confidence
+        );
+    }
+}

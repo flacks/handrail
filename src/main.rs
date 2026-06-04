@@ -37,6 +37,7 @@ mod input;
 #[allow(dead_code)]
 mod ipc;
 mod leap;
+mod leap_tracker;
 mod output;
 #[allow(dead_code)]
 mod protocol;

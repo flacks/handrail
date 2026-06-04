@@ -170,6 +170,22 @@ pub struct LeapFrameTelemetry {
     pub max_luma: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeapPrimitiveTelemetry {
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f32,
+    pub max_luma: u8,
+    pub signal_pixels: u32,
+    pub presence: bool,
+    /// Normalized 0.0..=1.0 centroid X when presence is true; -1.0 otherwise.
+    pub centroid_x: f32,
+    /// Normalized 0.0..=1.0 centroid Y when presence is true; -1.0 otherwise.
+    pub centroid_y: f32,
+    pub confidence: f32,
+}
+
 pub fn myo_motion_event(dx: i32, dy: i32, active: bool, engaged: bool) -> InteractionEvent {
     InteractionEvent {
         kind: InteractionKind::Motion,
@@ -196,6 +212,31 @@ pub fn myo_pose_event(label: String, active: bool) -> InteractionEvent {
         label,
         dx: 0,
         dy: 0,
+    }
+}
+
+pub fn leap_presence_event(primitive: &LeapPrimitiveTelemetry) -> InteractionEvent {
+    InteractionEvent {
+        kind: InteractionKind::Presence,
+        source: DeviceKind::Leap,
+        coordinate_space: CoordinateSpace::Normalized,
+        confidence: primitive.confidence,
+        label: if primitive.presence {
+            "leap_hand_present"
+        } else {
+            "leap_hand_absent"
+        }
+        .into(),
+        dx: if primitive.presence {
+            (primitive.centroid_x * 1000.0).round() as i32
+        } else {
+            -1
+        },
+        dy: if primitive.presence {
+            (primitive.centroid_y * 1000.0).round() as i32
+        } else {
+            -1
+        },
     }
 }
 
@@ -243,5 +284,56 @@ mod tests {
         assert_eq!(event.label, "Fist");
         assert_eq!(event.dx, 0);
         assert_eq!(event.dy, 0);
+    }
+
+    #[test]
+    fn leap_presence_event_reports_confidence_and_centroid() {
+        let primitive = LeapPrimitiveTelemetry {
+            frame: 42,
+            width: 640,
+            height: 240,
+            mean_luma: 12.0,
+            max_luma: 240,
+            signal_pixels: 128,
+            presence: true,
+            centroid_x: 0.25,
+            centroid_y: 0.75,
+            confidence: 0.8,
+        };
+
+        let event = leap_presence_event(&primitive);
+
+        assert_eq!(event.kind, InteractionKind::Presence);
+        assert_eq!(event.source, DeviceKind::Leap);
+        assert_eq!(event.coordinate_space, CoordinateSpace::Normalized);
+        assert_eq!(event.label, "leap_hand_present");
+        assert_eq!(event.dx, 250);
+        assert_eq!(event.dy, 750);
+        assert!((event.confidence - 0.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn leap_presence_event_marks_absent_hand() {
+        let primitive = LeapPrimitiveTelemetry {
+            frame: 7,
+            width: 640,
+            height: 240,
+            mean_luma: 4.0,
+            max_luma: 6,
+            signal_pixels: 0,
+            presence: false,
+            centroid_x: -1.0,
+            centroid_y: -1.0,
+            confidence: 0.0,
+        };
+
+        let event = leap_presence_event(&primitive);
+
+        assert_eq!(event.kind, InteractionKind::Presence);
+        assert_eq!(event.source, DeviceKind::Leap);
+        assert_eq!(event.label, "leap_hand_absent");
+        assert_eq!(event.dx, -1);
+        assert_eq!(event.dy, -1);
+        assert_eq!(event.confidence, 0.0);
     }
 }
