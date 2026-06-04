@@ -22,6 +22,16 @@ pub fn detect_primitives(
         );
     }
 
+    if summary.max_luma as f32 <= summary.mean_luma + MIN_SIGNAL_DELTA {
+        return empty_primitive(
+            summary.frame,
+            width,
+            height,
+            summary.mean_luma,
+            summary.max_luma,
+        );
+    }
+
     let threshold = ((summary.mean_luma + MIN_SIGNAL_DELTA).min(summary.max_luma as f32))
         .clamp(0.0, 255.0) as u8;
     let mut signal_pixels = 0u32;
@@ -146,5 +156,17 @@ mod tests {
             "confidence was {}",
             primitive.confidence
         );
+    }
+
+    #[test]
+    fn uniform_bright_frame_reports_no_presence() {
+        let bytes = vec![240u8; 4 * 4 * 2];
+        let primitive = detect_primitives(10, 4, 4, &bytes);
+
+        assert!(!primitive.presence);
+        assert_eq!(primitive.signal_pixels, 0);
+        assert_eq!(primitive.centroid_x, -1.0);
+        assert_eq!(primitive.centroid_y, -1.0);
+        assert_eq!(primitive.confidence, 0.0);
     }
 }
