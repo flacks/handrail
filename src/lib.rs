@@ -18,6 +18,7 @@ pub mod handrail_capnp {
 
 pub mod config;
 pub mod filters;
+pub mod fusion;
 pub mod input;
 pub mod ipc;
 pub mod leap;

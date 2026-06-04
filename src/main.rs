@@ -29,6 +29,10 @@ mod ble;
 mod config;
 #[allow(dead_code)]
 mod filters;
+// Fusion policy is pure and tested, but the first Mission Control milestone
+// keeps Leap click actions diagnostic-only until Scenario Lab shows stable intent.
+#[allow(dead_code)]
+mod fusion;
 #[allow(dead_code)]
 mod gestures;
 #[allow(dead_code)]
