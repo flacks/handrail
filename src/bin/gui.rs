@@ -6,6 +6,9 @@
 /// start driving the cursor.
 use handrail::{config, ipc};
 
+#[path = "gui/scenario_lab.rs"]
+mod scenario_lab;
+
 use iced::widget::{
     Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, scrollable,
     slider, text, text_input,
@@ -33,6 +36,7 @@ use config::{
     PoseBindings,
 };
 use ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
+use scenario_lab::{ImuScenarioSample, ScenarioCard, typing_nearby_card};
 
 pub fn main() -> iced::Result {
     fn dark_theme(_: &App) -> Theme {
@@ -150,6 +154,8 @@ struct App {
     /// canvas. Capped to ~5 seconds @ 25 Hz so the trail is short enough
     /// to render cheaply.
     motion_trail: VecDeque<(f32, f32)>,
+    scenario_samples: VecDeque<ImuScenarioSample>,
+    scenario_cards: Vec<ScenarioCard>,
 }
 
 /// Stages of the calibration wizard. Each one accumulates frames toward
@@ -229,6 +235,8 @@ impl App {
             new_action: PoseAction::None,
             calibration: None,
             motion_trail: VecDeque::with_capacity(MOTION_TRAIL_LEN),
+            scenario_samples: VecDeque::with_capacity(MOTION_TRAIL_LEN),
+            scenario_cards: scenario_lab::default_scenarios(),
         };
         (app, Task::none())
     }
@@ -241,6 +249,17 @@ impl App {
                         // Advance calibration stage based on this frame.
                         if let Some(stage) = self.calibration.as_mut() {
                             advance_calibration(stage, &i, &mut self.motion_trail);
+                        }
+                        if self.scenario_samples.len() == MOTION_TRAIL_LEN {
+                            self.scenario_samples.pop_front();
+                        }
+                        self.scenario_samples.push_back(ImuScenarioSample::from(&i));
+                        if let Some(card) = self
+                            .scenario_cards
+                            .iter_mut()
+                            .find(|card| card.title == "Typing nearby")
+                        {
+                            *card = typing_nearby_card(&self.scenario_samples);
                         }
                         self.last_imu = Some(i);
                     }
