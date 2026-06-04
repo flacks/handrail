@@ -3,6 +3,7 @@ use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPrimitiveTelemetry};
 
 const MIN_SIGNAL_DELTA: f32 = 24.0;
 const MIN_SIGNAL_FLOOR: u8 = 32;
+const MIN_PRESENCE_CONFIDENCE: f32 = 0.25;
 
 pub fn detect_primitives(
     frame: u64,
@@ -21,6 +22,7 @@ pub fn detect_primitives(
             summary.max_luma,
             0,
             0,
+            0.0,
             LeapAbsentReason::LowContrast,
         );
     }
@@ -37,6 +39,7 @@ pub fn detect_primitives(
             summary.max_luma,
             threshold,
             0,
+            0.0,
             LeapAbsentReason::LowContrast,
         );
     }
@@ -76,6 +79,7 @@ pub fn detect_primitives(
             summary.max_luma,
             threshold,
             signal_pixels,
+            0.0,
             LeapAbsentReason::TooFewSignalPixels,
         );
     }
@@ -83,6 +87,19 @@ pub fn detect_primitives(
     let contrast = ((summary.max_luma as f32 - summary.mean_luma) / 128.0).clamp(0.0, 1.0);
     let coverage = (signal_pixels as f32 / sample_count as f32 * 20.0).clamp(0.0, 1.0);
     let confidence = (contrast * 0.7 + coverage * 0.3).clamp(0.0, 1.0);
+    if confidence < MIN_PRESENCE_CONFIDENCE {
+        return empty_primitive(
+            summary.frame,
+            width,
+            height,
+            summary.mean_luma,
+            summary.max_luma,
+            threshold,
+            signal_pixels,
+            confidence,
+            LeapAbsentReason::LowContrast,
+        );
+    }
 
     LeapPrimitiveTelemetry {
         frame: summary.frame,
@@ -93,7 +110,7 @@ pub fn detect_primitives(
         threshold,
         signal_pixels,
         coverage: signal_pixels as f32 / sample_count as f32,
-        presence: confidence >= 0.25,
+        presence: true,
         centroid_x: normalized_centroid(sum_x / signal_pixels as f32, width),
         centroid_y: normalized_centroid(sum_y / signal_pixels as f32, height),
         bounding_box: Some(LeapBoundingBox {
@@ -115,6 +132,7 @@ fn empty_primitive(
     max_luma: u8,
     threshold: u8,
     signal_pixels: u32,
+    confidence: f32,
     absent_reason: LeapAbsentReason,
 ) -> LeapPrimitiveTelemetry {
     LeapPrimitiveTelemetry {
@@ -134,7 +152,7 @@ fn empty_primitive(
         centroid_x: -1.0,
         centroid_y: -1.0,
         bounding_box: None,
-        confidence: 0.0,
+        confidence,
         absent_reason: Some(absent_reason),
     }
 }
@@ -236,6 +254,25 @@ mod tests {
             primitive.absent_reason,
             Some(LeapAbsentReason::TooFewSignalPixels)
         );
+    }
+
+    #[test]
+    fn low_confidence_signal_reports_absent_reason_without_centroid() {
+        let mut bytes = vec![100u8; 64 * 64 * 2];
+        for idx in 0..13 {
+            bytes[idx * 2] = 125;
+            bytes[idx * 2 + 1] = 125;
+        }
+
+        let primitive = detect_primitives(12, 64, 64, &bytes);
+
+        assert!(!primitive.presence);
+        assert_eq!(primitive.signal_pixels, 13);
+        assert!(primitive.confidence < 0.25);
+        assert_eq!(primitive.centroid_x, -1.0);
+        assert_eq!(primitive.centroid_y, -1.0);
+        assert_eq!(primitive.bounding_box, None);
+        assert_eq!(primitive.absent_reason, Some(LeapAbsentReason::LowContrast));
     }
 
     #[test]
