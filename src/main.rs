@@ -118,120 +118,44 @@ struct SharedState {
     last_leap_primitives: Option<LeapPrimitiveTelemetry>,
 }
 
-fn leap_quality(primitive: Option<&LeapPrimitiveTelemetry>) -> Option<f32> {
-    primitive.map(|p| p.confidence)
-}
-
-fn build_daemon_status(
-    mode: config::OperatingMode,
-    myo_enabled: bool,
-    myo_connected: bool,
-    myo_address: Option<String>,
-    battery: Option<u8>,
-    leap_state: DeviceState,
-    leap_message: String,
-    leap_quality: Option<f32>,
-) -> spatial::DaemonStatus {
+fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
     let mut devices = Vec::new();
     devices.push(DeviceStatus {
         kind: DeviceKind::Myo,
-        state: if !myo_enabled {
+        state: if !snap.myo_enabled {
             DeviceState::Disabled
-        } else if myo_connected {
+        } else if snap.last_status.connected {
             DeviceState::Connected
         } else {
             DeviceState::Disconnected
         },
-        label: myo_address.unwrap_or_else(|| "Myo armband".into()),
-        message: if !myo_enabled {
+        label: snap
+            .last_status
+            .address
+            .clone()
+            .unwrap_or_else(|| "Myo armband".into()),
+        message: if !snap.myo_enabled {
             "disabled".into()
-        } else if myo_connected {
+        } else if snap.last_status.connected {
             "connected".into()
         } else {
             "disconnected".into()
         },
-        battery,
+        battery: snap.last_battery,
         quality: None,
     });
     devices.push(DeviceStatus {
         kind: DeviceKind::Leap,
-        state: leap_state,
+        state: snap.leap_state,
         label: "Leap Motion Controller".into(),
-        message: leap_message,
+        message: snap.leap_message.clone(),
         battery: None,
-        quality: leap_quality,
+        quality: snap.last_leap_primitives.as_ref().map(|p| p.confidence),
     });
     spatial::DaemonStatus {
-        mode: mode.as_str().into(),
+        mode: snap.mode.as_str().into(),
         devices,
         warnings: Vec::new(),
-    }
-}
-
-fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
-    build_daemon_status(
-        snap.mode,
-        snap.myo_enabled,
-        snap.last_status.connected,
-        snap.last_status.address.clone(),
-        snap.last_battery,
-        snap.leap_state,
-        snap.leap_message.clone(),
-        leap_quality(snap.last_leap_primitives.as_ref()),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn shared_state_with_primitives(
-        last_leap_primitives: Option<LeapPrimitiveTelemetry>,
-    ) -> SharedState {
-        SharedState {
-            mode: OperatingMode::Disabled,
-            myo_enabled: true,
-            last_status: StatusTelemetry {
-                connected: false,
-                address: None,
-                message: "disconnected".into(),
-            },
-            last_battery: None,
-            leap_state: DeviceState::Streaming,
-            leap_message: "streaming".into(),
-            last_raw_telemetry: None,
-            last_leap_primitives,
-        }
-    }
-
-    fn leap_quality_from_status(status: &spatial::DaemonStatus) -> Option<f32> {
-        status
-            .devices
-            .iter()
-            .find(|device| device.kind == DeviceKind::Leap)
-            .and_then(|device| device.quality)
-    }
-
-    #[test]
-    fn daemon_status_from_state_reflects_current_leap_quality() {
-        let without_primitives = daemon_status_from_state(&shared_state_with_primitives(None));
-        assert_eq!(leap_quality_from_status(&without_primitives), None);
-
-        let with_primitives = daemon_status_from_state(&shared_state_with_primitives(Some(
-            LeapPrimitiveTelemetry {
-                frame: 1,
-                width: 640,
-                height: 240,
-                mean_luma: 12.0,
-                max_luma: 200,
-                signal_pixels: 42,
-                presence: true,
-                centroid_x: 0.25,
-                centroid_y: 0.75,
-                confidence: 0.8,
-            },
-        )));
-        assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
     }
 }
 
@@ -895,4 +819,58 @@ async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg
         Command::RequestSnapshot => ControlMsg::SendSnapshot,
     };
     let _ = control_tx.send(msg).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared_state_with_primitives(
+        last_leap_primitives: Option<LeapPrimitiveTelemetry>,
+    ) -> SharedState {
+        SharedState {
+            mode: OperatingMode::Disabled,
+            myo_enabled: true,
+            last_status: StatusTelemetry {
+                connected: false,
+                address: None,
+                message: "disconnected".into(),
+            },
+            last_battery: None,
+            leap_state: DeviceState::Streaming,
+            leap_message: "streaming".into(),
+            last_raw_telemetry: None,
+            last_leap_primitives,
+        }
+    }
+
+    fn leap_quality_from_status(status: &spatial::DaemonStatus) -> Option<f32> {
+        status
+            .devices
+            .iter()
+            .find(|device| device.kind == DeviceKind::Leap)
+            .and_then(|device| device.quality)
+    }
+
+    #[test]
+    fn daemon_status_from_state_reflects_current_leap_quality() {
+        let without_primitives = daemon_status_from_state(&shared_state_with_primitives(None));
+        assert_eq!(leap_quality_from_status(&without_primitives), None);
+
+        let with_primitives = daemon_status_from_state(&shared_state_with_primitives(Some(
+            LeapPrimitiveTelemetry {
+                frame: 1,
+                width: 640,
+                height: 240,
+                mean_luma: 12.0,
+                max_luma: 200,
+                signal_pixels: 42,
+                presence: true,
+                centroid_x: 0.25,
+                centroid_y: 0.75,
+                confidence: 0.8,
+            },
+        )));
+        assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
+    }
 }
