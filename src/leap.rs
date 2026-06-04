@@ -5,7 +5,7 @@ use v4l::{
     FourCC, buffer::Type, io::mmap::Stream, io::traits::CaptureStream, prelude::*, video::Capture,
 };
 
-use crate::spatial::LeapFrameTelemetry;
+use crate::spatial::{LeapFrameTelemetry, LeapPreviewTelemetry};
 
 #[derive(Debug, Clone)]
 pub struct LeapConfig {
@@ -205,6 +205,57 @@ pub fn split_interleaved_stereo(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (left, right)
 }
 
+pub fn stereo_preview(
+    frame: u64,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    preview_width: u32,
+    preview_height: u32,
+    threshold: u8,
+) -> LeapPreviewTelemetry {
+    let preview_width = preview_width.clamp(1, width.max(1));
+    let preview_height = preview_height.clamp(1, height.max(1));
+    let (left, right) = split_interleaved_stereo(bytes);
+
+    LeapPreviewTelemetry {
+        frame,
+        source_width: width,
+        source_height: height,
+        preview_width,
+        preview_height,
+        left_rgba: downsample_luma_to_rgba(&left, width, height, preview_width, preview_height),
+        right_rgba: downsample_luma_to_rgba(&right, width, height, preview_width, preview_height),
+        threshold,
+    }
+}
+
+fn downsample_luma_to_rgba(
+    luma: &[u8],
+    source_width: u32,
+    source_height: u32,
+    preview_width: u32,
+    preview_height: u32,
+) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(preview_width as usize * preview_height as usize * 4);
+    if source_width == 0 || source_height == 0 || luma.is_empty() {
+        return rgba;
+    }
+
+    for y in 0..preview_height {
+        let source_y = (y as u64 * source_height as u64 / preview_height as u64) as u32;
+        for x in 0..preview_width {
+            let source_x = (x as u64 * source_width as u64 / preview_width as u64) as u32;
+            let idx = source_y
+                .saturating_mul(source_width)
+                .saturating_add(source_x) as usize;
+            let px = luma.get(idx).copied().unwrap_or(0);
+            rgba.extend_from_slice(&[px, px, px, 255]);
+        }
+    }
+    rgba
+}
+
 fn valid_payload_bytes(buf: &[u8], bytesused: u32) -> Vec<u8> {
     let bytesused = (bytesused as usize).min(buf.len());
     buf[..bytesused].to_vec()
@@ -260,6 +311,39 @@ mod tests {
         let (left, right) = split_interleaved_stereo(&[1, 10, 2, 20, 3, 30]);
         assert_eq!(left, vec![1, 2, 3]);
         assert_eq!(right, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn stereo_preview_downsamples_each_eye_to_rgba() {
+        let bytes = [
+            10, 110, 20, 120, 30, 130, 40, 140, 50, 150, 60, 160, 70, 170, 80, 180,
+        ];
+
+        let preview = stereo_preview(42, 4, 2, &bytes, 2, 1, 99);
+
+        assert_eq!(preview.frame, 42);
+        assert_eq!(preview.source_width, 4);
+        assert_eq!(preview.source_height, 2);
+        assert_eq!(preview.preview_width, 2);
+        assert_eq!(preview.preview_height, 1);
+        assert_eq!(preview.threshold, 99);
+        assert_eq!(preview.left_rgba, vec![10, 10, 10, 255, 30, 30, 30, 255]);
+        assert_eq!(
+            preview.right_rgba,
+            vec![110, 110, 110, 255, 130, 130, 130, 255]
+        );
+    }
+
+    #[test]
+    fn stereo_preview_clamps_preview_size_to_source_size() {
+        let bytes = [7, 17, 8, 18];
+
+        let preview = stereo_preview(7, 2, 1, &bytes, 16, 8, 31);
+
+        assert_eq!(preview.preview_width, 2);
+        assert_eq!(preview.preview_height, 1);
+        assert_eq!(preview.left_rgba.len(), 2 * 4);
+        assert_eq!(preview.right_rgba.len(), 2 * 4);
     }
 
     #[test]

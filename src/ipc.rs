@@ -192,6 +192,18 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_signal_pixels(primitive.signal_pixels);
                         b.set_confidence(primitive.confidence);
                     }
+                    RawTelemetry::LeapPreview(preview) => {
+                        b.set_source("leap_preview");
+                        b.set_label("");
+                        b.set_frame(preview.frame);
+                        b.set_width(preview.source_width);
+                        b.set_height(preview.source_height);
+                        b.set_bytes_used(
+                            preview.left_rgba.len() as u64 + preview.right_rgba.len() as u64,
+                        );
+                        b.set_mean_luma(-1.0);
+                        b.set_max_luma(0);
+                    }
                 }
             }
         }

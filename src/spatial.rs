@@ -159,6 +159,7 @@ pub enum RawTelemetry {
     Myo { label: String },
     LeapFrame(LeapFrameTelemetry),
     LeapPrimitives(LeapPrimitiveTelemetry),
+    LeapPreview(LeapPreviewTelemetry),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +170,18 @@ pub struct LeapFrameTelemetry {
     pub bytes_used: usize,
     pub mean_luma: f32,
     pub max_luma: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeapPreviewTelemetry {
+    pub frame: u64,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub left_rgba: Vec<u8>,
+    pub right_rgba: Vec<u8>,
+    pub threshold: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
