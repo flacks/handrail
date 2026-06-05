@@ -4,6 +4,7 @@ This directory holds durable design and implementation notes for Handrail. They 
 
 ## Current Specs
 
+- [Iced Myo Autosave Bug Fix Design](specs/2026-06-05-iced-myo-autosave-bugfix-design.md)
 - [Leap Diagnostics Instrument Deck Design](specs/2026-06-04-leap-diagnostics-instrument-deck-design.md)
 - [Myo + Leap Fusion Mission Control Design](specs/2026-06-04-myo-leap-fusion-mission-control-design.md)
 - [Stable Leap Discovery Design](specs/2026-06-03-stable-leap-discovery-design.md)
