@@ -706,7 +706,11 @@ impl App {
             }
             Message::ApplyMappingRecommendation => {
                 let recommendation = match self.calibration.as_ref() {
-                    Some(CalibrationStage::MappingLab { lab }) => lab.recommendation.clone(),
+                    Some(CalibrationStage::MappingLab { lab }) => lab
+                        .recommendation
+                        .as_ref()
+                        .filter(|recommendation| recommendation.quality == MappingQuality::Good)
+                        .cloned(),
                     _ => None,
                 };
                 if let Some(recommendation) = recommendation {
@@ -1771,6 +1775,29 @@ mod tests {
             };
             assert!(lab.recommendation.is_none());
         }
+    }
+
+    #[test]
+    fn apply_mapping_recommendation_ignores_non_good_quality() {
+        let (mut app, _) = App::new();
+        let (tx, _rx) = mpsc::channel(1);
+        app.cmd_tx = Some(tx);
+        let original_imu = app.imu.clone();
+        let mut recommendation = test_recommendation();
+        recommendation.quality = MappingQuality::WeakMovement;
+        recommendation.config.gyro_gain_x = original_imu.gyro_gain_x + 1.0;
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: MAPPING_PROMPTS.len() - 1,
+                samples: complete_mapping_samples(),
+                recommendation: Some(recommendation),
+            },
+        });
+
+        let task = app.update(Message::ApplyMappingRecommendation);
+
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.imu.gyro_gain_x, original_imu.gyro_gain_x);
     }
 
     #[test]
