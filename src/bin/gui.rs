@@ -1377,7 +1377,7 @@ fn calibration_view<'a>(
             let direction_match = recommendation
                 .map(|r| {
                     format!(
-                        "{} -> {}",
+                        "cursor X uses gyro {}; cursor Y uses gyro {}",
                         r.dominant_x_axis.as_str(),
                         r.dominant_y_axis.as_str()
                     )
@@ -1463,13 +1463,12 @@ fn calibration_view<'a>(
             ]
             .spacing(8);
 
-            let action_row = row![
+            let movement_action_row = row![
                 button(text("Retake movement")).on_press(Message::RetakeMappingPrompt),
                 next_button,
-                apply_button,
-                continue_button,
             ]
             .spacing(8);
+            let review_action_row = row![apply_button, continue_button,].spacing(8);
 
             column![
                 text(prompt_title(prompt)).size(20),
@@ -1494,7 +1493,8 @@ fn calibration_view<'a>(
                 Space::new().height(Length::Fixed(8.0)),
                 container(manual_controls).padding(8),
                 Space::new().height(Length::Fixed(4.0)),
-                action_row,
+                movement_action_row,
+                review_action_row,
             ]
             .spacing(6)
             .into()
@@ -1628,20 +1628,24 @@ mod tests {
         let retake_movement = ["Retake", "movement"].join(" ");
         let signal_strength = ["signal", "strength"].join(" ");
         let cross_axis_leakage = ["cross-axis", "leakage"].join(" ");
+        let cursor_x_uses_gyro = ["cursor X uses", "gyro"].join(" ");
 
         assert!(source.contains(&move_cursor_right));
         assert!(source.contains(&apply_recommended_mapping));
         assert!(source.contains(&retake_movement));
         assert!(source.contains(&signal_strength));
         assert!(source.contains(&cross_axis_leakage));
+        assert!(source.contains(&cursor_x_uses_gyro));
     }
 
     #[test]
     fn calibration_view_no_longer_mentions_quadrants_or_trace_circle() {
         let source = include_str!("gui.rs");
-        let trace_circle = ["Trace a", "circle"].concat();
-        let quadrants_reached = ["quadrants", "reached"].concat();
+        let trace_circle = ["Trace a", "circle"].join(" ");
+        let quadrants_reached = ["quadrants", "reached"].join(" ");
 
+        assert_eq!(trace_circle.split_whitespace().count(), 3);
+        assert_eq!(quadrants_reached.split_whitespace().count(), 2);
         assert!(!source.contains(&trace_circle));
         assert!(!source.contains(&quadrants_reached));
     }
