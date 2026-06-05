@@ -51,6 +51,16 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
+    if has_inconsistent_repeated_prompts(samples) {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "repeated movement prompts are inconsistent; retake the prompts".into(),
+        );
+    }
+
     let right = average_for(samples, MappingPrompt::MoveRight);
     let left = average_for(samples, MappingPrompt::MoveLeft);
     let up = average_for(samples, MappingPrompt::MoveUp);
@@ -101,8 +111,13 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
     config.gyro_gain_x = (target / x_mag).clamp(0.25, 4.0);
     config.gyro_gain_y = (target / y_mag).clamp(0.25, 4.0);
 
-    config.gyro_skew_y_from_x = leakage(x_vector, y_axis, x_axis).clamp(-0.75, 0.75);
-    config.gyro_skew_x_from_y = leakage(y_vector, x_axis, y_axis).clamp(-0.75, 0.75);
+    let x_intended = signed_component(x_vector, x_axis, config.gyro_invert_x) * config.gyro_gain_x;
+    let x_leaked_y = signed_component(x_vector, y_axis, config.gyro_invert_y) * config.gyro_gain_y;
+    let y_intended = signed_component(y_vector, y_axis, config.gyro_invert_y) * config.gyro_gain_y;
+    let y_leaked_x = signed_component(y_vector, x_axis, config.gyro_invert_x) * config.gyro_gain_x;
+
+    config.gyro_skew_y_from_x = safe_ratio(-x_leaked_y, x_intended).clamp(-0.75, 0.75);
+    config.gyro_skew_x_from_y = safe_ratio(-y_leaked_x, y_intended).clamp(-0.75, 0.75);
 
     let explanation = format!(
         "cursor X uses gyro {}, cursor Y uses gyro {}; apply only if this matches the live cursor feel",
@@ -126,6 +141,41 @@ fn average_for(samples: &[MappingSample], prompt: MappingPrompt) -> Option<[f32;
     } else {
         Some([total[0] / count, total[1] / count, total[2] / count])
     }
+}
+
+fn has_inconsistent_repeated_prompts(samples: &[MappingSample]) -> bool {
+    [
+        MappingPrompt::MoveRight,
+        MappingPrompt::MoveLeft,
+        MappingPrompt::MoveUp,
+        MappingPrompt::MoveDown,
+    ]
+    .into_iter()
+    .any(|prompt| prompt_has_inconsistent_repeats(samples, prompt))
+}
+
+fn prompt_has_inconsistent_repeats(samples: &[MappingSample], prompt: MappingPrompt) -> bool {
+    let mut total = [0.0; 3];
+    let mut count = 0;
+    for sample in samples.iter().filter(|sample| sample.prompt == prompt) {
+        total[0] += sample.gyro[0];
+        total[1] += sample.gyro[1];
+        total[2] += sample.gyro[2];
+        count += 1;
+    }
+    if count < 2 {
+        return false;
+    }
+
+    let average = [
+        total[0] / count as f32,
+        total[1] / count as f32,
+        total[2] / count as f32,
+    ];
+    samples
+        .iter()
+        .filter(|sample| sample.prompt == prompt && magnitude(sample.gyro) >= MIN_PROMPT_MAGNITUDE)
+        .any(|sample| dot(sample.gyro, average) <= 0.0)
 }
 
 fn weak(config: ImuConfig) -> MappingRecommendation {
@@ -162,6 +212,10 @@ fn magnitude(v: [f32; 3]) -> f32 {
     (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
 }
 
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn dominant_axis(v: [f32; 3]) -> (GyroAxis, f32) {
     let candidates = [
         (GyroAxis::X, v[0].abs()),
@@ -178,12 +232,16 @@ fn component(v: [f32; 3], axis: GyroAxis) -> f32 {
     v[axis.index()]
 }
 
-fn leakage(vector: [f32; 3], leaked_axis: GyroAxis, intended_axis: GyroAxis) -> f32 {
-    let intended = component(vector, intended_axis);
-    if intended.abs() < 1.0 {
+fn signed_component(vector: [f32; 3], axis: GyroAxis, invert: bool) -> f32 {
+    let value = component(vector, axis);
+    if invert { -value } else { value }
+}
+
+fn safe_ratio(numerator: f32, denominator: f32) -> f32 {
+    if denominator.abs() < 1.0 {
         0.0
     } else {
-        -component(vector, leaked_axis) / intended
+        numerator / denominator
     }
 }
 
@@ -253,6 +311,48 @@ mod tests {
     }
 
     #[test]
+    fn skew_recommendation_accounts_for_inversion_and_gain() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, -80.0, 20.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, 80.0, -20.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::Good);
+        assert!(rec.config.gyro_invert_x);
+        assert!(!rec.config.gyro_invert_y);
+        assert!(
+            rec.config.gyro_skew_y_from_x < 0.0,
+            "positive Y leakage after inverted X should be corrected by negative skew, got {}",
+            rec.config.gyro_skew_y_from_x
+        );
+    }
+
+    #[test]
     fn rejects_weak_movements() {
         let samples = vec![
             MappingSample {
@@ -285,6 +385,81 @@ mod tests {
         let rec = recommend_mapping(&samples, &base_config());
 
         assert_eq!(rec.quality, MappingQuality::WeakMovement);
+    }
+
+    #[test]
+    fn rejects_ambiguous_same_axis_mapping() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 40.0, 2.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -2.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, -35.0, 1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 35.0, -1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
+    fn rejects_inconsistent_repeated_prompt_samples() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, -38.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
     }
 
     #[test]
