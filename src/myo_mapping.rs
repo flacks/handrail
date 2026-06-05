@@ -1,0 +1,324 @@
+use crate::config::{GyroAxis, ImuConfig, PointingMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingPrompt {
+    MoveRight,
+    MoveLeft,
+    MoveUp,
+    MoveDown,
+    HoldStill,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MappingSample {
+    pub prompt: MappingPrompt,
+    pub gyro: [f32; 3],
+    pub at_rest: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingQuality {
+    Good,
+    WeakMovement,
+    AmbiguousDirection,
+    HighStillnessDrift,
+}
+
+#[derive(Debug, Clone)]
+pub struct MappingRecommendation {
+    pub config: ImuConfig,
+    pub quality: MappingQuality,
+    pub explanation: String,
+    pub dominant_x_axis: GyroAxis,
+    pub dominant_y_axis: GyroAxis,
+}
+
+const MIN_PROMPT_MAGNITUDE: f32 = 8.0;
+const MAX_STILLNESS_MAGNITUDE: f32 = 8.0;
+
+pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> MappingRecommendation {
+    let mut config = base.clone();
+    config.pointing_mode = PointingMode::Gyro;
+
+    let stillness = average_for(samples, MappingPrompt::HoldStill).unwrap_or([0.0; 3]);
+    if magnitude(stillness) > MAX_STILLNESS_MAGNITUDE {
+        return recommendation(
+            config,
+            MappingQuality::HighStillnessDrift,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "hold-still drift is high; redo rest calibration".into(),
+        );
+    }
+
+    let right = average_for(samples, MappingPrompt::MoveRight);
+    let left = average_for(samples, MappingPrompt::MoveLeft);
+    let up = average_for(samples, MappingPrompt::MoveUp);
+    let down = average_for(samples, MappingPrompt::MoveDown);
+    let Some(right) = right else {
+        return weak(config);
+    };
+    let Some(left) = left else {
+        return weak(config);
+    };
+    let Some(up) = up else {
+        return weak(config);
+    };
+    let Some(down) = down else {
+        return weak(config);
+    };
+
+    if [right, left, up, down]
+        .iter()
+        .any(|gyro| magnitude(*gyro) < MIN_PROMPT_MAGNITUDE)
+    {
+        return weak(config);
+    }
+
+    let x_vector = subtract(right, left);
+    let y_vector = subtract(down, up);
+    let (x_axis, x_score) = dominant_axis(x_vector);
+    let (y_axis, y_score) = dominant_axis(y_vector);
+
+    if x_axis == y_axis || x_score < MIN_PROMPT_MAGNITUDE || y_score < MIN_PROMPT_MAGNITUDE {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            x_axis,
+            y_axis,
+            "movement directions are ambiguous; retake the prompts".into(),
+        );
+    }
+
+    config.gyro_x_axis = x_axis;
+    config.gyro_y_axis = y_axis;
+    config.gyro_invert_x = component(x_vector, x_axis) < 0.0;
+    config.gyro_invert_y = component(y_vector, y_axis) < 0.0;
+
+    let x_mag = component(x_vector, x_axis).abs().max(1.0);
+    let y_mag = component(y_vector, y_axis).abs().max(1.0);
+    let target = ((x_mag + y_mag) * 0.5).max(1.0);
+    config.gyro_gain_x = (target / x_mag).clamp(0.25, 4.0);
+    config.gyro_gain_y = (target / y_mag).clamp(0.25, 4.0);
+
+    config.gyro_skew_y_from_x = leakage(x_vector, y_axis, x_axis).clamp(-0.75, 0.75);
+    config.gyro_skew_x_from_y = leakage(y_vector, x_axis, y_axis).clamp(-0.75, 0.75);
+
+    let explanation = format!(
+        "cursor X uses gyro {}, cursor Y uses gyro {}; apply only if this matches the live cursor feel",
+        x_axis.as_str(),
+        y_axis.as_str()
+    );
+    recommendation(config, MappingQuality::Good, x_axis, y_axis, explanation)
+}
+
+fn average_for(samples: &[MappingSample], prompt: MappingPrompt) -> Option<[f32; 3]> {
+    let mut total = [0.0; 3];
+    let mut count = 0.0;
+    for sample in samples.iter().filter(|sample| sample.prompt == prompt) {
+        total[0] += sample.gyro[0];
+        total[1] += sample.gyro[1];
+        total[2] += sample.gyro[2];
+        count += 1.0;
+    }
+    if count == 0.0 {
+        None
+    } else {
+        Some([total[0] / count, total[1] / count, total[2] / count])
+    }
+}
+
+fn weak(config: ImuConfig) -> MappingRecommendation {
+    recommendation(
+        config,
+        MappingQuality::WeakMovement,
+        GyroAxis::Y,
+        GyroAxis::Z,
+        "movement too weak; try a larger wrist motion".into(),
+    )
+}
+
+fn recommendation(
+    config: ImuConfig,
+    quality: MappingQuality,
+    dominant_x_axis: GyroAxis,
+    dominant_y_axis: GyroAxis,
+    explanation: String,
+) -> MappingRecommendation {
+    MappingRecommendation {
+        config,
+        quality,
+        explanation,
+        dominant_x_axis,
+        dominant_y_axis,
+    }
+}
+
+fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn magnitude(v: [f32; 3]) -> f32 {
+    (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
+}
+
+fn dominant_axis(v: [f32; 3]) -> (GyroAxis, f32) {
+    let candidates = [
+        (GyroAxis::X, v[0].abs()),
+        (GyroAxis::Y, v[1].abs()),
+        (GyroAxis::Z, v[2].abs()),
+    ];
+    candidates
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((GyroAxis::Y, 0.0))
+}
+
+fn component(v: [f32; 3], axis: GyroAxis) -> f32 {
+    v[axis.index()]
+}
+
+fn leakage(vector: [f32; 3], leaked_axis: GyroAxis, intended_axis: GyroAxis) -> f32 {
+    let intended = component(vector, intended_axis);
+    if intended.abs() < 1.0 {
+        0.0
+    } else {
+        -component(vector, leaked_axis) / intended
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_config() -> ImuConfig {
+        ImuConfig {
+            pointing_mode: PointingMode::Gyro,
+            gyro_x_axis: GyroAxis::Y,
+            gyro_y_axis: GyroAxis::Z,
+            gyro_invert_x: false,
+            gyro_invert_y: false,
+            gyro_gain_x: 1.0,
+            gyro_gain_y: 1.0,
+            gyro_skew_x_from_y: 0.0,
+            gyro_skew_y_from_x: 0.0,
+            deadzone_deg_s: 25.0,
+            sensitivity: 0.18,
+            curve_exponent: 1.4,
+            ema_alpha: 0.3,
+            one_euro_min_cutoff: 0.4,
+            one_euro_beta: 0.10,
+            max_delta: 80,
+        }
+    }
+
+    #[test]
+    fn recommends_axes_and_signs_from_cardinal_samples() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 4.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -3.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 2.0, -35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, -1.0, 37.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.2, 0.1, 0.3],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::Good);
+        assert_eq!(rec.config.gyro_x_axis, GyroAxis::Y);
+        assert_eq!(rec.config.gyro_y_axis, GyroAxis::Z);
+        assert!(!rec.config.gyro_invert_x);
+        assert!(!rec.config.gyro_invert_y);
+        assert!(rec.explanation.contains("gyro y"));
+    }
+
+    #[test]
+    fn rejects_weak_movements() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 1.0, 0.5],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -1.0, -0.5],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.5, -1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, -0.5, 1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::WeakMovement);
+    }
+
+    #[test]
+    fn rejects_high_stillness_drift() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 4.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -3.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 2.0, -35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, -1.0, 37.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 18.0, 0.0],
+                at_rest: false,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::HighStillnessDrift);
+    }
+}
