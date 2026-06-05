@@ -36,9 +36,23 @@ pub struct MappingRecommendation {
 const MIN_PROMPT_MAGNITUDE: f32 = 8.0;
 const MAX_STILLNESS_MAGNITUDE: f32 = 8.0;
 const MIN_REPEAT_COSINE_SIMILARITY: f32 = 0.80;
+const MAX_SKEW_RATIO: f32 = 0.75;
 
 pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> MappingRecommendation {
     let mut config = base.clone();
+
+    if samples
+        .iter()
+        .any(|sample| sample.gyro.iter().any(|value| !value.is_finite()))
+    {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "gyro samples contain invalid values; retake the prompts".into(),
+        );
+    }
 
     let stillness = max_magnitude_for(samples, MappingPrompt::HoldStill).unwrap_or(0.0);
     if stillness > MAX_STILLNESS_MAGNITUDE {
@@ -133,8 +147,19 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
     let y_intended = signed_component(y_vector, y_axis, config.gyro_invert_y) * config.gyro_gain_y;
     let y_leaked_x = signed_component(y_vector, x_axis, config.gyro_invert_x) * config.gyro_gain_x;
 
-    config.gyro_skew_y_from_x = safe_ratio(-x_leaked_y, x_intended).clamp(-0.75, 0.75);
-    config.gyro_skew_x_from_y = safe_ratio(-y_leaked_x, y_intended).clamp(-0.75, 0.75);
+    let skew_y_from_x = safe_ratio(-x_leaked_y, x_intended);
+    let skew_x_from_y = safe_ratio(-y_leaked_x, y_intended);
+    if skew_y_from_x.abs() > MAX_SKEW_RATIO || skew_x_from_y.abs() > MAX_SKEW_RATIO {
+        return recommendation(
+            base.clone(),
+            MappingQuality::AmbiguousDirection,
+            x_axis,
+            y_axis,
+            "movement was too diagonal; retake the prompts".into(),
+        );
+    }
+    config.gyro_skew_y_from_x = skew_y_from_x;
+    config.gyro_skew_x_from_y = skew_x_from_y;
 
     let explanation = format!(
         "cursor X uses gyro {}, cursor Y uses gyro {}; apply only if this matches the live cursor feel",
@@ -492,6 +517,80 @@ mod tests {
         let rec = recommend_mapping(&samples, &base_config());
 
         assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
+    fn rejects_diagonal_leakage_that_exceeds_skew_range() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 40.0, 35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
+    fn rejects_non_finite_gyro_samples() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, f32::NAN, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+        assert!(rec.config.gyro_gain_x.is_finite());
+        assert!(rec.config.gyro_gain_y.is_finite());
+        assert!(rec.config.gyro_skew_x_from_y.is_finite());
+        assert!(rec.config.gyro_skew_y_from_x.is_finite());
     }
 
     #[test]
