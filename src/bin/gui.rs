@@ -282,12 +282,24 @@ impl MappingLabState {
         self.recommendation = None;
     }
 
+    fn has_samples_for_all_prompts(&self) -> bool {
+        MAPPING_PROMPTS
+            .iter()
+            .all(|prompt| self.samples.iter().any(|sample| sample.prompt == *prompt))
+    }
+
+    fn can_finish(&self) -> bool {
+        self.has_samples_for_all_prompts() && self.recommendation.is_some()
+    }
+
     fn advance_prompt(&mut self, base: &ImuConfig) {
         if self.prompt_index + 1 < MAPPING_PROMPTS.len() {
             self.prompt_index += 1;
             self.recommendation = None;
-        } else {
+        } else if self.has_samples_for_all_prompts() {
             self.recommendation = Some(recommend_mapping(&self.samples, base));
+        } else {
+            self.recommendation = None;
         }
     }
 }
@@ -620,7 +632,7 @@ impl App {
             Message::SaveConfig => {
                 if matches!(
                     self.calibration.as_ref(),
-                    Some(CalibrationStage::MappingLab { lab }) if lab.recommendation.is_none()
+                    Some(CalibrationStage::MappingLab { lab }) if !lab.can_finish()
                 ) {
                     Task::none()
                 } else {
@@ -712,7 +724,7 @@ impl App {
                     Some(CalibrationStage::Engage { .. }) => Some(CalibrationStage::MappingLab {
                         lab: MappingLabState::new(),
                     }),
-                    Some(CalibrationStage::MappingLab { lab }) if lab.recommendation.is_none() => {
+                    Some(CalibrationStage::MappingLab { lab }) if !lab.can_finish() => {
                         Some(CalibrationStage::MappingLab { lab })
                     }
                     Some(CalibrationStage::MappingLab { .. }) => {
@@ -1446,6 +1458,36 @@ mod tests {
         }
     }
 
+    fn complete_mapping_samples() -> Vec<MappingSample> {
+        vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 10.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -10.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -10.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 10.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ]
+    }
+
     #[test]
     fn calibration_motion_stage_uses_directed_mapping_prompts() {
         let source = include_str!("gui.rs");
@@ -1540,6 +1582,54 @@ mod tests {
             app.calibration,
             Some(CalibrationStage::MappingLab { .. })
         ));
+    }
+
+    #[test]
+    fn advancing_through_mapping_prompts_without_samples_does_not_recommend() {
+        let mut lab = MappingLabState::new();
+
+        for _ in 0..MAPPING_PROMPTS.len() {
+            lab.advance_prompt(&ImuConfig::default());
+        }
+
+        assert!(lab.recommendation.is_none());
+    }
+
+    #[test]
+    fn incomplete_mapping_lab_cannot_finish_with_seeded_recommendation() {
+        let (mut app, _) = App::new();
+        let (tx, _rx) = mpsc::channel(1);
+        app.cmd_tx = Some(tx);
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: MAPPING_PROMPTS.len() - 1,
+                samples: Vec::new(),
+                recommendation: Some(test_recommendation()),
+            },
+        });
+
+        let save_task = app.update(Message::SaveConfig);
+        let continue_task = app.update(Message::AdvanceCalibration);
+
+        assert_eq!(save_task.units(), 0);
+        assert_eq!(continue_task.units(), 0);
+        assert!(matches!(
+            app.calibration,
+            Some(CalibrationStage::MappingLab { .. })
+        ));
+    }
+
+    #[test]
+    fn complete_mapping_lab_samples_allow_recommendation_generation() {
+        let mut lab = MappingLabState {
+            prompt_index: MAPPING_PROMPTS.len() - 1,
+            samples: complete_mapping_samples(),
+            recommendation: None,
+        };
+
+        lab.advance_prompt(&ImuConfig::default());
+
+        assert!(lab.recommendation.is_some());
     }
 
     #[test]
