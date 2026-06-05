@@ -617,7 +617,16 @@ impl App {
             }
 
             Message::Recenter => self.send(Command::Recenter),
-            Message::SaveConfig => self.send(Command::SaveConfig { path: None }),
+            Message::SaveConfig => {
+                if matches!(
+                    self.calibration.as_ref(),
+                    Some(CalibrationStage::MappingLab { lab }) if lab.recommendation.is_none()
+                ) {
+                    Task::none()
+                } else {
+                    self.send(Command::SaveConfig { path: None })
+                }
+            }
             Message::VibrateShort => self.send(Command::Vibrate {
                 strength: "short".into(),
             }),
@@ -1507,6 +1516,26 @@ mod tests {
 
         let _ = app.update(Message::AdvanceCalibration);
 
+        assert!(matches!(
+            app.calibration,
+            Some(CalibrationStage::MappingLab { .. })
+        ));
+    }
+
+    #[test]
+    fn save_config_is_blocked_for_incomplete_mapping_lab() {
+        let (mut app, _) = App::new();
+        let (tx, _rx) = mpsc::channel(1);
+        app.cmd_tx = Some(tx);
+        app.status = "unchanged".into();
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState::new(),
+        });
+
+        let task = app.update(Message::SaveConfig);
+
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.status, "unchanged");
         assert!(matches!(
             app.calibration,
             Some(CalibrationStage::MappingLab { .. })
