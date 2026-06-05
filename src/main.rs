@@ -56,7 +56,9 @@ use gestures::{Action, ButtonState, GestureProcessor};
 use imu::{ArmOrientation, ImuProcessor};
 use ipc::{Command, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry};
 use output::{PointerOutput, PointerOutputDevice};
-use spatial::{DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry};
+use spatial::{
+    DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,6 +100,7 @@ enum ControlMsg {
     SetMode(OperatingMode),
     SetImuConfig(config::ImuConfig),
     SetGestureConfig(config::GestureConfig),
+    SetSourceTarget(DeviceKind, SourceTarget),
     Recenter,
     SaveConfig(Option<PathBuf>),
     Vibrate(protocol::VibrationKind),
@@ -109,6 +112,9 @@ enum ControlMsg {
 struct SharedState {
     mode: OperatingMode,
     myo_enabled: bool,
+    myo_state: DeviceState,
+    myo_message: String,
+    leap_enabled: bool,
     last_status: StatusTelemetry,
     /// Last battery level we heard from the band (None = never read).
     last_battery: Option<u8>,
@@ -122,27 +128,22 @@ fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
     let mut devices = Vec::new();
     devices.push(DeviceStatus {
         kind: DeviceKind::Myo,
-        state: if !snap.myo_enabled {
-            DeviceState::Disabled
-        } else if snap.last_status.connected {
-            DeviceState::Connected
-        } else {
-            DeviceState::Disconnected
-        },
+        state: snap.myo_state,
         label: snap
             .last_status
             .address
             .clone()
             .unwrap_or_else(|| "Myo armband".into()),
-        message: if !snap.myo_enabled {
-            "disabled".into()
-        } else if snap.last_status.connected {
-            "connected".into()
-        } else {
-            "disconnected".into()
-        },
+        message: snap.myo_message.clone(),
         battery: snap.last_battery,
-        quality: None,
+        quality: if matches!(
+            snap.myo_state,
+            DeviceState::Connected | DeviceState::Streaming
+        ) {
+            Some(1.0)
+        } else {
+            None
+        },
     });
     devices.push(DeviceStatus {
         kind: DeviceKind::Leap,
@@ -150,12 +151,26 @@ fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
         label: "Leap Motion Controller".into(),
         message: snap.leap_message.clone(),
         battery: None,
-        quality: snap.last_leap_primitives.as_ref().map(|p| p.confidence),
+        quality: if snap.leap_enabled {
+            snap.last_leap_primitives.as_ref().map(|p| p.confidence)
+        } else {
+            None
+        },
     });
     spatial::DaemonStatus {
         mode: snap.mode.as_str().into(),
         devices,
         warnings: Vec::new(),
+    }
+}
+
+fn choose_save_path(
+    resolved_config_path: Option<PathBuf>,
+    default_path: Option<PathBuf>,
+) -> PathBuf {
+    match resolved_config_path {
+        Some(path) if !path.starts_with("/nix/store") => path,
+        _ => default_path.unwrap_or_else(|| PathBuf::from("config.toml")),
     }
 }
 
@@ -227,6 +242,17 @@ async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(SharedState {
         mode: cfg.initial_mode,
         myo_enabled,
+        myo_state: if myo_enabled {
+            DeviceState::Hunting
+        } else {
+            DeviceState::Disabled
+        },
+        myo_message: if myo_enabled {
+            "hunting".into()
+        } else {
+            "disabled".into()
+        },
+        leap_enabled,
         last_status: StatusTelemetry {
             connected: false,
             address: None,
@@ -468,6 +494,8 @@ async fn handle_ble_event(
             };
             let daemon_status = {
                 let mut guard = state.lock().await;
+                guard.myo_state = DeviceState::Connected;
+                guard.myo_message = "connected".into();
                 guard.last_status = status.clone();
                 daemon_status_from_state(&guard)
             };
@@ -486,6 +514,12 @@ async fn handle_ble_event(
             };
             let daemon_status = {
                 let mut guard = state.lock().await;
+                guard.myo_state = if guard.myo_enabled {
+                    DeviceState::Disconnected
+                } else {
+                    DeviceState::Disabled
+                };
+                guard.myo_message = guard.myo_state.as_str().into();
                 guard.last_status = status.clone();
                 daemon_status_from_state(&guard)
             };
@@ -718,15 +752,57 @@ async fn handle_control(
             live_config.lock().await.gestures = c;
             info!("Gesture config updated live");
         }
+        ControlMsg::SetSourceTarget(source, target) => {
+            let enabled = target.enabled();
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                match source {
+                    DeviceKind::Myo => {
+                        guard.myo_enabled = enabled;
+                        guard.myo_state = if enabled {
+                            DeviceState::Hunting
+                        } else {
+                            DeviceState::Disabled
+                        };
+                        guard.myo_message = guard.myo_state.as_str().into();
+                        if !enabled {
+                            guard.last_status = StatusTelemetry {
+                                connected: false,
+                                address: None,
+                                message: "disabled".into(),
+                            };
+                        }
+                    }
+                    DeviceKind::Leap => {
+                        guard.leap_enabled = enabled;
+                        guard.leap_state = if enabled {
+                            DeviceState::Hunting
+                        } else {
+                            DeviceState::Disabled
+                        };
+                        guard.leap_message = guard.leap_state.as_str().into();
+                        if !enabled {
+                            guard.last_leap_primitives = None;
+                        }
+                    }
+                }
+                daemon_status_from_state(&guard)
+            };
+            info!(
+                source = source.as_str(),
+                target = target.as_str(),
+                "Source target updated"
+            );
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
+        }
         ControlMsg::Recenter => {
             imu_proc.lock().await.recenter();
             info!("Recenter triggered via IPC");
         }
         ControlMsg::SaveConfig(path) => {
-            let target = path
-                .or_else(|| saved_config_path.clone())
-                .or_else(config::default_config_path)
-                .unwrap_or_else(|| PathBuf::from("config.toml"));
+            let target = path.unwrap_or_else(|| {
+                choose_save_path(saved_config_path.clone(), config::default_config_path())
+            });
             let cfg = live_config.lock().await.clone();
             match cfg.save(&target) {
                 Ok(()) => info!("Saved config to {}", target.display()),
@@ -837,6 +913,7 @@ async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg
         Command::SetMode(m) => ControlMsg::SetMode(m),
         Command::SetImuConfig(c) => ControlMsg::SetImuConfig(c),
         Command::SetGestureConfig(c) => ControlMsg::SetGestureConfig(c),
+        Command::SetSourceTarget { source, target } => ControlMsg::SetSourceTarget(source, target),
         Command::Recenter => ControlMsg::Recenter,
         Command::SaveConfig { path } => ControlMsg::SaveConfig(path),
         Command::Vibrate { strength } => {
@@ -863,6 +940,9 @@ mod tests {
         SharedState {
             mode: OperatingMode::Disabled,
             myo_enabled: true,
+            myo_state: DeviceState::Disconnected,
+            myo_message: "disconnected".into(),
+            leap_enabled: true,
             last_status: StatusTelemetry {
                 connected: false,
                 address: None,
@@ -922,6 +1002,9 @@ mod tests {
         let snap = SharedState {
             mode: OperatingMode::Disabled,
             myo_enabled: true,
+            myo_state: DeviceState::Disconnected,
+            myo_message: "disconnected".into(),
+            leap_enabled: true,
             last_status: StatusTelemetry {
                 connected: false,
                 address: None,
@@ -967,6 +1050,8 @@ mod tests {
             address: Some("AA:BB:CC:DD:EE:FF".into()),
             message: "connected".into(),
         };
+        state.myo_state = DeviceState::Connected;
+        state.myo_message = "connected".into();
         state.last_battery = Some(72);
 
         let status = daemon_status_from_state(&state);
@@ -977,5 +1062,43 @@ mod tests {
         assert_eq!(myo.label, "AA:BB:CC:DD:EE:FF");
         assert_eq!(myo.message, "connected");
         assert_eq!(myo.battery, Some(72));
+    }
+
+    #[test]
+    fn daemon_status_reports_disabled_source_without_stale_connection() {
+        let snap = SharedState {
+            mode: OperatingMode::Disabled,
+            myo_enabled: false,
+            myo_state: DeviceState::Disabled,
+            myo_message: "disabled".into(),
+            leap_enabled: false,
+            last_status: StatusTelemetry {
+                connected: true,
+                address: Some("C3:F0:AD:C4:A7:7E".into()),
+                message: "stale".into(),
+            },
+            last_battery: None,
+            leap_state: DeviceState::Disabled,
+            leap_message: "disabled".into(),
+            last_raw_telemetry: None,
+            last_leap_primitives: None,
+        };
+
+        let status = daemon_status_from_state(&snap);
+        let myo = myo_status_from_status(&status).expect("Myo device should be present");
+
+        assert_eq!(myo.state, DeviceState::Disabled);
+        assert_eq!(myo.message, "disabled");
+    }
+
+    #[test]
+    fn immutable_config_path_falls_back_to_default_save_path() {
+        let store_path = PathBuf::from("/nix/store/example-handrail-ruin.toml");
+        let default_path = PathBuf::from("/home/jean/.config/handrail/config.toml");
+
+        assert_eq!(
+            choose_save_path(Some(store_path), Some(default_path.clone())),
+            default_path
+        );
     }
 }
