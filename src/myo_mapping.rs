@@ -39,10 +39,9 @@ const MIN_REPEAT_COSINE_SIMILARITY: f32 = 0.80;
 
 pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> MappingRecommendation {
     let mut config = base.clone();
-    config.pointing_mode = PointingMode::Gyro;
 
-    let stillness = average_for(samples, MappingPrompt::HoldStill).unwrap_or([0.0; 3]);
-    if magnitude(stillness) > MAX_STILLNESS_MAGNITUDE {
+    let stillness = max_magnitude_for(samples, MappingPrompt::HoldStill).unwrap_or(0.0);
+    if stillness > MAX_STILLNESS_MAGNITUDE {
         return recommendation(
             config,
             MappingQuality::HighStillnessDrift,
@@ -101,6 +100,23 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
+    let right_x = component(right, x_axis);
+    let left_x = component(left, x_axis);
+    let down_y = component(down, y_axis);
+    let up_y = component(up, y_axis);
+    if opposing_prompt_pair_is_ambiguous(right_x, left_x)
+        || opposing_prompt_pair_is_ambiguous(down_y, up_y)
+    {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            x_axis,
+            y_axis,
+            "opposing movement prompts are ambiguous; retake the prompts".into(),
+        );
+    }
+
+    config.pointing_mode = PointingMode::Gyro;
     config.gyro_x_axis = x_axis;
     config.gyro_y_axis = y_axis;
     config.gyro_invert_x = component(x_vector, x_axis) < 0.0;
@@ -142,6 +158,18 @@ fn average_for(samples: &[MappingSample], prompt: MappingPrompt) -> Option<[f32;
     } else {
         Some([total[0] / count, total[1] / count, total[2] / count])
     }
+}
+
+fn max_magnitude_for(samples: &[MappingSample], prompt: MappingPrompt) -> Option<f32> {
+    samples
+        .iter()
+        .filter(|sample| sample.prompt == prompt)
+        .map(|sample| magnitude(sample.gyro))
+        .max_by(|a, b| a.total_cmp(b))
+}
+
+fn opposing_prompt_pair_is_ambiguous(a: f32, b: f32) -> bool {
+    a.abs() < MIN_PROMPT_MAGNITUDE || b.abs() < MIN_PROMPT_MAGNITUDE || a.signum() == b.signum()
 }
 
 fn has_inconsistent_repeated_prompts(samples: &[MappingSample]) -> bool {
@@ -432,6 +460,41 @@ mod tests {
     }
 
     #[test]
+    fn rejects_opposing_prompts_that_point_same_direction() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, 20.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
     fn rejects_inconsistent_repeated_prompt_samples() {
         let samples = vec![
             MappingSample {
@@ -509,6 +572,84 @@ mod tests {
         let rec = recommend_mapping(&samples, &base_config());
 
         assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
+    fn rejects_hold_still_drift_that_cancels_in_average() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 20.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, -20.0, 0.0],
+                at_rest: false,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::HighStillnessDrift);
+    }
+
+    #[test]
+    fn failed_recommendation_preserves_base_pointing_mode() {
+        let mut base = base_config();
+        base.pointing_mode = PointingMode::Quaternion;
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 1.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -1.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 1.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base);
+
+        assert_eq!(rec.quality, MappingQuality::WeakMovement);
+        assert_eq!(rec.config.pointing_mode, PointingMode::Quaternion);
     }
 
     #[test]
