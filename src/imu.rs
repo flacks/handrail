@@ -202,15 +202,25 @@ impl ImuProcessor {
         }
 
         let mag = (corrected[0].powi(2) + corrected[1].powi(2) + corrected[2].powi(2)).sqrt();
+        let rest_mag = match self.cfg.pointing_mode {
+            PointingMode::Gyro => {
+                let (raw_x, raw_y) = self.gyro_axes(gyroscope);
+                let (sx, sy) = self.arm.axis_signs();
+                let (mapped_x, mapped_y) =
+                    apply_mapping_transform(raw_x * sx, raw_y * sy, &self.cfg);
+                mag.max((mapped_x.powi(2) + mapped_y.powi(2)).sqrt())
+            }
+            PointingMode::Quaternion => mag,
+        };
 
         // Rest detection with hysteresis. Once the band is at rest, only a
         // sustained motion >EXIT threshold pulls us out — without this the
         // gate flapped at the boundary and the user saw stutter.
         let was_at_rest = self.at_rest;
         self.at_rest = if was_at_rest {
-            mag < REST_EXIT_THRESHOLD
+            rest_mag < REST_EXIT_THRESHOLD
         } else {
-            mag < REST_ENTER_THRESHOLD
+            rest_mag < REST_ENTER_THRESHOLD
         };
 
         // Continuous bias tracking. Aggressive (BIAS_ALPHA_REST) when at
@@ -255,11 +265,16 @@ impl ImuProcessor {
         let raw_x = raw_x * sx;
         let raw_y = raw_y * sy;
 
+        let (mapped_x, mapped_y) = match self.cfg.pointing_mode {
+            PointingMode::Gyro => apply_mapping_transform(raw_x, raw_y, &self.cfg),
+            PointingMode::Quaternion => (raw_x, raw_y),
+        };
+
         // Deadzone in the same units as the input. Quaternion mode is in
         // deg-equivalent units (we converted yaw/pitch deltas back to a
         // "synthetic deg/s" scale) so the same deadzone config works.
-        let dz_x = apply_deadzone(raw_x, self.cfg.deadzone_deg_s);
-        let dz_y = apply_deadzone(raw_y, self.cfg.deadzone_deg_s);
+        let dz_x = apply_deadzone(mapped_x, self.cfg.deadzone_deg_s);
+        let dz_y = apply_deadzone(mapped_y, self.cfg.deadzone_deg_s);
 
         // Power-law curve (precision at low speeds, range at high speeds).
         let curved_x = apply_curve(dz_x, self.cfg.curve_exponent);
@@ -402,6 +417,15 @@ fn apply_deadzone(value: f32, deadzone: f32) -> f32 {
     }
 }
 
+fn apply_mapping_transform(x: f32, y: f32, cfg: &ImuConfig) -> (f32, f32) {
+    let gained_x = x * cfg.gyro_gain_x;
+    let gained_y = y * cfg.gyro_gain_y;
+    (
+        gained_x + y * cfg.gyro_skew_x_from_y,
+        gained_y + x * cfg.gyro_skew_y_from_x,
+    )
+}
+
 fn apply_curve(value: f32, exponent: f32) -> f32 {
     if value == 0.0 {
         return 0.0;
@@ -460,6 +484,40 @@ mod tests {
 
     fn identity_quat() -> [f32; 4] {
         [1.0, 0.0, 0.0, 0.0]
+    }
+
+    #[test]
+    fn mapping_transform_applies_gain_and_skew() {
+        let mut cfg = test_cfg();
+        cfg.gyro_gain_x = 2.0;
+        cfg.gyro_gain_y = 0.5;
+        cfg.gyro_skew_x_from_y = -0.25;
+        cfg.gyro_skew_y_from_x = 0.10;
+
+        let (x, y) = apply_mapping_transform(10.0, 20.0, &cfg);
+
+        assert!((x - 15.0).abs() < 1e-5);
+        assert!((y - 11.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gyro_pipeline_applies_mapping_transform_before_deadzone() {
+        let mut cfg = test_cfg();
+        cfg.deadzone_deg_s = 8.0;
+        cfg.sensitivity = 8.0;
+        cfg.curve_exponent = 1.0;
+        cfg.one_euro_min_cutoff = 30.0;
+        cfg.one_euro_beta = 0.0;
+        cfg.gyro_skew_y_from_x = 1.0;
+
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+        let (_dx, dy) = p.process(identity_quat(), [0.0, 20.0, 0.0]);
+
+        assert!(
+            dy > 0,
+            "skewed Y should survive deadzone when transform runs first, got {dy}"
+        );
     }
 
     #[test]
