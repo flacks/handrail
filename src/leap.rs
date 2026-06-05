@@ -22,6 +22,47 @@ pub struct LeapFrame {
     pub bytes: Vec<u8>,
 }
 
+pub struct LeapCapture {
+    config: LeapConfig,
+    frame: u64,
+}
+
+impl LeapCapture {
+    pub fn open(config: LeapConfig) -> Result<Self> {
+        Ok(Self { config, frame: 0 })
+    }
+
+    pub fn next_frame(&mut self) -> Result<LeapFrame> {
+        self.frame = self.frame.saturating_add(1);
+        capture_once(&self.config)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LeapRetryBackoff {
+    failures: u8,
+}
+
+impl Default for LeapRetryBackoff {
+    fn default() -> Self {
+        Self { failures: 0 }
+    }
+}
+
+impl LeapRetryBackoff {
+    pub fn record_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1).min(4);
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+    }
+
+    pub fn next_delay_ms(&self) -> u64 {
+        250_u64.saturating_mul(1_u64 << self.failures.min(3))
+    }
+}
+
 const LEAP_VENDOR_ID: &str = "f182";
 const LEAP_PRODUCT_ID: &str = "0003";
 const MAX_PREVIEW_WIDTH: u32 = 320;
@@ -437,6 +478,19 @@ mod tests {
     fn valid_payload_bytes_clamps_bytesused_to_buffer_length() {
         assert_eq!(valid_payload_bytes(&[1, 2, 3, 4], 2), vec![1, 2]);
         assert_eq!(valid_payload_bytes(&[1, 2, 3, 4], 9), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn leap_retry_delay_backs_off_after_failures() {
+        let mut backoff = LeapRetryBackoff::default();
+
+        assert_eq!(backoff.next_delay_ms(), 250);
+        backoff.record_failure();
+        assert_eq!(backoff.next_delay_ms(), 500);
+        backoff.record_failure();
+        assert_eq!(backoff.next_delay_ms(), 1000);
+        backoff.record_success();
+        assert_eq!(backoff.next_delay_ms(), 250);
     }
 
     #[test]

@@ -60,7 +60,10 @@ use spatial::{
     DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -129,6 +132,11 @@ struct MyoTaskHandle {
     command_tx: mpsc::Sender<BleCommand>,
 }
 
+struct LeapTaskHandle {
+    cancel: Arc<AtomicBool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
 fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
     let mut devices = Vec::new();
     devices.push(DeviceStatus {
@@ -190,6 +198,197 @@ fn spawn_myo_task(
         }
     });
     MyoTaskHandle { join, command_tx }
+}
+
+fn spawn_leap_task(
+    leap_device_path: Option<String>,
+    leap_width: u32,
+    leap_height: u32,
+    telemetry_tx: broadcast::Sender<Telemetry>,
+    state: Arc<Mutex<SharedState>>,
+) -> LeapTaskHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task_cancel = cancel.clone();
+    let join = tokio::task::spawn_blocking(move || {
+        run_leap_capture_loop(
+            leap_device_path,
+            leap_width,
+            leap_height,
+            telemetry_tx,
+            state,
+            task_cancel,
+        );
+    });
+    LeapTaskHandle { cancel, join }
+}
+
+fn run_leap_capture_loop(
+    leap_device_path: Option<String>,
+    leap_width: u32,
+    leap_height: u32,
+    telemetry_tx: broadcast::Sender<Telemetry>,
+    state: Arc<Mutex<SharedState>>,
+    cancel: Arc<AtomicBool>,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let leap_cfg = match leap::resolve_device_path(leap_device_path.as_deref()) {
+        Ok(device_path) => {
+            let device_path = device_path.to_string_lossy().into_owned();
+            info!(device_path = %device_path, "Leap V4L2 device resolved");
+            leap::LeapConfig {
+                device_path,
+                width: leap_width,
+                height: leap_height,
+            }
+        }
+        Err(e) => {
+            error!(error = %e, "Leap discovery failed");
+            let label = format!("{e:#}");
+            let raw = RawTelemetry::Myo {
+                label: label.clone(),
+            };
+            let status = {
+                let mut guard = state.blocking_lock();
+                guard.leap_state = DeviceState::Error;
+                guard.leap_message = label;
+                guard.last_raw_telemetry = Some(raw.clone());
+                guard.last_leap_primitives = None;
+                daemon_status_from_state(&guard)
+            };
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
+            let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+            return;
+        }
+    };
+
+    let mut capture = match leap::LeapCapture::open(leap_cfg.clone()) {
+        Ok(capture) => capture,
+        Err(e) => {
+            error!(error = %e, device_path = %leap_cfg.device_path, "Leap capture open failed");
+            return;
+        }
+    };
+    let mut backoff = leap::LeapRetryBackoff::default();
+    let mut first_failure = true;
+    let mut last_failure_delay_ms = 0;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        match capture.next_frame() {
+            Ok(frame) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                backoff.record_success();
+                first_failure = true;
+                last_failure_delay_ms = 0;
+                let t = leap::frame_telemetry(frame.frame, frame.width, frame.height, &frame.bytes);
+                let primitives = leap_tracker::detect_primitives(
+                    frame.frame,
+                    frame.width,
+                    frame.height,
+                    &frame.bytes,
+                );
+                let preview = leap::stereo_preview(
+                    frame.frame,
+                    frame.width,
+                    frame.height,
+                    &frame.bytes,
+                    160,
+                    120,
+                    primitives.threshold,
+                );
+                let raw_frame = RawTelemetry::LeapFrame(t.clone());
+                let raw_primitives = RawTelemetry::LeapPrimitives(primitives.clone());
+                let raw_preview = RawTelemetry::LeapPreview(preview);
+                let status = {
+                    let mut guard = state.blocking_lock();
+                    guard.leap_state = DeviceState::Streaming;
+                    guard.leap_message = if primitives.presence {
+                        format!(
+                            "hand present {:.0}% at ({:.2}, {:.2})",
+                            primitives.confidence * 100.0,
+                            primitives.centroid_x,
+                            primitives.centroid_y,
+                        )
+                    } else {
+                        format!("captured frame {} from {}", t.frame, leap_cfg.device_path)
+                    };
+                    guard.last_raw_telemetry = Some(raw_primitives.clone());
+                    guard.last_leap_primitives = Some(primitives.clone());
+                    daemon_status_from_state(&guard)
+                };
+                let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_frame));
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_primitives));
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_preview));
+                let _ = telemetry_tx.send(Telemetry::Interaction(spatial::leap_presence_event(
+                    &primitives,
+                )));
+                sleep_with_cancel(&cancel, Duration::from_millis(250));
+            }
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let delay_ms = backoff.next_delay_ms();
+                if first_failure {
+                    error!(
+                        error = %e,
+                        device_path = %leap_cfg.device_path,
+                        retry_delay_ms = delay_ms,
+                        "Leap capture failed"
+                    );
+                    first_failure = false;
+                } else if delay_ms != last_failure_delay_ms {
+                    warn!(
+                        error = %e,
+                        device_path = %leap_cfg.device_path,
+                        retry_delay_ms = delay_ms,
+                        "Leap capture still failing"
+                    );
+                }
+                last_failure_delay_ms = delay_ms;
+                let label = format!("leap capture failed: {e:#}");
+                let raw = RawTelemetry::Myo {
+                    label: label.clone(),
+                };
+                let status = {
+                    let mut guard = state.blocking_lock();
+                    guard.leap_state = DeviceState::Error;
+                    guard.leap_message = label;
+                    guard.last_raw_telemetry = Some(raw.clone());
+                    guard.last_leap_primitives = None;
+                    daemon_status_from_state(&guard)
+                };
+                let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
+                backoff.record_failure();
+                sleep_with_cancel(&cancel, Duration::from_millis(delay_ms));
+            }
+        }
+    }
+
+    info!("Leap capture task stopped");
+}
+
+fn sleep_with_cancel(cancel: &AtomicBool, duration: Duration) {
+    let mut slept = Duration::ZERO;
+    let step = Duration::from_millis(50);
+    while slept < duration && !cancel.load(Ordering::Relaxed) {
+        let chunk = duration.saturating_sub(slept).min(step);
+        if chunk.is_zero() {
+            break;
+        }
+        std::thread::sleep(chunk);
+        slept += chunk;
+    }
 }
 
 #[tokio::main]
@@ -298,6 +497,9 @@ async fn main() -> Result<()> {
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(64);
     let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
+    let leap_device_path = cfg.sources.leap.device_path.clone();
+    let leap_width = cfg.sources.leap.width;
+    let leap_height = cfg.sources.leap.height;
 
     let mut myo_task = if myo_enabled {
         Some(spawn_myo_task(
@@ -309,122 +511,18 @@ async fn main() -> Result<()> {
         None
     };
 
-    if cfg.sources.leap.enabled {
-        let telemetry_tx = telemetry_tx.clone();
-        let state = state.clone();
-        let leap_device_path = cfg.sources.leap.device_path.clone();
-        let leap_width = cfg.sources.leap.width;
-        let leap_height = cfg.sources.leap.height;
-        tokio::task::spawn_blocking(move || {
-            let leap_cfg = match leap::resolve_device_path(leap_device_path.as_deref()) {
-                Ok(device_path) => {
-                    let device_path = device_path.to_string_lossy().into_owned();
-                    info!(device_path = %device_path, "Leap V4L2 device resolved");
-                    leap::LeapConfig {
-                        device_path,
-                        width: leap_width,
-                        height: leap_height,
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "Leap discovery failed");
-                    let label = format!("{e:#}");
-                    let raw = RawTelemetry::Myo {
-                        label: label.clone(),
-                    };
-                    let status = {
-                        let mut guard = state.blocking_lock();
-                        guard.leap_state = DeviceState::Error;
-                        guard.leap_message = label;
-                        guard.last_raw_telemetry = Some(raw.clone());
-                        guard.last_leap_primitives = None;
-                        daemon_status_from_state(&guard)
-                    };
-                    let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
-                    let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
-                    return;
-                }
-            };
-
-            loop {
-                match leap::capture_once(&leap_cfg) {
-                    Ok(frame) => {
-                        let t = leap::frame_telemetry(
-                            frame.frame,
-                            frame.width,
-                            frame.height,
-                            &frame.bytes,
-                        );
-                        let primitives = leap_tracker::detect_primitives(
-                            frame.frame,
-                            frame.width,
-                            frame.height,
-                            &frame.bytes,
-                        );
-                        let preview = leap::stereo_preview(
-                            frame.frame,
-                            frame.width,
-                            frame.height,
-                            &frame.bytes,
-                            160,
-                            120,
-                            primitives.threshold,
-                        );
-                        let raw_frame = RawTelemetry::LeapFrame(t.clone());
-                        let raw_primitives = RawTelemetry::LeapPrimitives(primitives.clone());
-                        let raw_preview = RawTelemetry::LeapPreview(preview);
-                        let status = {
-                            let mut guard = state.blocking_lock();
-                            guard.leap_state = DeviceState::Streaming;
-                            guard.leap_message = if primitives.presence {
-                                format!(
-                                    "hand present {:.0}% at ({:.2}, {:.2})",
-                                    primitives.confidence * 100.0,
-                                    primitives.centroid_x,
-                                    primitives.centroid_y,
-                                )
-                            } else {
-                                format!("captured frame {} from {}", t.frame, leap_cfg.device_path)
-                            };
-                            guard.last_raw_telemetry = Some(raw_primitives.clone());
-                            guard.last_leap_primitives = Some(primitives.clone());
-                            daemon_status_from_state(&guard)
-                        };
-                        let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
-                        let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_frame));
-                        let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_primitives));
-                        let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_preview));
-                        let _ = telemetry_tx.send(Telemetry::Interaction(
-                            spatial::leap_presence_event(&primitives),
-                        ));
-                    }
-                    Err(e) => {
-                        error!(
-                            error = %e,
-                            device_path = %leap_cfg.device_path,
-                            "Leap capture failed"
-                        );
-                        let label = format!("leap capture failed: {e:#}");
-                        let raw = RawTelemetry::Myo {
-                            label: label.clone(),
-                        };
-                        let status = {
-                            let mut guard = state.blocking_lock();
-                            guard.leap_state = DeviceState::Error;
-                            guard.leap_message = label;
-                            guard.last_raw_telemetry = Some(raw.clone());
-                            guard.last_leap_primitives = None;
-                            daemon_status_from_state(&guard)
-                        };
-                        let _ = telemetry_tx.send(Telemetry::DaemonStatus(status));
-                        let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
-                    }
-                }
-
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        });
-    }
+    let mut leap_task = if leap_enabled {
+        Some(spawn_leap_task(
+            leap_device_path.clone(),
+            leap_width,
+            leap_height,
+            telemetry_tx.clone(),
+            state.clone(),
+        ))
+    } else {
+        info!("Leap source disabled; capture task not started");
+        None
+    };
 
     if let Some(socket_path) = cfg.ipc_socket.clone() {
         let telemetry_tx = telemetry_tx.clone();
@@ -479,6 +577,10 @@ async fn main() -> Result<()> {
                         &mut myo_task,
                         &ble_evt_tx,
                         &cfg.device_address,
+                        &mut leap_task,
+                        &leap_device_path,
+                        leap_width,
+                        leap_height,
                         &telemetry_tx,
                     ).await;
                 }
@@ -765,6 +867,10 @@ async fn handle_control(
     myo_task: &mut Option<MyoTaskHandle>,
     ble_evt_tx: &mpsc::Sender<ble::MyoEvent>,
     myo_device_address: &Option<String>,
+    leap_task: &mut Option<LeapTaskHandle>,
+    leap_device_path: &Option<String>,
+    leap_width: u32,
+    leap_height: u32,
     telemetry_tx: &broadcast::Sender<Telemetry>,
 ) {
     match ctl {
@@ -838,6 +944,31 @@ async fn handle_control(
                     }
                 }
             }
+            if matches!(source, DeviceKind::Leap) {
+                match target {
+                    SourceTarget::Enabled => {
+                        let should_spawn = leap_task
+                            .as_ref()
+                            .map(|task| task.join.is_finished())
+                            .unwrap_or(true);
+                        if should_spawn {
+                            *leap_task = Some(spawn_leap_task(
+                                leap_device_path.clone(),
+                                leap_width,
+                                leap_height,
+                                telemetry_tx.clone(),
+                                state.clone(),
+                            ));
+                        }
+                    }
+                    SourceTarget::Disabled => {
+                        if let Some(task) = leap_task.take() {
+                            task.cancel.store(true, Ordering::Relaxed);
+                            task.join.abort();
+                        }
+                    }
+                }
+            }
             let daemon_status = {
                 let mut guard = state.lock().await;
                 match source {
@@ -865,6 +996,7 @@ async fn handle_control(
                         };
                         guard.leap_message = guard.leap_state.as_str().into();
                         if !enabled {
+                            guard.last_raw_telemetry = None;
                             guard.last_leap_primitives = None;
                         }
                     }
