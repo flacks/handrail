@@ -21,7 +21,7 @@ use iced::{
     keyboard::{self, Key, key::Named},
     mouse, stream,
     widget::{
-        canvas::{Frame, Geometry, Path, Stroke},
+        canvas::{Frame, Geometry, Path},
         operation::{focus_next, focus_previous},
     },
 };
@@ -34,6 +34,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use config::{
     CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode, PoseAction,
     PoseBindings,
+};
+use handrail::myo_mapping::{
+    MappingPrompt, MappingQuality, MappingRecommendation, MappingSample, recommend_mapping,
 };
 use handrail::spatial::{DeviceKind, DeviceState, DeviceStatus, SourceTarget};
 use ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
@@ -102,11 +105,15 @@ pub(crate) enum Message {
     StartCalibration,
     CancelCalibration,
     RestartCalibration,
-    /// Clear quadrants + trail so the user can retry the motion test
-    /// (e.g. after toggling an invert flag during stage 3).
-    ResetMotionQuadrants,
+    RetakeMappingPrompt,
+    AdvanceMappingPrompt,
+    ApplyMappingRecommendation,
+    GyroGainX(f32),
+    GyroGainY(f32),
+    GyroSkewXFromY(f32),
+    GyroSkewYFromX(f32),
     /// Manually advance the wizard to the next stage. Used at the end
-    /// of the Motion stage which no longer auto-advances.
+    /// of the mapping lab which no longer auto-advances.
     AdvanceCalibration,
 
     // Keyboard accessibility.
@@ -211,10 +218,9 @@ enum CalibrationStage {
     /// Make the engagement pose. Auto-advances after `ENGAGE_FRAMES`
     /// consecutive engaged frames.
     Engage { frames: u32 },
-    /// Move the cursor through all four quadrants. Auto-advances when
-    /// every quadrant has seen at least one sample (or the user clicks
-    /// Done — useful if any axis is inverted and they want to reset).
-    Motion { quadrants: [bool; 4] },
+    /// Capture directed gyro samples and build a suggest-only mapping
+    /// recommendation after the final prompt.
+    MappingLab { lab: MappingLabState },
     /// Calibration finished — summary with re-run / accept buttons.
     Done,
 }
@@ -225,7 +231,63 @@ const REST_FRAMES: u32 = 50; // ~2 s at 25 Hz telemetry
 /// feel like a test of endurance.
 const ENGAGE_FRAMES: u32 = 75;
 const MOTION_TRAIL_LEN: usize = 120;
-const MOTION_QUADRANT_THRESHOLD: f32 = 3.0; // px/frame
+
+#[derive(Debug, Clone)]
+struct MappingLabState {
+    prompt_index: usize,
+    samples: Vec<MappingSample>,
+    recommendation: Option<MappingRecommendation>,
+}
+
+const MAPPING_PROMPTS: [MappingPrompt; 5] = [
+    MappingPrompt::MoveRight,
+    MappingPrompt::MoveLeft,
+    MappingPrompt::MoveUp,
+    MappingPrompt::MoveDown,
+    MappingPrompt::HoldStill,
+];
+
+impl MappingLabState {
+    fn new() -> Self {
+        Self {
+            prompt_index: 0,
+            samples: Vec::new(),
+            recommendation: None,
+        }
+    }
+
+    fn current_prompt(&self) -> MappingPrompt {
+        MAPPING_PROMPTS[self.prompt_index.min(MAPPING_PROMPTS.len() - 1)]
+    }
+
+    fn record(&mut self, imu: &ImuTelemetry) {
+        let gyro = [
+            imu.gyroscope[0] - imu.bias_gyro[0],
+            imu.gyroscope[1] - imu.bias_gyro[1],
+            imu.gyroscope[2] - imu.bias_gyro[2],
+        ];
+        self.samples.push(MappingSample {
+            prompt: self.current_prompt(),
+            gyro,
+            at_rest: imu.at_rest,
+        });
+    }
+
+    fn retake_current(&mut self) {
+        let prompt = self.current_prompt();
+        self.samples.retain(|sample| sample.prompt != prompt);
+        self.recommendation = None;
+    }
+
+    fn advance_prompt(&mut self, base: &ImuConfig) {
+        if self.prompt_index + 1 < MAPPING_PROMPTS.len() {
+            self.prompt_index += 1;
+            self.recommendation = None;
+        } else {
+            self.recommendation = Some(recommend_mapping(&self.samples, base));
+        }
+    }
+}
 
 fn source_toggle_command(source: DeviceKind, enabled: bool) -> Command {
     Command::SetSourceTarget {
@@ -243,7 +305,7 @@ impl CalibrationStage {
         match self {
             CalibrationStage::Rest { .. } => "1 / 4  ·  rest",
             CalibrationStage::Engage { .. } => "2 / 4  ·  engagement",
-            CalibrationStage::Motion { .. } => "3 / 4  ·  motion",
+            CalibrationStage::MappingLab { .. } => "3 / 4  ·  mapping lab",
             CalibrationStage::Done => "4 / 4  ·  done",
         }
     }
@@ -252,8 +314,8 @@ impl CalibrationStage {
         match self {
             CalibrationStage::Rest { frames } => (*frames as f32 / REST_FRAMES as f32).min(1.0),
             CalibrationStage::Engage { frames } => (*frames as f32 / ENGAGE_FRAMES as f32).min(1.0),
-            CalibrationStage::Motion { quadrants } => {
-                quadrants.iter().filter(|q| **q).count() as f32 / 4.0
+            CalibrationStage::MappingLab { lab } => {
+                (lab.prompt_index as f32 / MAPPING_PROMPTS.len() as f32).clamp(0.0, 1.0)
             }
             CalibrationStage::Done => 1.0,
         }
@@ -581,24 +643,58 @@ impl App {
                 self.motion_trail.clear();
                 Task::none()
             }
-            Message::ResetMotionQuadrants => {
-                if let Some(CalibrationStage::Motion { quadrants }) = self.calibration.as_mut() {
-                    *quadrants = [false; 4];
+            Message::RetakeMappingPrompt => {
+                if let Some(CalibrationStage::MappingLab { lab }) = self.calibration.as_mut() {
+                    lab.retake_current();
                 }
                 self.motion_trail.clear();
                 Task::none()
+            }
+            Message::AdvanceMappingPrompt => {
+                if let Some(CalibrationStage::MappingLab { lab }) = self.calibration.as_mut() {
+                    lab.advance_prompt(&self.imu);
+                }
+                Task::none()
+            }
+            Message::ApplyMappingRecommendation => {
+                let recommendation = match self.calibration.as_ref() {
+                    Some(CalibrationStage::MappingLab { lab }) => lab.recommendation.clone(),
+                    _ => None,
+                };
+                if let Some(recommendation) = recommendation {
+                    self.imu = recommendation.config;
+                    self.push_imu_config()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::GyroGainX(v) => {
+                self.imu.gyro_gain_x = v;
+                self.push_imu_config()
+            }
+            Message::GyroGainY(v) => {
+                self.imu.gyro_gain_y = v;
+                self.push_imu_config()
+            }
+            Message::GyroSkewXFromY(v) => {
+                self.imu.gyro_skew_x_from_y = v;
+                self.push_imu_config()
+            }
+            Message::GyroSkewYFromX(v) => {
+                self.imu.gyro_skew_y_from_x = v;
+                self.push_imu_config()
             }
             Message::AdvanceCalibration => {
                 self.calibration = match self.calibration.take() {
                     Some(CalibrationStage::Rest { .. }) => {
                         Some(CalibrationStage::Engage { frames: 0 })
                     }
-                    Some(CalibrationStage::Engage { .. }) => Some(CalibrationStage::Motion {
-                        quadrants: [false; 4],
+                    Some(CalibrationStage::Engage { .. }) => Some(CalibrationStage::MappingLab {
+                        lab: MappingLabState::new(),
                     }),
-                    Some(CalibrationStage::Motion { .. }) => {
-                        // Motion → Done: persist the (possibly tweaked)
-                        // axis/invert config to disk so the user's
+                    Some(CalibrationStage::MappingLab { .. }) => {
+                        // Mapping lab → Done: persist the (possibly tweaked)
+                        // axis/invert/gain/skew config to disk so the user's
                         // calibration outcome survives daemon restart.
                         let save = self.send(Command::SaveConfig { path: None });
                         let next = Some(CalibrationStage::Done);
@@ -800,12 +896,12 @@ fn parse_hex_u16(s: &str) -> Option<u16> {
 
 /// Push the IMU frame through the active calibration stage. Mutates the
 /// stage in place; once a stage's auto-advance condition is met it flips
-/// to the next stage. Also feeds the motion-trail buffer so the canvas
-/// has data to render during the Motion stage.
+/// to the next stage. The mapping lab records directed, bias-corrected
+/// gyro samples for its current prompt.
 fn advance_calibration(
     stage: &mut CalibrationStage,
     imu: &ImuTelemetry,
-    trail: &mut VecDeque<(f32, f32)>,
+    _trail: &mut VecDeque<(f32, f32)>,
 ) {
     match stage {
         CalibrationStage::Rest { frames } => {
@@ -827,33 +923,13 @@ fn advance_calibration(
                 *frames = 0;
             }
             if *frames >= ENGAGE_FRAMES {
-                *stage = CalibrationStage::Motion {
-                    quadrants: [false; 4],
+                *stage = CalibrationStage::MappingLab {
+                    lab: MappingLabState::new(),
                 };
             }
         }
-        CalibrationStage::Motion { quadrants } => {
-            // Keep a fixed-size FIFO of recent deltas for the canvas trail.
-            if trail.len() == MOTION_TRAIL_LEN {
-                trail.pop_front();
-            }
-            trail.push_back((imu.dx as f32, imu.dy as f32));
-            // Mark the quadrant whenever a sample exceeds the threshold.
-            // The Motion stage no longer auto-advances — the user clicks
-            // Continue once they're satisfied (and has flipped any axes
-            // that were inverted along the way). This lets the wizard
-            // double as a live diagnostic for the axis/invert config.
-            let dx = imu.dx as f32;
-            let dy = imu.dy as f32;
-            if dx.abs() > MOTION_QUADRANT_THRESHOLD || dy.abs() > MOTION_QUADRANT_THRESHOLD {
-                let idx = match (dx >= 0.0, dy >= 0.0) {
-                    (true, true) => 0,
-                    (false, true) => 1,
-                    (false, false) => 2,
-                    (true, false) => 3,
-                };
-                quadrants[idx] = true;
-            }
+        CalibrationStage::MappingLab { lab } => {
+            lab.record(imu);
         }
         CalibrationStage::Done => {}
     }
@@ -891,6 +967,25 @@ fn calibration_wait_reason(
         CalibrationStage::Rest { .. } if !imu.at_rest => Some("Hold still until rest is detected"),
         CalibrationStage::Engage { .. } if !imu.engaged => Some("Hold the engagement pose"),
         _ => None,
+    }
+}
+
+fn mapping_prompt_label(prompt: MappingPrompt) -> &'static str {
+    match prompt {
+        MappingPrompt::MoveRight => "move right",
+        MappingPrompt::MoveLeft => "move left",
+        MappingPrompt::MoveUp => "move up",
+        MappingPrompt::MoveDown => "move down",
+        MappingPrompt::HoldStill => "hold still",
+    }
+}
+
+fn mapping_quality_label(quality: MappingQuality) -> &'static str {
+    match quality {
+        MappingQuality::Good => "good",
+        MappingQuality::WeakMovement => "weak movement",
+        MappingQuality::AmbiguousDirection => "ambiguous direction",
+        MappingQuality::HighStillnessDrift => "high stillness drift",
     }
 }
 
@@ -985,105 +1080,13 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for EngagementCircle {
     }
 }
 
-/// Canvas widget that renders the motion-test stage: a center cross,
-/// four quadrant indicators that light up as the user reaches each, and
-/// a fading trail of recent cursor deltas.
-struct MotionPlot {
-    samples: Vec<(f32, f32)>,
-    quadrants: [bool; 4],
-}
-
-impl<Message> canvas::Program<Message, Theme, Renderer> for MotionPlot {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
-        let radius = bounds.width.min(bounds.height) / 2.0 - 12.0;
-
-        // Quadrant fills — green when satisfied, dim grey when not.
-        // Drawn first so axes overlay them.
-        for (idx, &done) in self.quadrants.iter().enumerate() {
-            let (x_sign, y_sign) = match idx {
-                0 => (1.0, 1.0),
-                1 => (-1.0, 1.0),
-                2 => (-1.0, -1.0),
-                3 => (1.0, -1.0),
-                _ => unreachable!(),
-            };
-            let q = Path::new(|p| {
-                p.move_to(center);
-                p.line_to(Point::new(center.x + x_sign * radius, center.y));
-                let arc_pts = 16;
-                for i in 0..=arc_pts {
-                    let t = (i as f32 / arc_pts as f32) * std::f32::consts::FRAC_PI_2;
-                    let cos = t.cos();
-                    let sin = t.sin();
-                    p.line_to(Point::new(
-                        center.x + x_sign * radius * cos,
-                        center.y - y_sign * radius * sin,
-                    ));
-                }
-                p.line_to(center);
-            });
-            let color = if done {
-                Color::from_rgba(0.40, 0.80, 0.40, 0.30)
-            } else {
-                Color::from_rgba(0.30, 0.30, 0.30, 0.30)
-            };
-            frame.fill(&q, color);
-        }
-
-        // Crosshair axes.
-        let axis_color = Color::from_rgb(0.5, 0.5, 0.5);
-        let h_axis = Path::line(
-            Point::new(center.x - radius, center.y),
-            Point::new(center.x + radius, center.y),
-        );
-        let v_axis = Path::line(
-            Point::new(center.x, center.y - radius),
-            Point::new(center.x, center.y + radius),
-        );
-        frame.stroke(&h_axis, Stroke::default().with_color(axis_color));
-        frame.stroke(&v_axis, Stroke::default().with_color(axis_color));
-
-        // Motion trail — older samples fade out. We accumulate cursor
-        // deltas because telemetry only sends per-frame Δ; map onto the
-        // canvas by integrating from the center, capped to the radius.
-        let n = self.samples.len();
-        let scale = 4.0; // px-per-px-of-cursor — keeps trail visible
-        let mut accum_x = 0.0;
-        let mut accum_y = 0.0;
-        for (i, (dx, dy)) in self.samples.iter().enumerate() {
-            accum_x = (accum_x + dx * scale).clamp(-radius, radius);
-            accum_y = (accum_y + dy * scale).clamp(-radius, radius);
-            let alpha = 0.2 + 0.8 * (i as f32 / n.max(1) as f32);
-            let dot = Path::circle(Point::new(center.x + accum_x, center.y + accum_y), 3.0);
-            frame.fill(&dot, Color::from_rgba(0.4, 0.8, 1.0, alpha));
-        }
-
-        // Center marker on top.
-        let center_dot = Path::circle(center, 4.0);
-        frame.fill(&center_dot, Color::from_rgb(0.95, 0.95, 0.95));
-
-        vec![frame.into_geometry()]
-    }
-}
-
 /// Build the calibration view that replaces the regular settings page
 /// while the wizard is active.
 fn calibration_view<'a>(
     stage: &CalibrationStage,
     imu: Option<&ImuTelemetry>,
     last_pose: &str,
-    motion_trail: &VecDeque<(f32, f32)>,
+    _motion_trail: &VecDeque<(f32, f32)>,
     imu_cfg: &ImuConfig,
     devices: &[DeviceStatus],
 ) -> Element<'a, Message> {
@@ -1252,18 +1255,30 @@ fn calibration_view<'a>(
             .spacing(6)
             .into()
         }
-        CalibrationStage::Motion { quadrants } => {
-            let plot = MotionPlot {
-                samples: motion_trail.iter().copied().collect(),
-                quadrants: *quadrants,
-            };
-            let n_done = quadrants.iter().filter(|q| **q).count();
+        CalibrationStage::MappingLab { lab } => {
+            let prompt = lab.current_prompt();
+            let prompt_samples = lab
+                .samples
+                .iter()
+                .filter(|sample| sample.prompt == prompt)
+                .count();
             let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
+            let recommendation = lab.recommendation.as_ref();
+            let recommendation_text = recommendation
+                .map(|r| {
+                    format!(
+                        "recommendation: {} ({})",
+                        r.explanation,
+                        mapping_quality_label(r.quality)
+                    )
+                })
+                .unwrap_or_else(|| "recommendation: complete all prompts to review mapping".into());
+            let apply_button = if recommendation.is_some() {
+                button(text("apply recommendation")).on_press(Message::ApplyMappingRecommendation)
+            } else {
+                button(text("apply recommendation"))
+            };
 
-            // Live axis-mapping controls. Toggling these pushes a fresh
-            // ImuConfig to the daemon immediately, so the user sees the
-            // effect on the trail in real time. They persist on the next
-            // SaveConfig (which Continue triggers).
             let axis_controls = column![
                 text("axis mapping (changes apply immediately)").size(14),
                 row![
@@ -1288,26 +1303,33 @@ fn calibration_view<'a>(
             .spacing(6);
 
             let action_row = row![
-                button(text("↻ reset quadrants")).on_press(Message::ResetMotionQuadrants),
+                button(text("retake prompt")).on_press(Message::RetakeMappingPrompt),
+                button(text("next prompt / review")).on_press(Message::AdvanceMappingPrompt),
+                apply_button,
                 button(text("continue →")).on_press(Message::AdvanceCalibration),
             ]
             .spacing(8);
 
             column![
-                text("Move your arm slowly through all four quadrants.").size(20),
+                text(format!(
+                    "MappingLab prompt: {}",
+                    mapping_prompt_label(prompt)
+                ))
+                .size(20),
                 text(
-                    "Trace a circle. Each quadrant lights up green as the cursor reaches it. If your arm goes one way and the cursor goes the other, flip the matching invert toggle below — the change applies live. When the trail tracks your motion the way you expect, click continue."
+                    "Follow each directed cursor-intent prompt, then advance. Handrail records bias-corrected gyro motion and only applies a recommendation when you explicitly choose it."
                 )
                 .size(13),
                 Space::new().height(Length::Fixed(8.0)),
-                container(
-                    canvas(plot)
-                        .width(Length::Fixed(320.0))
-                        .height(Length::Fixed(320.0)),
-                )
-                .center_x(Length::Fill)
-                .padding(8),
-                text(format!("quadrants reached: {} / 4", n_done)).size(14),
+                text(format!(
+                    "prompt {} / {} · samples this prompt: {} · total samples: {}",
+                    lab.prompt_index + 1,
+                    MAPPING_PROMPTS.len(),
+                    prompt_samples,
+                    lab.samples.len()
+                ))
+                .size(14),
+                text(recommendation_text).size(13),
                 Space::new().height(Length::Fixed(8.0)),
                 container(axis_controls).padding(8),
                 Space::new().height(Length::Fixed(4.0)),
@@ -1331,7 +1353,7 @@ fn calibration_view<'a>(
                 ))
                 .size(14),
                 text("engagement pose detected ✓").size(14),
-                text("motion responded in all four quadrants ✓").size(14),
+                text("directed mapping prompts captured ✓").size(14),
                 Space::new().height(Length::Fixed(16.0)),
                 text(
                     "You're calibrated. Click Done to return to the main view, then switch to Mouse mode and engage to drive the cursor."
@@ -1368,6 +1390,39 @@ fn calibration_view<'a>(
 mod tests {
     use super::*;
     use handrail::spatial::{LeapPreviewTelemetry, LeapPrimitiveTelemetry, RawTelemetry};
+
+    #[test]
+    fn calibration_motion_stage_uses_directed_mapping_prompts() {
+        let source = include_str!("gui.rs");
+        let old_quadrant_copy = ["Move your arm slowly through", "all four quadrants"].concat();
+
+        assert!(source.contains("MappingLab"));
+        assert!(source.contains("MoveRight"));
+        assert!(!source.contains(&old_quadrant_copy));
+    }
+
+    #[test]
+    fn mapping_lab_records_bias_corrected_gyro_samples() {
+        let mut lab = MappingLabState::new();
+        let imu = ImuTelemetry {
+            frame: 1,
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            gyroscope: [10.0, 25.0, -5.0],
+            accelerometer: [0.0, 0.0, 1.0],
+            dx: 0,
+            dy: 0,
+            mouse_active: false,
+            pointer_active: false,
+            engaged: true,
+            bias_gyro: [1.0, 2.0, 3.0],
+            at_rest: false,
+        };
+
+        lab.record(&imu);
+
+        assert_eq!(lab.samples.len(), 1);
+        assert_eq!(lab.samples[0].gyro, [9.0, 23.0, -8.0]);
+    }
 
     #[test]
     fn gui_stores_latest_leap_preview() {
