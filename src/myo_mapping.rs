@@ -54,7 +54,15 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
-    let stillness = max_magnitude_for(samples, MappingPrompt::HoldStill).unwrap_or(0.0);
+    let Some(stillness) = max_magnitude_for(samples, MappingPrompt::HoldStill) else {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "hold-still samples are missing; retake the prompts".into(),
+        );
+    };
     if stillness > MAX_STILLNESS_MAGNITUDE {
         return recommendation(
             config,
@@ -591,6 +599,36 @@ mod tests {
         assert!(rec.config.gyro_gain_y.is_finite());
         assert!(rec.config.gyro_skew_x_from_y.is_finite());
         assert!(rec.config.gyro_skew_y_from_x.is_finite());
+    }
+
+    #[test]
+    fn rejects_missing_hold_still_samples() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
     }
 
     #[test]
