@@ -271,7 +271,7 @@ impl MappingLabState {
             imu.gyroscope[2] - imu.bias_gyro[2],
         ];
         if self.current_prompt() != MappingPrompt::HoldStill
-            && gyro_magnitude(gyro) < MIN_MAPPING_CAPTURE_MAGNITUDE
+            && (imu.at_rest || gyro_magnitude(gyro) < MIN_MAPPING_CAPTURE_MAGNITUDE)
         {
             return;
         }
@@ -1564,6 +1564,19 @@ mod tests {
         let mut lab = MappingLabState::new();
 
         lab.record(&weak_imu());
+
+        assert!(lab.samples.is_empty());
+    }
+
+    #[test]
+    fn at_rest_movement_prompt_frame_is_ignored() {
+        let mut lab = MappingLabState::new();
+        let imu = ImuTelemetry {
+            at_rest: true,
+            ..test_imu()
+        };
+
+        lab.record(&imu);
 
         assert!(lab.samples.is_empty());
     }
