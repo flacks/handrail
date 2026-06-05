@@ -666,6 +666,7 @@ impl App {
             }),
 
             Message::ResetDefaults => {
+                self.clear_mapping_recommendation();
                 self.imu = ImuConfig::default();
                 self.bindings = PoseBindings::default();
                 self.safety_double_tap_disable = false;
@@ -1619,6 +1620,25 @@ mod tests {
             };
             assert!(lab.recommendation.is_none());
         }
+    }
+
+    #[test]
+    fn reset_defaults_clears_existing_mapping_recommendation() {
+        let (mut app, _) = App::new();
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: MAPPING_PROMPTS.len() - 1,
+                samples: complete_mapping_samples(),
+                recommendation: Some(test_recommendation()),
+            },
+        });
+
+        let _ = app.update(Message::ResetDefaults);
+
+        let Some(CalibrationStage::MappingLab { lab }) = app.calibration else {
+            panic!("expected app to stay in mapping lab");
+        };
+        assert!(lab.recommendation.is_none());
     }
 
     #[test]
