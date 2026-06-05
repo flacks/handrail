@@ -152,6 +152,11 @@ struct GestureConfig {
   engagementRequired      @3 :Bool;
 }
 
+struct SourceControlCommand {
+  source @0 :Text;                    # "myo" | "leap"
+  target @1 :Text;                    # "enabled" | "disabled"
+}
+
 struct Command {
   union {
     setMode          @0 :Text;        # "disabled" | "mouse"
@@ -161,5 +166,6 @@ struct Command {
     saveConfig       @4 :Text;        # path to write to; empty string = daemon default
     vibrate          @5 :Text;        # "short" | "medium" | "long"
     requestSnapshot  @6 :Void;        # ask daemon for current status + mode
+    sourceControl    @7 :SourceControlCommand;
   }
 }

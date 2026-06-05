@@ -19,7 +19,7 @@ use crate::config::{
 use crate::spatial::{
     CoordinateSpace, DaemonStatus, DeviceKind, DeviceState, DeviceStatus, InteractionEvent,
     InteractionKind, LeapAbsentReason, LeapBoundingBox, LeapFrameTelemetry, LeapPreviewTelemetry,
-    LeapPrimitiveTelemetry, RawTelemetry,
+    LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
 };
 
 // The generated capnp module lives at the crate root (lib.rs in library
@@ -92,9 +92,17 @@ pub enum Command {
     SetImuConfig(ImuConfig),
     SetGestureConfig(GestureConfig),
     Recenter,
-    SaveConfig { path: Option<PathBuf> },
-    Vibrate { strength: String },
+    SaveConfig {
+        path: Option<PathBuf>,
+    },
+    Vibrate {
+        strength: String,
+    },
     RequestSnapshot,
+    SetSourceTarget {
+        source: DeviceKind,
+        target: SourceTarget,
+    },
 }
 
 // ───── Encoding (owned → capnp message bytes) ───────────────────────────
@@ -260,6 +268,11 @@ pub fn build_command(c: &Command) -> capnp::message::Builder<capnp::message::Hea
             }
             Command::Vibrate { strength } => root.set_vibrate(strength.as_str()),
             Command::RequestSnapshot => root.set_request_snapshot(()),
+            Command::SetSourceTarget { source, target } => {
+                let mut b = root.reborrow().init_source_control();
+                b.set_source(source.as_str());
+                b.set_target(target.as_str());
+            }
         }
     }
     msg
@@ -511,6 +524,17 @@ pub fn decode_command(reader: schema::command::Reader<'_>) -> Result<Command> {
             strength: s?.to_string()?,
         },
         Which::RequestSnapshot(()) => Command::RequestSnapshot,
+        Which::SourceControl(b) => {
+            let b = b?;
+            let source = b.get_source()?.to_str()?;
+            let target = b.get_target()?.to_str()?;
+            Command::SetSourceTarget {
+                source: DeviceKind::parse(source)
+                    .ok_or_else(|| anyhow!("unknown source: {source}"))?,
+                target: SourceTarget::parse(target)
+                    .ok_or_else(|| anyhow!("unknown source target: {target}"))?,
+            }
+        }
     })
 }
 
@@ -979,6 +1003,32 @@ mod tests {
         let mut read_cursor = Cursor::new(buf.as_slice());
         let back = read_command(&mut read_cursor).await.unwrap();
         assert!(matches!(back, Command::Recenter));
+    }
+
+    #[tokio::test]
+    async fn source_control_command_round_trips() {
+        use crate::spatial::SourceTarget;
+
+        let original = Command::SetSourceTarget {
+            source: DeviceKind::Leap,
+            target: SourceTarget::Disabled,
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_command(&original))
+            .await
+            .unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_command(&mut read_cursor).await.unwrap();
+
+        assert!(matches!(
+            back,
+            Command::SetSourceTarget {
+                source: DeviceKind::Leap,
+                target: SourceTarget::Disabled,
+            }
+        ));
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ impl DeviceKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "myo" => Some(DeviceKind::Myo),
             "leap" => Some(DeviceKind::Leap),
             _ => None,
@@ -26,12 +26,42 @@ impl DeviceKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SourceTarget {
+    Enabled,
+    Disabled,
+}
+
+impl SourceTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceTarget::Enabled => "enabled",
+            SourceTarget::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "enabled" | "enable" | "on" | "resume" => Some(SourceTarget::Enabled),
+            "disabled" | "disable" | "off" | "pause" => Some(SourceTarget::Disabled),
+            _ => None,
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        matches!(self, SourceTarget::Enabled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeviceState {
     Disabled,
     Disconnected,
     Connecting,
+    Hunting,
     Connected,
     Streaming,
+    Paused,
     Error,
 }
 
@@ -41,19 +71,23 @@ impl DeviceState {
             DeviceState::Disabled => "disabled",
             DeviceState::Disconnected => "disconnected",
             DeviceState::Connecting => "connecting",
+            DeviceState::Hunting => "hunting",
             DeviceState::Connected => "connected",
             DeviceState::Streaming => "streaming",
+            DeviceState::Paused => "paused",
             DeviceState::Error => "error",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
+        match s.to_ascii_lowercase().as_str() {
             "disabled" => Some(DeviceState::Disabled),
             "disconnected" => Some(DeviceState::Disconnected),
             "connecting" => Some(DeviceState::Connecting),
+            "hunting" => Some(DeviceState::Hunting),
             "connected" => Some(DeviceState::Connected),
             "streaming" => Some(DeviceState::Streaming),
+            "paused" => Some(DeviceState::Paused),
             "error" => Some(DeviceState::Error),
             _ => None,
         }
@@ -308,6 +342,10 @@ mod tests {
         assert_eq!(
             DeviceState::parse(DeviceState::Streaming.as_str()),
             Some(DeviceState::Streaming)
+        );
+        assert_eq!(
+            SourceTarget::parse(SourceTarget::Disabled.as_str()),
+            Some(SourceTarget::Disabled)
         );
         assert_eq!(
             CoordinateSpace::parse(CoordinateSpace::Desktop.as_str()),
