@@ -13,7 +13,7 @@ mod scenario_lab;
 
 use iced::widget::image::Handle;
 use iced::widget::{
-    Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, text,
+    Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, slider, text,
 };
 use iced::{
     Color, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme,
@@ -1031,23 +1031,40 @@ fn calibration_wait_reason(
     }
 }
 
-fn mapping_prompt_label(prompt: MappingPrompt) -> &'static str {
+fn prompt_title(prompt: MappingPrompt) -> &'static str {
     match prompt {
-        MappingPrompt::MoveRight => "move right",
-        MappingPrompt::MoveLeft => "move left",
-        MappingPrompt::MoveUp => "move up",
-        MappingPrompt::MoveDown => "move down",
+        MappingPrompt::MoveRight => "move cursor right",
+        MappingPrompt::MoveLeft => "move cursor left",
+        MappingPrompt::MoveUp => "move cursor up",
+        MappingPrompt::MoveDown => "move cursor down",
         MappingPrompt::HoldStill => "hold still",
     }
 }
 
-fn mapping_quality_label(quality: MappingQuality) -> &'static str {
+fn prompt_instruction(prompt: MappingPrompt) -> &'static str {
+    match prompt {
+        MappingPrompt::MoveRight => "Engage, then move as if you want the cursor to travel right.",
+        MappingPrompt::MoveLeft => "Engage, then move as if you want the cursor to travel left.",
+        MappingPrompt::MoveUp => "Engage, then move as if you want the cursor to travel up.",
+        MappingPrompt::MoveDown => "Engage, then move as if you want the cursor to travel down.",
+        MappingPrompt::HoldStill => "Relax and hold still so the lab can measure drift.",
+    }
+}
+
+fn quality_label(quality: MappingQuality) -> &'static str {
     match quality {
         MappingQuality::Good => "good",
-        MappingQuality::WeakMovement => "weak movement",
+        MappingQuality::WeakMovement => "movement too weak",
         MappingQuality::AmbiguousDirection => "ambiguous direction",
-        MappingQuality::HighStillnessDrift => "high stillness drift",
+        MappingQuality::HighStillnessDrift => "stillness drift high",
     }
+}
+
+fn metric_text<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    container(column![text(label).size(11), text(value).size(13)].spacing(2))
+        .padding(8)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Canvas widget for the engagement stage: an actual filled circle that
@@ -1325,20 +1342,56 @@ fn calibration_view<'a>(
                 .count();
             let axes = vec![GyroAxis::X, GyroAxis::Y, GyroAxis::Z];
             let recommendation = lab.recommendation.as_ref();
-            let recommendation_text = recommendation
+            let recommendation_quality = recommendation
+                .map(|r| quality_label(r.quality))
+                .unwrap_or("pending");
+            let recommendation_text = recommendation.map(|r| r.explanation.as_str()).unwrap_or(
+                "Complete every directed prompt, then review the suggested orientation mapping.",
+            );
+            let can_apply = matches!(recommendation, Some(r) if r.quality == MappingQuality::Good);
+            let next_button = if lab.has_sample_for_current_prompt() {
+                button(text("Next prompt")).on_press(Message::AdvanceMappingPrompt)
+            } else {
+                button(text("Next prompt"))
+            };
+            let apply_button = if can_apply {
+                button(text("Apply recommended mapping"))
+                    .on_press(Message::ApplyMappingRecommendation)
+            } else {
+                button(text("Apply recommended mapping"))
+            };
+            let continue_button = if lab.can_finish() {
+                button(text("continue ->")).on_press(Message::AdvanceCalibration)
+            } else {
+                button(text("continue ->"))
+            };
+            let signal_strength = if prompt_samples == 0 {
+                "waiting for movement".into()
+            } else {
+                format!("{prompt_samples} captured")
+            };
+            let direction_match = recommendation
                 .map(|r| {
                     format!(
-                        "recommendation: {} ({})",
-                        r.explanation,
-                        mapping_quality_label(r.quality)
+                        "{} -> {}",
+                        r.dominant_x_axis.as_str(),
+                        r.dominant_y_axis.as_str()
                     )
                 })
-                .unwrap_or_else(|| "recommendation: complete all prompts to review mapping".into());
-            let apply_button = if recommendation.is_some() {
-                button(text("apply recommendation")).on_press(Message::ApplyMappingRecommendation)
-            } else {
-                button(text("apply recommendation"))
-            };
+                .unwrap_or_else(|| recommendation_quality.into());
+            let cross_axis_leakage = recommendation
+                .map(|r| {
+                    format!(
+                        "x<-y {:+.2}, y<-x {:+.2}",
+                        r.config.gyro_skew_x_from_y, r.config.gyro_skew_y_from_x
+                    )
+                })
+                .unwrap_or_else(|| {
+                    format!(
+                        "x<-y {:+.2}, y<-x {:+.2}",
+                        imu_cfg.gyro_skew_x_from_y, imu_cfg.gyro_skew_y_from_x
+                    )
+                });
 
             let axis_controls = column![
                 text("axis mapping (changes apply immediately)").size(14),
@@ -1363,36 +1416,79 @@ fn calibration_view<'a>(
             ]
             .spacing(6);
 
+            let manual_controls = column![
+                axis_controls,
+                row![
+                    text("gain X").width(Length::Fixed(110.0)),
+                    slider(0.25..=4.0, imu_cfg.gyro_gain_x, Message::GyroGainX).step(0.05),
+                    text(format!("{:.2}", imu_cfg.gyro_gain_x)).width(Length::Fixed(56.0)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("gain Y").width(Length::Fixed(110.0)),
+                    slider(0.25..=4.0, imu_cfg.gyro_gain_y, Message::GyroGainY).step(0.05),
+                    text(format!("{:.2}", imu_cfg.gyro_gain_y)).width(Length::Fixed(56.0)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("skew X from Y").width(Length::Fixed(110.0)),
+                    slider(
+                        -1.0..=1.0,
+                        imu_cfg.gyro_skew_x_from_y,
+                        Message::GyroSkewXFromY
+                    )
+                    .step(0.05),
+                    text(format!("{:+.2}", imu_cfg.gyro_skew_x_from_y)).width(Length::Fixed(56.0)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                row![
+                    text("skew Y from X").width(Length::Fixed(110.0)),
+                    slider(
+                        -1.0..=1.0,
+                        imu_cfg.gyro_skew_y_from_x,
+                        Message::GyroSkewYFromX
+                    )
+                    .step(0.05),
+                    text(format!("{:+.2}", imu_cfg.gyro_skew_y_from_x)).width(Length::Fixed(56.0)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(8);
+
             let action_row = row![
-                button(text("retake prompt")).on_press(Message::RetakeMappingPrompt),
-                button(text("next prompt / review")).on_press(Message::AdvanceMappingPrompt),
+                button(text("Retake movement")).on_press(Message::RetakeMappingPrompt),
+                next_button,
                 apply_button,
-                button(text("continue →")).on_press(Message::AdvanceCalibration),
+                continue_button,
             ]
             .spacing(8);
 
             column![
-                text(format!(
-                    "MappingLab prompt: {}",
-                    mapping_prompt_label(prompt)
-                ))
-                .size(20),
-                text(
-                    "Follow each directed cursor-intent prompt, then advance. Handrail records bias-corrected gyro motion and only applies a recommendation when you explicitly choose it."
-                )
-                .size(13),
+                text(prompt_title(prompt)).size(20),
+                text(prompt_instruction(prompt)).size(13),
                 Space::new().height(Length::Fixed(8.0)),
                 text(format!(
-                    "prompt {} / {} · samples this prompt: {} · total samples: {}",
+                    "prompt {} / {} · samples this prompt: {} · total samples: {} · recommendation quality: {}",
                     lab.prompt_index + 1,
                     MAPPING_PROMPTS.len(),
                     prompt_samples,
-                    lab.samples.len()
+                    lab.samples.len(),
+                    recommendation_quality,
                 ))
                 .size(14),
-                text(recommendation_text).size(13),
+                text(format!("recommendation: {recommendation_text}")).size(13),
+                row![
+                    metric_text("signal strength", signal_strength),
+                    metric_text("direction match", direction_match),
+                    metric_text("cross-axis leakage", cross_axis_leakage),
+                ]
+                .spacing(8),
                 Space::new().height(Length::Fixed(8.0)),
-                container(axis_controls).padding(8),
+                container(manual_controls).padding(8),
                 Space::new().height(Length::Fixed(4.0)),
                 action_row,
             ]
@@ -1414,7 +1510,7 @@ fn calibration_view<'a>(
                 ))
                 .size(14),
                 text("engagement pose detected ✓").size(14),
-                text("directed mapping prompts captured ✓").size(14),
+                text("mapping recommendation reviewed ✓").size(14),
                 Space::new().height(Length::Fixed(16.0)),
                 text(
                     "You're calibrated. Click Done to return to the main view, then switch to Mouse mode and engage to drive the cursor."
@@ -1432,11 +1528,14 @@ fn calibration_view<'a>(
         }
     };
 
-    let cancel_row = row![
-        Space::new().width(Length::Fill),
-        button(text("✕ cancel calibration")).on_press(Message::CancelCalibration),
-    ]
-    .spacing(8);
+    let cancel_row = container(
+        row![
+            Space::new().width(Length::Fill),
+            button(text("x cancel calibration")).on_press(Message::CancelCalibration),
+        ]
+        .spacing(8),
+    )
+    .padding([0, 16]);
 
     container(
         column![header, container(body).padding(16), cancel_row,]
@@ -1515,6 +1614,32 @@ mod tests {
                 at_rest: true,
             },
         ]
+    }
+
+    #[test]
+    fn mapping_lab_view_contains_directed_prompt_copy() {
+        let source = include_str!("gui.rs");
+        let move_cursor_right = ["move cursor", "right"].join(" ");
+        let apply_recommended_mapping = ["Apply recommended", "mapping"].join(" ");
+        let retake_movement = ["Retake", "movement"].join(" ");
+        let signal_strength = ["signal", "strength"].join(" ");
+        let cross_axis_leakage = ["cross-axis", "leakage"].join(" ");
+
+        assert!(source.contains(&move_cursor_right));
+        assert!(source.contains(&apply_recommended_mapping));
+        assert!(source.contains(&retake_movement));
+        assert!(source.contains(&signal_strength));
+        assert!(source.contains(&cross_axis_leakage));
+    }
+
+    #[test]
+    fn calibration_view_no_longer_mentions_quadrants_or_trace_circle() {
+        let source = include_str!("gui.rs");
+        let trace_circle = ["Trace a", "circle"].concat();
+        let quadrants_reached = ["quadrants", "reached"].concat();
+
+        assert!(!source.contains(&trace_circle));
+        assert!(!source.contains(&quadrants_reached));
     }
 
     #[test]
