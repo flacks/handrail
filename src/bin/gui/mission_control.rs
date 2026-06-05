@@ -1,6 +1,6 @@
 use super::{App, LeapPreviewImages, Message};
 use handrail::config::OperatingMode;
-use handrail::spatial::LeapPrimitiveTelemetry;
+use handrail::spatial::{DeviceKind, DeviceState, LeapPrimitiveTelemetry};
 use iced::widget::image::FilterMethod;
 use iced::widget::{button, column, container, image, responsive, row, scrollable, text};
 use iced::{Color, ContentFit, Element, Length, Size};
@@ -8,8 +8,8 @@ use iced::{Color, ContentFit, Element, Length, Size};
 const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
-const LANDSCAPE_CONTROL_BAND_HEIGHT: f32 = 132.0;
-const PORTRAIT_CONTROL_BAND_HEIGHT: f32 = 220.0;
+const LANDSCAPE_CONTROL_BAND_HEIGHT: f32 = 168.0;
+const PORTRAIT_CONTROL_BAND_HEIGHT: f32 = 260.0;
 const CARD_MIN_HEIGHT: f32 = 188.0;
 const PREVIEW_HEIGHT: f32 = 132.0;
 
@@ -81,6 +81,30 @@ fn control_band_height(layout: DeckLayout) -> f32 {
         DeckLayout::Portrait => PORTRAIT_CONTROL_BAND_HEIGHT,
         DeckLayout::Landscape => LANDSCAPE_CONTROL_BAND_HEIGHT,
     }
+}
+
+fn source_enabled(app: &App, kind: DeviceKind) -> bool {
+    app.devices
+        .iter()
+        .find(|device| device.kind == kind)
+        .map(|device| device.state != DeviceState::Disabled)
+        .unwrap_or(true)
+}
+
+fn source_buttons(app: &App) -> Element<'_, Message> {
+    let myo_enabled = source_enabled(app, DeviceKind::Myo);
+    let leap_enabled = source_enabled(app, DeviceKind::Leap);
+
+    row![
+        button(text(if myo_enabled { "MYO OFF" } else { "MYO ON" }))
+            .width(Length::Fixed(96.0))
+            .on_press(Message::ToggleSource(DeviceKind::Myo, !myo_enabled)),
+        button(text(if leap_enabled { "LEAP OFF" } else { "LEAP ON" }))
+            .width(Length::Fixed(104.0))
+            .on_press(Message::ToggleSource(DeviceKind::Leap, !leap_enabled)),
+    ]
+    .spacing(8)
+    .into()
 }
 
 fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
@@ -163,6 +187,7 @@ fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
             .size(13)
             .color(Color::from_rgb(0.66, 0.82, 0.84)),
         mode_buttons,
+        source_buttons(app),
         action_buttons,
     ]
     .spacing(8)
@@ -187,6 +212,7 @@ fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
                 .on_press(Message::SaveConfig),
         ]
         .spacing(8),
+        source_buttons(app),
         button(text("CALIBRATE"))
             .width(Length::Fixed(184.0))
             .on_press(Message::StartCalibration),

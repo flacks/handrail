@@ -35,6 +35,7 @@ use config::{
     CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode, PoseAction,
     PoseBindings,
 };
+use handrail::spatial::{DeviceKind, DeviceState, DeviceStatus, SourceTarget};
 use ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
 use scenario_lab::{ImuScenarioSample, ScenarioCard, typing_nearby_card};
 
@@ -59,6 +60,7 @@ pub(crate) enum Message {
     IpcDropped,
 
     SetMode(OperatingMode),
+    ToggleSource(DeviceKind, bool),
 
     Sensitivity(f32),
     Deadzone(f32),
@@ -224,6 +226,17 @@ const REST_FRAMES: u32 = 50; // ~2 s at 25 Hz telemetry
 const ENGAGE_FRAMES: u32 = 75;
 const MOTION_TRAIL_LEN: usize = 120;
 const MOTION_QUADRANT_THRESHOLD: f32 = 3.0; // px/frame
+
+fn source_toggle_command(source: DeviceKind, enabled: bool) -> Command {
+    Command::SetSourceTarget {
+        source,
+        target: if enabled {
+            SourceTarget::Enabled
+        } else {
+            SourceTarget::Disabled
+        },
+    }
+}
 
 impl CalibrationStage {
     fn label(&self) -> &'static str {
@@ -410,6 +423,9 @@ impl App {
             Message::SetMode(m) => {
                 self.mode = m; // optimistic; daemon will confirm via Telemetry::Mode
                 self.send(Command::SetMode(m))
+            }
+            Message::ToggleSource(source, enabled) => {
+                self.send(source_toggle_command(source, enabled))
             }
 
             Message::Sensitivity(v) => {
@@ -653,6 +669,7 @@ impl App {
                 &self.last_pose,
                 &self.motion_trail,
                 &self.imu,
+                &self.devices,
             );
         }
 
@@ -839,6 +856,41 @@ fn advance_calibration(
             }
         }
         CalibrationStage::Done => {}
+    }
+}
+
+fn calibration_wait_reason(
+    stage: &CalibrationStage,
+    imu: Option<&ImuTelemetry>,
+    devices: &[DeviceStatus],
+) -> Option<&'static str> {
+    if matches!(stage, CalibrationStage::Done) {
+        return None;
+    }
+
+    let myo = devices.iter().find(|device| device.kind == DeviceKind::Myo);
+    if myo
+        .map(|device| device.state == DeviceState::Disabled)
+        .unwrap_or(false)
+    {
+        return Some("Myo is disabled");
+    }
+    if !matches!(
+        myo.map(|device| device.state),
+        Some(DeviceState::Streaming | DeviceState::Connected)
+    ) {
+        return Some("Waiting for Myo IMU stream");
+    }
+
+    let imu = match imu {
+        Some(imu) => imu,
+        None => return Some("No IMU frames yet"),
+    };
+
+    match stage {
+        CalibrationStage::Rest { .. } if !imu.at_rest => Some("Hold still until rest is detected"),
+        CalibrationStage::Engage { .. } if !imu.engaged => Some("Hold the engagement pose"),
+        _ => None,
     }
 }
 
@@ -1033,16 +1085,21 @@ fn calibration_view<'a>(
     last_pose: &str,
     motion_trail: &VecDeque<(f32, f32)>,
     imu_cfg: &ImuConfig,
+    devices: &[DeviceStatus],
 ) -> Element<'a, Message> {
-    let header = container(
-        column![
-            text("calibrate handrail").size(28),
-            text(stage.label()).size(16),
-            progress_bar(0.0..=1.0, stage.progress()).girth(Length::Fixed(12.0)),
-        ]
-        .spacing(8),
-    )
-    .padding(16);
+    let mut header_content = column![
+        text("calibrate handrail").size(28),
+        text(stage.label()).size(16),
+        progress_bar(0.0..=1.0, stage.progress()).girth(Length::Fixed(12.0)),
+    ];
+    if let Some(reason) = calibration_wait_reason(stage, imu, devices) {
+        header_content = header_content.push(
+            text(format!("waiting: {reason}"))
+                .size(13)
+                .color(Color::from_rgb(0.95, 0.72, 0.36)),
+        );
+    }
+    let header = container(header_content.spacing(8)).padding(16);
 
     let body: Element<_> = match stage {
         CalibrationStage::Rest { frames } => {
@@ -1407,5 +1464,52 @@ mod tests {
         assert_eq!(images.preview_width, 2);
         assert_eq!(images.preview_height, 1);
         assert_eq!(images.threshold, 41);
+    }
+
+    #[test]
+    fn source_toggle_message_builds_lifecycle_command() {
+        let command = source_toggle_command(DeviceKind::Leap, false);
+
+        assert!(matches!(
+            command,
+            Command::SetSourceTarget {
+                source: DeviceKind::Leap,
+                target: SourceTarget::Disabled,
+            }
+        ));
+    }
+
+    #[test]
+    fn calibration_wait_reason_reports_disabled_myo() {
+        let devices = vec![DeviceStatus {
+            kind: DeviceKind::Myo,
+            state: DeviceState::Disabled,
+            label: "Myo".into(),
+            message: "disabled".into(),
+            battery: None,
+            quality: None,
+        }];
+
+        assert_eq!(
+            calibration_wait_reason(&CalibrationStage::Rest { frames: 0 }, None, &devices),
+            Some("Myo is disabled")
+        );
+    }
+
+    #[test]
+    fn calibration_wait_reason_reports_missing_imu_frames_after_streaming() {
+        let devices = vec![DeviceStatus {
+            kind: DeviceKind::Myo,
+            state: DeviceState::Streaming,
+            label: "Myo".into(),
+            message: "streaming".into(),
+            battery: Some(80),
+            quality: Some(1.0),
+        }];
+
+        assert_eq!(
+            calibration_wait_reason(&CalibrationStage::Rest { frames: 0 }, None, &devices),
+            Some("No IMU frames yet")
+        );
     }
 }
