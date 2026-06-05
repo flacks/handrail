@@ -443,6 +443,10 @@ mod tests {
             gyro_y_axis: crate::config::GyroAxis::Z,
             gyro_invert_x: false,
             gyro_invert_y: false,
+            gyro_gain_x: 1.0,
+            gyro_gain_y: 1.0,
+            gyro_skew_x_from_y: 0.0,
+            gyro_skew_y_from_x: 0.0,
             one_euro_min_cutoff: 1.0,
             one_euro_beta: 0.05,
         }
