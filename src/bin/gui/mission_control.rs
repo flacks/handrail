@@ -111,22 +111,6 @@ fn source_enabled(app: &App, kind: DeviceKind) -> bool {
         .unwrap_or(true)
 }
 
-fn source_buttons(app: &App) -> Element<'_, Message> {
-    let myo_enabled = source_enabled(app, DeviceKind::Myo);
-    let leap_enabled = source_enabled(app, DeviceKind::Leap);
-
-    row![
-        button(text(if myo_enabled { "MYO OFF" } else { "MYO ON" }))
-            .width(Length::Fixed(96.0))
-            .on_press(Message::ToggleSource(DeviceKind::Myo, !myo_enabled)),
-        button(text(if leap_enabled { "LEAP OFF" } else { "LEAP ON" }))
-            .width(Length::Fixed(104.0))
-            .on_press(Message::ToggleSource(DeviceKind::Leap, !leap_enabled)),
-    ]
-    .spacing(8)
-    .into()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusSummary {
     title: &'static str,
@@ -163,28 +147,87 @@ fn device_summary(devices: &[handrail::spatial::DeviceStatus], kind: DeviceKind)
     }
 }
 
+fn status_card(summary: StatusSummary) -> Element<'static, Message> {
+    container(
+        column![
+            section_label(summary.title),
+            text(summary.primary).size(13),
+            text(summary.secondary)
+                .size(12)
+                .color(Color::from_rgb(0.70, 0.78, 0.80)),
+        ]
+        .spacing(4),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .into()
+}
+
+fn mode_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
+    let disabled = button(text("DISABLED")).on_press(Message::SetMode(OperatingMode::Disabled));
+    let mouse = button(text("MOUSE")).on_press(Message::SetMode(OperatingMode::Mouse));
+
+    match layout {
+        ControlBandLayout::Narrow => {
+            column![disabled.width(Length::Fill), mouse.width(Length::Fill),]
+                .spacing(8)
+                .into()
+        }
+        ControlBandLayout::Compact | ControlBandLayout::Wide => row![
+            disabled.width(Length::Fixed(96.0)),
+            mouse.width(Length::Fixed(76.0)),
+        ]
+        .spacing(8)
+        .into(),
+    }
+}
+
+fn source_buttons(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
+    let myo_enabled = source_enabled(app, DeviceKind::Myo);
+    let leap_enabled = source_enabled(app, DeviceKind::Leap);
+    let myo = button(text(if myo_enabled { "MYO OFF" } else { "MYO ON" }))
+        .on_press(Message::ToggleSource(DeviceKind::Myo, !myo_enabled));
+    let leap = button(text(if leap_enabled { "LEAP OFF" } else { "LEAP ON" }))
+        .on_press(Message::ToggleSource(DeviceKind::Leap, !leap_enabled));
+
+    match layout {
+        ControlBandLayout::Narrow => column![myo.width(Length::Fill), leap.width(Length::Fill),]
+            .spacing(8)
+            .into(),
+        ControlBandLayout::Compact | ControlBandLayout::Wide => row![
+            myo.width(Length::Fixed(96.0)),
+            leap.width(Length::Fixed(104.0)),
+        ]
+        .spacing(8)
+        .into(),
+    }
+}
+
+fn action_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
+    let recenter = button(text("RECENTER")).on_press(Message::Recenter);
+    let save = button(text("SAVE")).on_press(Message::SaveConfig);
+    let calibrate = button(text("CALIBRATE")).on_press(Message::StartCalibration);
+
+    match layout {
+        ControlBandLayout::Narrow => column![
+            recenter.width(Length::Fill),
+            save.width(Length::Fill),
+            calibrate.width(Length::Fill),
+        ]
+        .spacing(8)
+        .into(),
+        ControlBandLayout::Compact | ControlBandLayout::Wide => row![
+            recenter.width(Length::Fixed(96.0)),
+            save.width(Length::Fixed(72.0)),
+            calibrate.width(Length::Fixed(104.0)),
+        ]
+        .spacing(8)
+        .into(),
+    }
+}
+
 fn control_band(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
-    let battery = app
-        .battery
-        .map(|level| format!("BAT {:>3}%", level))
-        .unwrap_or_else(|| "BAT  --%".into());
     let mode_color = mode_color(app.mode);
-    let device_summary = if app.devices.is_empty() {
-        "devices: waiting for snapshot".to_string()
-    } else {
-        app.devices
-            .iter()
-            .map(|device| {
-                format!(
-                    "{}:{} {}",
-                    device.kind.as_str(),
-                    device.state.as_str(),
-                    fixed_percent(device.quality)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
 
     let identity = column![
         text("HANDRAIL")
@@ -204,85 +247,44 @@ fn control_band(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
         ControlBandLayout::Wide => Length::Fixed(220.0),
     });
 
-    let status = column![
-        section_label("IPC / Devices"),
-        text(format!("LINK {:<18}", stable_text(&app.status, 18))).size(12),
-        text(format!(
-            "{}  {:<38}",
-            battery,
-            stable_text(&device_summary, 38)
-        ))
-        .size(12),
-    ]
-    .spacing(6)
-    .width(Length::FillPortion(2));
+    let ipc = status_card(ipc_summary(&app.status, app.battery));
+    let myo = status_card(device_summary(&app.devices, DeviceKind::Myo));
+    let leap = status_card(device_summary(&app.devices, DeviceKind::Leap));
 
-    let mode_buttons = row![
-        button(text("DISABLED"))
-            .width(Length::Fixed(96.0))
-            .on_press(Message::SetMode(OperatingMode::Disabled)),
-        button(text("MOUSE"))
-            .width(Length::Fixed(76.0))
-            .on_press(Message::SetMode(OperatingMode::Mouse)),
-    ]
-    .spacing(8);
-    let action_buttons = row![
-        button(text("RECENTER"))
-            .width(Length::Fixed(96.0))
-            .on_press(Message::Recenter),
-        button(text("SAVE"))
-            .width(Length::Fixed(72.0))
-            .on_press(Message::SaveConfig),
-        button(text("CALIBRATE"))
-            .width(Length::Fixed(104.0))
-            .on_press(Message::StartCalibration),
-    ]
-    .spacing(8);
+    let status_group: Element<'_, Message> = match layout {
+        ControlBandLayout::Wide => row![ipc, myo, leap].spacing(8).width(Length::Fill).into(),
+        ControlBandLayout::Compact | ControlBandLayout::Narrow => column![ipc, myo, leap]
+            .spacing(8)
+            .width(Length::Fill)
+            .into(),
+    };
 
     let controls = column![
-        text("Pointer authority")
+        text("Controls")
             .size(13)
             .color(Color::from_rgb(0.66, 0.82, 0.84)),
-        mode_buttons,
-        source_buttons(app),
-        action_buttons,
+        mode_buttons(layout),
+        source_buttons(app, layout),
+        action_buttons(layout),
     ]
     .spacing(8)
-    .width(Length::FillPortion(2));
-
-    let portrait_controls = column![
-        row![
-            button(text("DISABLED"))
-                .width(Length::Fixed(96.0))
-                .on_press(Message::SetMode(OperatingMode::Disabled)),
-            button(text("MOUSE"))
-                .width(Length::Fixed(76.0))
-                .on_press(Message::SetMode(OperatingMode::Mouse)),
-        ]
-        .spacing(8),
-        row![
-            button(text("RECENTER"))
-                .width(Length::Fixed(96.0))
-                .on_press(Message::Recenter),
-            button(text("SAVE"))
-                .width(Length::Fixed(72.0))
-                .on_press(Message::SaveConfig),
-        ]
-        .spacing(8),
-        source_buttons(app),
-        button(text("CALIBRATE"))
-            .width(Length::Fixed(184.0))
-            .on_press(Message::StartCalibration),
-    ]
-    .spacing(8);
+    .width(Length::Fill);
 
     let content: Element<'_, Message> = match layout {
-        ControlBandLayout::Narrow | ControlBandLayout::Compact => {
-            column![identity, status, portrait_controls]
+        ControlBandLayout::Wide => row![identity, status_group, controls]
+            .spacing(PANEL_GAP)
+            .width(Length::Fill)
+            .into(),
+        ControlBandLayout::Compact => {
+            column![row![identity, controls].spacing(PANEL_GAP), status_group]
                 .spacing(8)
+                .width(Length::Fill)
                 .into()
         }
-        ControlBandLayout::Wide => row![identity, status, controls].spacing(PANEL_GAP).into(),
+        ControlBandLayout::Narrow => column![identity, status_group, controls]
+            .spacing(8)
+            .width(Length::Fill)
+            .into(),
     };
 
     container(content)
@@ -722,6 +724,30 @@ mod tests {
         assert_eq!(summary.title, "Myo");
         assert_eq!(summary.primary, "disabled");
         assert_eq!(summary.secondary, "disabled");
+    }
+
+    #[test]
+    fn control_band_no_longer_uses_stable_text_clipping() {
+        let source = include_str!("mission_control.rs");
+        let clipped_ipc_status = ["stable_text(&", "app.status"].concat();
+        let clipped_device_summary = ["stable_text(&", "device_summary"].concat();
+
+        assert!(
+            !source.contains(&clipped_ipc_status),
+            "IPC status must be rendered as readable card text, not fixed-width clipped text"
+        );
+        assert!(
+            !source.contains(&clipped_device_summary),
+            "device state must be rendered as cards, not fixed-width clipped summary text"
+        );
+    }
+
+    #[test]
+    fn narrow_controls_use_fill_width_buttons() {
+        let source = include_str!("mission_control.rs");
+
+        assert!(source.contains("ControlBandLayout::Narrow"));
+        assert!(source.contains(".width(Length::Fill)"));
     }
 
     #[test]
