@@ -35,6 +35,7 @@ pub struct MappingRecommendation {
 
 const MIN_PROMPT_MAGNITUDE: f32 = 8.0;
 const MAX_STILLNESS_MAGNITUDE: f32 = 8.0;
+const MIN_REPEAT_COSINE_SIMILARITY: f32 = 0.80;
 
 pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> MappingRecommendation {
     let mut config = base.clone();
@@ -157,7 +158,10 @@ fn has_inconsistent_repeated_prompts(samples: &[MappingSample]) -> bool {
 fn prompt_has_inconsistent_repeats(samples: &[MappingSample], prompt: MappingPrompt) -> bool {
     let mut total = [0.0; 3];
     let mut count = 0;
-    for sample in samples.iter().filter(|sample| sample.prompt == prompt) {
+    for sample in samples
+        .iter()
+        .filter(|sample| sample.prompt == prompt && magnitude(sample.gyro) >= MIN_PROMPT_MAGNITUDE)
+    {
         total[0] += sample.gyro[0];
         total[1] += sample.gyro[1];
         total[2] += sample.gyro[2];
@@ -175,7 +179,7 @@ fn prompt_has_inconsistent_repeats(samples: &[MappingSample], prompt: MappingPro
     samples
         .iter()
         .filter(|sample| sample.prompt == prompt && magnitude(sample.gyro) >= MIN_PROMPT_MAGNITUDE)
-        .any(|sample| dot(sample.gyro, average) <= 0.0)
+        .any(|sample| cosine_similarity(sample.gyro, average) < MIN_REPEAT_COSINE_SIMILARITY)
 }
 
 fn weak(config: ImuConfig) -> MappingRecommendation {
@@ -214,6 +218,11 @@ fn magnitude(v: [f32; 3]) -> f32 {
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cosine_similarity(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let denom = magnitude(a) * magnitude(b);
+    if denom < 1.0 { 1.0 } else { dot(a, b) / denom }
 }
 
 fn dominant_axis(v: [f32; 3]) -> (GyroAxis, f32) {
@@ -433,6 +442,46 @@ mod tests {
             MappingSample {
                 prompt: MappingPrompt::MoveRight,
                 gyro: [0.0, -38.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+    }
+
+    #[test]
+    fn rejects_orthogonal_repeated_prompt_samples() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 0.0, 40.0],
                 at_rest: false,
             },
             MappingSample {
