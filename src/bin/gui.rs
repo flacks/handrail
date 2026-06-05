@@ -36,7 +36,8 @@ use config::{
     PoseBindings,
 };
 use handrail::myo_mapping::{
-    MappingPrompt, MappingQuality, MappingRecommendation, MappingSample, recommend_mapping,
+    MappingPrompt, MappingQuality, MappingRecommendation, MappingSample,
+    recommend_mapping_with_arm_signs,
 };
 use handrail::spatial::{DeviceKind, DeviceState, DeviceStatus, SourceTarget};
 use ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
@@ -237,6 +238,8 @@ struct MappingLabState {
     prompt_index: usize,
     samples: Vec<MappingSample>,
     recommendation: Option<MappingRecommendation>,
+    arm_sign_x: f32,
+    arm_sign_y: f32,
 }
 
 const MAPPING_PROMPTS: [MappingPrompt; 5] = [
@@ -254,6 +257,8 @@ impl MappingLabState {
             prompt_index: 0,
             samples: Vec::new(),
             recommendation: None,
+            arm_sign_x: 1.0,
+            arm_sign_y: 1.0,
         }
     }
 
@@ -262,6 +267,8 @@ impl MappingLabState {
     }
 
     fn record(&mut self, imu: &ImuTelemetry) {
+        self.arm_sign_x = imu.arm_sign_x;
+        self.arm_sign_y = imu.arm_sign_y;
         if self.recommendation.is_some() {
             return;
         }
@@ -312,7 +319,12 @@ impl MappingLabState {
             self.prompt_index += 1;
             self.recommendation = None;
         } else if self.has_samples_for_all_prompts() {
-            self.recommendation = Some(recommend_mapping(&self.samples, base));
+            self.recommendation = Some(recommend_mapping_with_arm_signs(
+                &self.samples,
+                base,
+                self.arm_sign_x,
+                self.arm_sign_y,
+            ));
         } else {
             self.recommendation = None;
         }
@@ -1568,6 +1580,8 @@ mod tests {
             engaged: true,
             bias_gyro: [1.0, 2.0, 3.0],
             at_rest: false,
+            arm_sign_x: 1.0,
+            arm_sign_y: 1.0,
         }
     }
 
@@ -1733,6 +1747,8 @@ mod tests {
             prompt_index: MAPPING_PROMPTS.len() - 1,
             samples: Vec::new(),
             recommendation: None,
+            arm_sign_x: 1.0,
+            arm_sign_y: 1.0,
         };
 
         lab.record(&weak_imu());
@@ -1769,6 +1785,8 @@ mod tests {
                     prompt_index: MAPPING_PROMPTS.len() - 1,
                     samples: Vec::new(),
                     recommendation: Some(test_recommendation()),
+                    arm_sign_x: 1.0,
+                    arm_sign_y: 1.0,
                 },
             });
 
@@ -1795,6 +1813,8 @@ mod tests {
                 prompt_index: MAPPING_PROMPTS.len() - 1,
                 samples: complete_mapping_samples(),
                 recommendation: Some(recommendation),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
             },
         });
 
@@ -1812,6 +1832,8 @@ mod tests {
                 prompt_index: MAPPING_PROMPTS.len() - 1,
                 samples: complete_mapping_samples(),
                 recommendation: Some(test_recommendation()),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
             },
         });
 
@@ -1879,6 +1901,8 @@ mod tests {
                 prompt_index: MAPPING_PROMPTS.len() - 1,
                 samples: Vec::new(),
                 recommendation: Some(test_recommendation()),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
             },
         });
 
@@ -1899,11 +1923,32 @@ mod tests {
             prompt_index: MAPPING_PROMPTS.len() - 1,
             samples: complete_mapping_samples(),
             recommendation: None,
+            arm_sign_x: 1.0,
+            arm_sign_y: 1.0,
         };
 
         lab.advance_prompt(&ImuConfig::default());
 
         assert!(lab.recommendation.is_some());
+    }
+
+    #[test]
+    fn mapping_lab_recommendation_uses_latest_arm_signs() {
+        let mut lab = MappingLabState::new();
+        let imu = ImuTelemetry {
+            arm_sign_x: -1.0,
+            arm_sign_y: 1.0,
+            ..test_imu()
+        };
+
+        lab.record(&imu);
+        lab.prompt_index = MAPPING_PROMPTS.len() - 1;
+        lab.samples = complete_mapping_samples();
+        lab.advance_prompt(&ImuConfig::default());
+
+        let rec = lab.recommendation.expect("expected good recommendation");
+        assert_eq!(rec.quality, MappingQuality::Good);
+        assert!(rec.config.gyro_invert_x);
     }
 
     #[test]

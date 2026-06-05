@@ -707,16 +707,17 @@ async fn handle_ble_event(
             // axis mapping in Disabled mode. Only the actual uinput cursor
             // write is gated on pointer_active, so the cursor doesn't move
             // unless we're in Mouse mode AND engagement-required is met.
-            let (dx, dy, bias_gyro, at_rest) = {
+            let (dx, dy, bias_gyro, at_rest, arm_sign_x, arm_sign_y) = {
                 let mut ip = imu_proc.lock().await;
                 let (dx, dy) = ip.process(imu.orientation, imu.gyroscope);
                 let bias = ip.bias();
                 let at_rest = ip.is_at_rest();
+                let (arm_sign_x, arm_sign_y) = ip.arm_axis_signs();
                 drop(ip);
                 if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
                     error!("Failed to move cursor: {e:#}");
                 }
-                (dx, dy, bias, at_rest)
+                (dx, dy, bias, at_rest, arm_sign_x, arm_sign_y)
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
@@ -733,6 +734,8 @@ async fn handle_ble_event(
                     engaged,
                     bias_gyro,
                     at_rest,
+                    arm_sign_x,
+                    arm_sign_y,
                 }));
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::myo_motion_event(
                     dx,

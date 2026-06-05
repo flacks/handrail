@@ -39,7 +39,18 @@ const MIN_REPEAT_COSINE_SIMILARITY: f32 = 0.80;
 const MAX_SKEW_RATIO: f32 = 0.75;
 
 pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> MappingRecommendation {
+    recommend_mapping_with_arm_signs(samples, base, 1.0, 1.0)
+}
+
+pub fn recommend_mapping_with_arm_signs(
+    samples: &[MappingSample],
+    base: &ImuConfig,
+    arm_sign_x: f32,
+    arm_sign_y: f32,
+) -> MappingRecommendation {
     let mut config = base.clone();
+    let arm_sign_x = normalize_arm_sign(arm_sign_x);
+    let arm_sign_y = normalize_arm_sign(arm_sign_y);
 
     if samples
         .iter()
@@ -159,8 +170,8 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
-    let gyro_invert_x = component(x_vector, x_axis) < 0.0;
-    let gyro_invert_y = component(y_vector, y_axis) < 0.0;
+    let gyro_invert_x = component(x_vector, x_axis) * arm_sign_x < 0.0;
+    let gyro_invert_y = component(y_vector, y_axis) * arm_sign_y < 0.0;
 
     let x_mag = component(x_vector, x_axis).abs().max(1.0);
     let y_mag = component(y_vector, y_axis).abs().max(1.0);
@@ -178,10 +189,10 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
-    let x_intended = signed_component(x_vector, x_axis, gyro_invert_x) * gyro_gain_x;
-    let x_leaked_y = signed_component(x_vector, y_axis, gyro_invert_y) * gyro_gain_y;
-    let y_intended = signed_component(y_vector, y_axis, gyro_invert_y) * gyro_gain_y;
-    let y_leaked_x = signed_component(y_vector, x_axis, gyro_invert_x) * gyro_gain_x;
+    let x_intended = signed_component(x_vector, x_axis, gyro_invert_x) * arm_sign_x * gyro_gain_x;
+    let x_leaked_y = signed_component(x_vector, y_axis, gyro_invert_y) * arm_sign_y * gyro_gain_y;
+    let y_intended = signed_component(y_vector, y_axis, gyro_invert_y) * arm_sign_y * gyro_gain_y;
+    let y_leaked_x = signed_component(y_vector, x_axis, gyro_invert_x) * arm_sign_x * gyro_gain_x;
 
     let skew_y_from_x = safe_ratio(-x_leaked_y, x_intended);
     let skew_x_from_y = safe_ratio(-y_leaked_x, y_intended);
@@ -220,6 +231,14 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         y_axis.as_str()
     );
     recommendation(config, MappingQuality::Good, x_axis, y_axis, explanation)
+}
+
+fn normalize_arm_sign(sign: f32) -> f32 {
+    if sign.is_finite() && sign < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 fn average_for(samples: &[MappingSample], prompt: MappingPrompt) -> Option<[f32; 3]> {
@@ -469,6 +488,71 @@ mod tests {
             "positive Y leakage after inverted X should be corrected by negative skew, got {}",
             rec.config.gyro_skew_y_from_x
         );
+    }
+
+    #[test]
+    fn recommendation_accounts_for_runtime_arm_signs() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 4.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -3.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 2.0, -35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, -1.0, 37.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.2, 0.1, 0.3],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping_with_arm_signs(&samples, &base_config(), -1.0, 1.0);
+
+        assert_eq!(rec.quality, MappingQuality::Good);
+        assert!(rec.config.gyro_invert_x);
+        assert!(!rec.config.gyro_invert_y);
+
+        let right_after_mapping = runtime_mapped_axes([0.0, 42.0, 4.0], &rec.config, -1.0, 1.0);
+        let down_after_mapping = runtime_mapped_axes([0.0, -1.0, 37.0], &rec.config, -1.0, 1.0);
+        assert!(
+            right_after_mapping.0 > 0.0,
+            "right vector should map positive X"
+        );
+        assert!(
+            down_after_mapping.1 > 0.0,
+            "down vector should map positive Y"
+        );
+    }
+
+    fn runtime_mapped_axes(gyro: [f32; 3], cfg: &ImuConfig, sx: f32, sy: f32) -> (f32, f32) {
+        let mut x = component(gyro, cfg.gyro_x_axis);
+        let mut y = component(gyro, cfg.gyro_y_axis);
+        if cfg.gyro_invert_x {
+            x = -x;
+        }
+        if cfg.gyro_invert_y {
+            y = -y;
+        }
+        x *= sx * cfg.gyro_gain_x;
+        y *= sy * cfg.gyro_gain_y;
+        (
+            x + y * cfg.gyro_skew_x_from_y,
+            y + x * cfg.gyro_skew_y_from_x,
+        )
     }
 
     #[test]

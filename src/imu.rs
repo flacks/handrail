@@ -172,6 +172,10 @@ impl ImuProcessor {
         self.at_rest
     }
 
+    pub fn arm_axis_signs(&self) -> (f32, f32) {
+        self.arm.axis_signs()
+    }
+
     /// Process one IMU frame. Returns (dx, dy) pixel deltas.
     pub fn process(&mut self, orientation: [f32; 4], gyroscope: [f32; 3]) -> (i32, i32) {
         // Bias-correct first; rest detection and downstream output all use

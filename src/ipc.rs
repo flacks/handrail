@@ -71,6 +71,8 @@ pub struct ImuTelemetry {
     pub bias_gyro: [f32; 3],
     /// True while the daemon's rest gate is suppressing cursor motion.
     pub at_rest: bool,
+    pub arm_sign_x: f32,
+    pub arm_sign_y: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +123,8 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 b.set_pointer_active(i.pointer_active);
                 b.set_engaged(i.engaged);
                 b.set_at_rest(i.at_rest);
+                b.set_arm_sign_x(i.arm_sign_x);
+                b.set_arm_sign_y(i.arm_sign_y);
                 set_f32_list(b.reborrow().init_orientation(4), &i.orientation);
                 set_f32_list(b.reborrow().init_gyroscope(3), &i.gyroscope);
                 set_f32_list(b.reborrow().init_accelerometer(3), &i.accelerometer);
@@ -400,6 +404,8 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 engaged: b.get_engaged(),
                 bias_gyro,
                 at_rest: b.get_at_rest(),
+                arm_sign_x: b.get_arm_sign_x(),
+                arm_sign_y: b.get_arm_sign_y(),
             })
         }
         Which::Pose(b) => {
@@ -728,6 +734,8 @@ mod tests {
             engaged: true,
             bias_gyro: [0.5, -0.25, 0.1],
             at_rest: true,
+            arm_sign_x: -1.0,
+            arm_sign_y: 1.0,
         });
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
@@ -745,9 +753,38 @@ mod tests {
                 assert!(i.pointer_active);
                 assert!(i.engaged);
                 assert!(i.at_rest);
+                assert_eq!(i.arm_sign_x, -1.0);
+                assert_eq!(i.arm_sign_y, 1.0);
                 assert!((i.bias_gyro[0] - 0.5).abs() < 1e-5);
                 assert!((i.bias_gyro[1] - -0.25).abs() < 1e-5);
                 assert_eq!(i.orientation, [1.0, 0.0, 0.0, 0.0]);
+            }
+            other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn imu_telemetry_missing_arm_signs_default_to_neutral() {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut root = msg.init_root::<schema::telemetry::Builder>();
+            let mut imu = root.reborrow().init_imu();
+            imu.set_frame(8);
+            set_f32_list(imu.reborrow().init_orientation(4), &[1.0, 0.0, 0.0, 0.0]);
+            set_f32_list(imu.reborrow().init_gyroscope(3), &[1.0, 2.0, 3.0]);
+            set_f32_list(imu.reborrow().init_accelerometer(3), &[0.0, 0.0, 1.0]);
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, msg).await.unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+        match back {
+            Telemetry::Imu(i) => {
+                assert_eq!(i.arm_sign_x, 1.0);
+                assert_eq!(i.arm_sign_y, 1.0);
             }
             other => panic!("wrong variant: {:?}", other),
         }
