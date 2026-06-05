@@ -127,6 +127,42 @@ fn source_buttons(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusSummary {
+    title: &'static str,
+    primary: String,
+    secondary: String,
+}
+
+fn ipc_summary(status: &str, battery: Option<u8>) -> StatusSummary {
+    StatusSummary {
+        title: "IPC",
+        primary: status.to_string(),
+        secondary: battery
+            .map(|level| format!("battery {level}%"))
+            .unwrap_or_else(|| "battery unknown".into()),
+    }
+}
+
+fn device_summary(devices: &[handrail::spatial::DeviceStatus], kind: DeviceKind) -> StatusSummary {
+    let title = match kind {
+        DeviceKind::Myo => "Myo",
+        DeviceKind::Leap => "Leap",
+    };
+    match devices.iter().find(|device| device.kind == kind) {
+        Some(device) => StatusSummary {
+            title,
+            primary: device.state.as_str().to_string(),
+            secondary: device.message.clone(),
+        },
+        None => StatusSummary {
+            title,
+            primary: "waiting".into(),
+            secondary: "snapshot pending".into(),
+        },
+    }
+}
+
 fn control_band(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
     let battery = app
         .battery
@@ -659,6 +695,33 @@ mod tests {
             control_band_height(ControlBandLayout::Compact)
                 > control_band_height(ControlBandLayout::Wide)
         );
+    }
+
+    #[test]
+    fn ipc_summary_preserves_full_status_text() {
+        let summary = ipc_summary("disconnected (disabled)", Some(72));
+
+        assert_eq!(summary.title, "IPC");
+        assert_eq!(summary.primary, "disconnected (disabled)");
+        assert_eq!(summary.secondary, "battery 72%");
+    }
+
+    #[test]
+    fn device_summary_preserves_disabled_message() {
+        let devices = vec![handrail::spatial::DeviceStatus {
+            kind: DeviceKind::Myo,
+            state: DeviceState::Disabled,
+            label: "Myo armband".into(),
+            message: "disabled".into(),
+            battery: None,
+            quality: None,
+        }];
+
+        let summary = device_summary(&devices, DeviceKind::Myo);
+
+        assert_eq!(summary.title, "Myo");
+        assert_eq!(summary.primary, "disabled");
+        assert_eq!(summary.secondary, "disabled");
     }
 
     #[test]
