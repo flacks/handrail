@@ -246,6 +246,7 @@ const MAPPING_PROMPTS: [MappingPrompt; 5] = [
     MappingPrompt::MoveDown,
     MappingPrompt::HoldStill,
 ];
+const MIN_MAPPING_CAPTURE_MAGNITUDE: f32 = 8.0;
 
 impl MappingLabState {
     fn new() -> Self {
@@ -269,6 +270,11 @@ impl MappingLabState {
             imu.gyroscope[1] - imu.bias_gyro[1],
             imu.gyroscope[2] - imu.bias_gyro[2],
         ];
+        if self.current_prompt() != MappingPrompt::HoldStill
+            && gyro_magnitude(gyro) < MIN_MAPPING_CAPTURE_MAGNITUDE
+        {
+            return;
+        }
         self.samples.push(MappingSample {
             prompt: self.current_prompt(),
             gyro,
@@ -288,11 +294,20 @@ impl MappingLabState {
             .all(|prompt| self.samples.iter().any(|sample| sample.prompt == *prompt))
     }
 
+    fn has_sample_for_current_prompt(&self) -> bool {
+        let prompt = self.current_prompt();
+        self.samples.iter().any(|sample| sample.prompt == prompt)
+    }
+
     fn can_finish(&self) -> bool {
         self.has_samples_for_all_prompts() && self.recommendation.is_some()
     }
 
     fn advance_prompt(&mut self, base: &ImuConfig) {
+        if !self.has_sample_for_current_prompt() {
+            self.recommendation = None;
+            return;
+        }
         if self.prompt_index + 1 < MAPPING_PROMPTS.len() {
             self.prompt_index += 1;
             self.recommendation = None;
@@ -302,6 +317,10 @@ impl MappingLabState {
             self.recommendation = None;
         }
     }
+}
+
+fn gyro_magnitude(gyro: [f32; 3]) -> f32 {
+    (gyro[0].powi(2) + gyro[1].powi(2) + gyro[2].powi(2)).sqrt()
 }
 
 fn source_toggle_command(source: DeviceKind, enabled: bool) -> Command {
@@ -1448,6 +1467,15 @@ mod tests {
         }
     }
 
+    fn weak_imu() -> ImuTelemetry {
+        ImuTelemetry {
+            gyroscope: [1.0, 2.0, 3.0],
+            bias_gyro: [0.0, 0.0, 0.0],
+            at_rest: true,
+            ..test_imu()
+        }
+    }
+
     fn test_recommendation() -> MappingRecommendation {
         MappingRecommendation {
             config: ImuConfig::default(),
@@ -1507,6 +1535,50 @@ mod tests {
 
         assert_eq!(lab.samples.len(), 1);
         assert_eq!(lab.samples[0].gyro, [9.0, 23.0, -8.0]);
+    }
+
+    #[test]
+    fn mapping_lab_does_not_advance_without_current_prompt_sample() {
+        let mut lab = MappingLabState::new();
+
+        lab.advance_prompt(&ImuConfig::default());
+
+        assert_eq!(lab.current_prompt(), MappingPrompt::MoveRight);
+        assert!(lab.recommendation.is_none());
+    }
+
+    #[test]
+    fn mapping_lab_advances_after_current_prompt_sample() {
+        let mut lab = MappingLabState::new();
+
+        lab.record(&test_imu());
+        lab.advance_prompt(&ImuConfig::default());
+
+        assert_eq!(lab.current_prompt(), MappingPrompt::MoveLeft);
+        assert!(lab.recommendation.is_none());
+    }
+
+    #[test]
+    fn weak_movement_prompt_frame_is_ignored() {
+        let mut lab = MappingLabState::new();
+
+        lab.record(&weak_imu());
+
+        assert!(lab.samples.is_empty());
+    }
+
+    #[test]
+    fn weak_hold_still_frame_is_recorded() {
+        let mut lab = MappingLabState {
+            prompt_index: MAPPING_PROMPTS.len() - 1,
+            samples: Vec::new(),
+            recommendation: None,
+        };
+
+        lab.record(&weak_imu());
+
+        assert_eq!(lab.samples.len(), 1);
+        assert_eq!(lab.samples[0].prompt, MappingPrompt::HoldStill);
     }
 
     #[test]
