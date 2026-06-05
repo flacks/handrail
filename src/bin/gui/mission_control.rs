@@ -8,8 +8,9 @@ use iced::{Color, ContentFit, Element, Length, Size};
 const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
-const LANDSCAPE_CONTROL_BAND_HEIGHT: f32 = 168.0;
-const PORTRAIT_CONTROL_BAND_HEIGHT: f32 = 260.0;
+const WIDE_CONTROL_BAND_HEIGHT: f32 = 168.0;
+const COMPACT_CONTROL_BAND_HEIGHT: f32 = 236.0;
+const NARROW_CONTROL_BAND_HEIGHT: f32 = 360.0;
 const CARD_MIN_HEIGHT: f32 = 188.0;
 const PREVIEW_HEIGHT: f32 = 132.0;
 
@@ -19,12 +20,20 @@ enum DeckLayout {
     Landscape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlBandLayout {
+    Wide,
+    Compact,
+    Narrow,
+}
+
 pub fn view(app: &App) -> Element<'_, Message> {
     responsive(move |size| instrument_deck(app, size)).into()
 }
 
 fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
     let layout = deck_layout_for(size);
+    let control_layout = control_band_layout_for(size);
     let deck: Element<'_, Message> = match layout {
         DeckLayout::Portrait => column![
             raw_stereo_card(app),
@@ -52,7 +61,7 @@ fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
         .width(Length::Fill);
 
     column![
-        control_band(app, layout),
+        control_band(app, control_layout),
         scrollable(container(scroll_content).width(Length::Fill)).height(Length::Fill),
     ]
     .spacing(PANEL_GAP)
@@ -70,16 +79,27 @@ fn deck_layout_for(size: Size) -> DeckLayout {
     }
 }
 
+fn control_band_layout_for(size: Size) -> ControlBandLayout {
+    if size.width < 560.0 {
+        ControlBandLayout::Narrow
+    } else if size.width < 1120.0 {
+        ControlBandLayout::Compact
+    } else {
+        ControlBandLayout::Wide
+    }
+}
+
 fn fixed_percent(value: Option<f32>) -> String {
     value
         .map(|v| format!("{:>4.0}%", v.clamp(0.0, 1.0) * 100.0))
         .unwrap_or_else(|| " ---%".into())
 }
 
-fn control_band_height(layout: DeckLayout) -> f32 {
+fn control_band_height(layout: ControlBandLayout) -> f32 {
     match layout {
-        DeckLayout::Portrait => PORTRAIT_CONTROL_BAND_HEIGHT,
-        DeckLayout::Landscape => LANDSCAPE_CONTROL_BAND_HEIGHT,
+        ControlBandLayout::Wide => WIDE_CONTROL_BAND_HEIGHT,
+        ControlBandLayout::Compact => COMPACT_CONTROL_BAND_HEIGHT,
+        ControlBandLayout::Narrow => NARROW_CONTROL_BAND_HEIGHT,
     }
 }
 
@@ -107,7 +127,7 @@ fn source_buttons(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
+fn control_band(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
     let battery = app
         .battery
         .map(|level| format!("BAT {:>3}%", level))
@@ -143,8 +163,9 @@ fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
     ]
     .spacing(4)
     .width(match layout {
-        DeckLayout::Portrait => Length::Fixed(188.0),
-        DeckLayout::Landscape => Length::Fixed(220.0),
+        ControlBandLayout::Narrow => Length::Fill,
+        ControlBandLayout::Compact => Length::Fixed(188.0),
+        ControlBandLayout::Wide => Length::Fixed(220.0),
     });
 
     let status = column![
@@ -220,10 +241,12 @@ fn control_band(app: &App, layout: DeckLayout) -> Element<'_, Message> {
     .spacing(8);
 
     let content: Element<'_, Message> = match layout {
-        DeckLayout::Portrait => column![identity, status, portrait_controls]
-            .spacing(8)
-            .into(),
-        DeckLayout::Landscape => row![identity, status, controls].spacing(PANEL_GAP).into(),
+        ControlBandLayout::Narrow | ControlBandLayout::Compact => {
+            column![identity, status, portrait_controls]
+                .spacing(8)
+                .into()
+        }
+        ControlBandLayout::Wide => row![identity, status, controls].spacing(PANEL_GAP).into(),
     };
 
     container(content)
@@ -605,7 +628,36 @@ mod tests {
     #[test]
     fn portrait_control_band_is_taller_than_landscape() {
         assert!(
-            control_band_height(DeckLayout::Portrait) > control_band_height(DeckLayout::Landscape)
+            control_band_height(ControlBandLayout::Narrow)
+                > control_band_height(ControlBandLayout::Wide)
+        );
+    }
+
+    #[test]
+    fn control_band_layout_stacks_at_narrow_widths() {
+        assert_eq!(
+            control_band_layout_for(Size::new(420.0, 720.0)),
+            ControlBandLayout::Narrow
+        );
+    }
+
+    #[test]
+    fn control_band_layout_uses_compact_between_narrow_and_wide() {
+        assert_eq!(
+            control_band_layout_for(Size::new(900.0, 700.0)),
+            ControlBandLayout::Compact
+        );
+    }
+
+    #[test]
+    fn narrow_control_band_is_tallest() {
+        assert!(
+            control_band_height(ControlBandLayout::Narrow)
+                > control_band_height(ControlBandLayout::Compact)
+        );
+        assert!(
+            control_band_height(ControlBandLayout::Compact)
+                > control_band_height(ControlBandLayout::Wide)
         );
     }
 
