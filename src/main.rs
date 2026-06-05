@@ -124,6 +124,11 @@ struct SharedState {
     last_leap_primitives: Option<LeapPrimitiveTelemetry>,
 }
 
+struct MyoTaskHandle {
+    join: tokio::task::JoinHandle<()>,
+    command_tx: mpsc::Sender<BleCommand>,
+}
+
 fn daemon_status_from_state(snap: &SharedState) -> spatial::DaemonStatus {
     let mut devices = Vec::new();
     devices.push(DeviceStatus {
@@ -172,6 +177,19 @@ fn choose_save_path(
         Some(path) if !path.starts_with("/nix/store") => path,
         _ => default_path.unwrap_or_else(|| PathBuf::from("config.toml")),
     }
+}
+
+fn spawn_myo_task(
+    device_address: Option<String>,
+    event_tx: mpsc::Sender<ble::MyoEvent>,
+) -> MyoTaskHandle {
+    let (command_tx, command_rx) = mpsc::channel::<BleCommand>(16);
+    let join = tokio::spawn(async move {
+        if let Err(e) = ble::run(device_address, event_tx, command_rx).await {
+            error!("BLE task fatal error: {e:#}");
+        }
+    });
+    MyoTaskHandle { join, command_tx }
 }
 
 #[tokio::main]
@@ -280,20 +298,15 @@ async fn main() -> Result<()> {
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(64);
     let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
-    let (ble_cmd_tx, ble_cmd_rx) = mpsc::channel::<BleCommand>(16);
 
-    let _ble_evt_tx_keepalive = if myo_enabled {
-        let device_address = cfg.device_address.clone();
-        tokio::spawn(async move {
-            if let Err(e) = ble::run(device_address, ble_evt_tx, ble_cmd_rx).await {
-                error!("BLE task fatal error: {e:#}");
-            }
-        });
-        None
+    let mut myo_task = if myo_enabled {
+        Some(spawn_myo_task(
+            cfg.device_address.clone(),
+            ble_evt_tx.clone(),
+        ))
     } else {
         info!("Myo source disabled; BLE task not started");
-        drop(ble_cmd_rx);
-        Some(ble_evt_tx)
+        None
     };
 
     if cfg.sources.leap.enabled {
@@ -432,17 +445,20 @@ async fn main() -> Result<()> {
         tokio::select! {
             event = ble_evt_rx.recv() => {
                 match event {
-                    Some(e) => handle_ble_event(
-                        e,
-                        &mouse,
-                        &imu_proc,
-                        &gesture_proc,
-                        &state,
-                        &telemetry_tx,
-                        &ble_cmd_tx,
-                        &control_tx,
-                        &mut imu_frame_count,
-                    ).await,
+                    Some(e) => {
+                        let ble_cmd_tx = myo_task.as_ref().map(|task| task.command_tx.clone());
+                        handle_ble_event(
+                            e,
+                            &mouse,
+                            &imu_proc,
+                            &gesture_proc,
+                            &state,
+                            &telemetry_tx,
+                            ble_cmd_tx.as_ref(),
+                            &control_tx,
+                            &mut imu_frame_count,
+                        ).await;
+                    }
                     None => {
                         error!("BLE event channel closed unexpectedly");
                         break;
@@ -460,7 +476,9 @@ async fn main() -> Result<()> {
                         &live_config,
                         &state,
                         &saved_config_path,
-                        &ble_cmd_tx,
+                        &mut myo_task,
+                        &ble_evt_tx,
+                        &cfg.device_address,
                         &telemetry_tx,
                     ).await;
                 }
@@ -478,24 +496,61 @@ async fn handle_ble_event(
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
     state: &Arc<Mutex<SharedState>>,
     telemetry_tx: &broadcast::Sender<Telemetry>,
-    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    ble_cmd_tx: Option<&mpsc::Sender<BleCommand>>,
     control_tx: &mpsc::Sender<ControlMsg>,
     imu_frame_count: &mut u64,
 ) {
     match event {
-        ble::MyoEvent::Connected(addr) => {
-            info!("Myo connected: {addr}");
+        ble::MyoEvent::Hunting { message } => {
+            info!("Myo hunting: {message}");
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.myo_state = DeviceState::Hunting;
+                guard.myo_message = message.clone();
+                guard.last_status = StatusTelemetry {
+                    connected: false,
+                    address: None,
+                    message,
+                };
+                daemon_status_from_state(&guard)
+            };
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
+        }
+
+        ble::MyoEvent::Streaming(addr) => {
+            info!("Myo streaming: {addr}");
             imu_proc.lock().await.reset();
             *imu_frame_count = 0;
             let status = StatusTelemetry {
                 connected: true,
                 address: Some(addr.to_string()),
-                message: "connected".to_string(),
+                message: "streaming".to_string(),
             };
             let daemon_status = {
                 let mut guard = state.lock().await;
-                guard.myo_state = DeviceState::Connected;
-                guard.myo_message = "connected".into();
+                guard.myo_state = DeviceState::Streaming;
+                guard.myo_message = "streaming".into();
+                guard.last_status = status.clone();
+                daemon_status_from_state(&guard)
+            };
+            let _ = telemetry_tx.send(Telemetry::Status(status));
+            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
+        }
+
+        ble::MyoEvent::Disabled => {
+            info!("Myo disabled");
+            imu_proc.lock().await.reset();
+            *imu_frame_count = 0;
+            let status = StatusTelemetry {
+                connected: false,
+                address: None,
+                message: "disabled".to_string(),
+            };
+            let daemon_status = {
+                let mut guard = state.lock().await;
+                guard.myo_enabled = false;
+                guard.myo_state = DeviceState::Disabled;
+                guard.myo_message = "disabled".into();
                 guard.last_status = status.clone();
                 daemon_status_from_state(&guard)
             };
@@ -653,7 +708,7 @@ async fn apply_actions(
     mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
-    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    ble_cmd_tx: Option<&mpsc::Sender<BleCommand>>,
     control_tx: &mpsc::Sender<ControlMsg>,
     actions: Vec<Action>,
 ) {
@@ -667,7 +722,9 @@ async fn apply_actions(
             Action::MiddleButton(ButtonState::Released) => mouse.lock().await.middle_button(false),
             Action::Scroll(delta) => mouse.lock().await.scroll(delta),
             Action::Vibrate(kind) => {
-                let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
+                if let Some(ble_cmd_tx) = ble_cmd_tx {
+                    let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
+                }
                 Ok(())
             }
             Action::ArmDetected { arm, x_direction } => {
@@ -705,7 +762,9 @@ async fn handle_control(
     live_config: &Arc<Mutex<config::Config>>,
     state: &Arc<Mutex<SharedState>>,
     saved_config_path: &Option<PathBuf>,
-    ble_cmd_tx: &mpsc::Sender<BleCommand>,
+    myo_task: &mut Option<MyoTaskHandle>,
+    ble_evt_tx: &mpsc::Sender<ble::MyoEvent>,
+    myo_device_address: &Option<String>,
     telemetry_tx: &broadcast::Sender<Telemetry>,
 ) {
     match ctl {
@@ -754,6 +813,31 @@ async fn handle_control(
         }
         ControlMsg::SetSourceTarget(source, target) => {
             let enabled = target.enabled();
+            {
+                let mut config = live_config.lock().await;
+                match source {
+                    DeviceKind::Myo => config.sources.myo.enabled = enabled,
+                    DeviceKind::Leap => config.sources.leap.enabled = enabled,
+                }
+            }
+            if matches!(source, DeviceKind::Myo) {
+                match target {
+                    SourceTarget::Enabled => {
+                        if myo_task.is_none() {
+                            *myo_task = Some(spawn_myo_task(
+                                myo_device_address.clone(),
+                                ble_evt_tx.clone(),
+                            ));
+                        }
+                    }
+                    SourceTarget::Disabled => {
+                        if let Some(task) = myo_task.take() {
+                            task.join.abort();
+                        }
+                        let _ = ble_evt_tx.send(ble::MyoEvent::Disabled).await;
+                    }
+                }
+            }
             let daemon_status = {
                 let mut guard = state.lock().await;
                 match source {
@@ -765,13 +849,12 @@ async fn handle_control(
                             DeviceState::Disabled
                         };
                         guard.myo_message = guard.myo_state.as_str().into();
-                        if !enabled {
-                            guard.last_status = StatusTelemetry {
-                                connected: false,
-                                address: None,
-                                message: "disabled".into(),
-                            };
-                        }
+                        guard.last_status = StatusTelemetry {
+                            connected: false,
+                            address: None,
+                            message: guard.myo_message.clone(),
+                        };
+                        guard.last_battery = None;
                     }
                     DeviceKind::Leap => {
                         guard.leap_enabled = enabled;
@@ -810,7 +893,9 @@ async fn handle_control(
             }
         }
         ControlMsg::Vibrate(kind) => {
-            let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
+            if let Some(task) = myo_task.as_ref() {
+                let _ = task.command_tx.send(BleCommand::Vibrate(kind)).await;
+            }
         }
         ControlMsg::SendSnapshot => {
             let snap = state.lock().await;

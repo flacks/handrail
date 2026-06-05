@@ -23,18 +23,54 @@ use crate::protocol::{
     char_battery_level, char_classifier_event, char_command, char_imu_data, myo_service_info_uuid,
     parse_classifier_event, parse_imu,
 };
+use crate::spatial::DeviceState;
 // VibrationKind used in initialize_myo (connection confirmation vibrate)
 
 /// Events emitted from the BLE layer to the main event loop.
 #[derive(Debug)]
 pub enum MyoEvent {
-    Connected(Address),
+    Hunting {
+        message: String,
+    },
+    Streaming(Address),
+    Disabled,
     Disconnected,
     Imu(ImuData),
     Classifier(ClassifierEvent),
     /// Battery level in percent (0..=100). Emitted once on connect and then
     /// on each notification from the Battery Service.
     Battery(u8),
+}
+
+#[derive(Debug, Clone)]
+pub struct MyoLifecycleState {
+    pub device_state: DeviceState,
+    pub address: Option<String>,
+    pub message: String,
+}
+
+impl Default for MyoLifecycleState {
+    fn default() -> Self {
+        Self {
+            device_state: DeviceState::Disconnected,
+            address: None,
+            message: "disconnected".into(),
+        }
+    }
+}
+
+impl MyoLifecycleState {
+    pub fn on_connecting(&mut self, address: String) {
+        self.device_state = DeviceState::Hunting;
+        self.message = format!("connecting to {address}");
+        self.address = Some(address);
+    }
+
+    pub fn on_streaming(&mut self, address: String) {
+        self.device_state = DeviceState::Streaming;
+        self.message = "streaming".into();
+        self.address = Some(address);
+    }
 }
 
 /// Commands the main loop sends to the BLE task — for things that need a
@@ -106,6 +142,14 @@ async fn connect_and_run(
     };
 
     info!("Connecting to Myo at {addr}...");
+    let mut lifecycle = MyoLifecycleState::default();
+    lifecycle.on_connecting(addr.to_string());
+    tx.send(MyoEvent::Hunting {
+        message: lifecycle.message.clone(),
+    })
+    .await
+    .context("Event channel closed")?;
+
     let device = adapter
         .device(addr)
         .context("Failed to get device handle")?;
@@ -123,9 +167,6 @@ async fn connect_and_run(
     }
 
     info!("Connected to Myo. Discovering services...");
-    tx.send(MyoEvent::Connected(addr))
-        .await
-        .context("Event channel closed")?;
 
     // Dump full GATT table at debug level so we can see exactly what BlueZ reports
     dump_gatt(&device).await;
@@ -204,6 +245,10 @@ async fn connect_and_run(
         };
 
     info!("Subscribed to IMU and classifier streams. Myo is ready.");
+    lifecycle.on_streaming(addr.to_string());
+    tx.send(MyoEvent::Streaming(addr))
+        .await
+        .context("Event channel closed")?;
 
     let mut cmd_rx_guard = cmd_rx.lock().await;
 
@@ -446,4 +491,21 @@ async fn resend_mode(cmd_char: &Characteristic) -> Result<()> {
         .await
         .context("Failed to resend unlock")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spatial::DeviceState;
+
+    #[test]
+    fn myo_ready_is_reported_only_after_stream_setup() {
+        let mut state = MyoLifecycleState::default();
+
+        state.on_connecting("C3:F0:AD:C4:A7:7E".into());
+        assert_eq!(state.device_state, DeviceState::Hunting);
+
+        state.on_streaming("C3:F0:AD:C4:A7:7E".into());
+        assert_eq!(state.device_state, DeviceState::Streaming);
+    }
 }
