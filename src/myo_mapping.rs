@@ -63,6 +63,18 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
             "hold-still samples are missing; retake the prompts".into(),
         );
     };
+    if samples
+        .iter()
+        .any(|sample| sample.prompt == MappingPrompt::HoldStill && !sample.at_rest)
+    {
+        return recommendation(
+            config,
+            MappingQuality::HighStillnessDrift,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "hold-still samples were not stable; redo rest calibration".into(),
+        );
+    }
     if stillness > MAX_STILLNESS_MAGNITUDE {
         return recommendation(
             config,
@@ -109,6 +121,15 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
 
     let x_vector = subtract(right, left);
     let y_vector = subtract(down, up);
+    if !vector_is_finite(x_vector) || !vector_is_finite(y_vector) {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "movement samples are invalid; retake the prompts".into(),
+        );
+    }
     let (x_axis, x_score) = dominant_axis(x_vector);
     let (y_axis, y_score) = dominant_axis(y_vector);
 
@@ -138,34 +159,58 @@ pub fn recommend_mapping(samples: &[MappingSample], base: &ImuConfig) -> Mapping
         );
     }
 
-    config.pointing_mode = PointingMode::Gyro;
-    config.gyro_x_axis = x_axis;
-    config.gyro_y_axis = y_axis;
-    config.gyro_invert_x = component(x_vector, x_axis) < 0.0;
-    config.gyro_invert_y = component(y_vector, y_axis) < 0.0;
+    let gyro_invert_x = component(x_vector, x_axis) < 0.0;
+    let gyro_invert_y = component(y_vector, y_axis) < 0.0;
 
     let x_mag = component(x_vector, x_axis).abs().max(1.0);
     let y_mag = component(y_vector, y_axis).abs().max(1.0);
     let target = ((x_mag + y_mag) * 0.5).max(1.0);
-    config.gyro_gain_x = (target / x_mag).clamp(0.25, 4.0);
-    config.gyro_gain_y = (target / y_mag).clamp(0.25, 4.0);
+    let gyro_gain_x = (target / x_mag).clamp(0.25, 4.0);
+    let gyro_gain_y = (target / y_mag).clamp(0.25, 4.0);
 
-    let x_intended = signed_component(x_vector, x_axis, config.gyro_invert_x) * config.gyro_gain_x;
-    let x_leaked_y = signed_component(x_vector, y_axis, config.gyro_invert_y) * config.gyro_gain_y;
-    let y_intended = signed_component(y_vector, y_axis, config.gyro_invert_y) * config.gyro_gain_y;
-    let y_leaked_x = signed_component(y_vector, x_axis, config.gyro_invert_x) * config.gyro_gain_x;
+    if !gyro_gain_x.is_finite() || !gyro_gain_y.is_finite() {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "movement samples are invalid; retake the prompts".into(),
+        );
+    }
+
+    let x_intended = signed_component(x_vector, x_axis, gyro_invert_x) * gyro_gain_x;
+    let x_leaked_y = signed_component(x_vector, y_axis, gyro_invert_y) * gyro_gain_y;
+    let y_intended = signed_component(y_vector, y_axis, gyro_invert_y) * gyro_gain_y;
+    let y_leaked_x = signed_component(y_vector, x_axis, gyro_invert_x) * gyro_gain_x;
 
     let skew_y_from_x = safe_ratio(-x_leaked_y, x_intended);
     let skew_x_from_y = safe_ratio(-y_leaked_x, y_intended);
+    if !skew_y_from_x.is_finite() || !skew_x_from_y.is_finite() {
+        return recommendation(
+            config,
+            MappingQuality::AmbiguousDirection,
+            GyroAxis::Y,
+            GyroAxis::Z,
+            "movement samples are invalid; retake the prompts".into(),
+        );
+    }
     if skew_y_from_x.abs() > MAX_SKEW_RATIO || skew_x_from_y.abs() > MAX_SKEW_RATIO {
         return recommendation(
-            base.clone(),
+            config,
             MappingQuality::AmbiguousDirection,
             x_axis,
             y_axis,
             "movement was too diagonal; retake the prompts".into(),
         );
     }
+
+    config.pointing_mode = PointingMode::Gyro;
+    config.gyro_x_axis = x_axis;
+    config.gyro_y_axis = y_axis;
+    config.gyro_invert_x = gyro_invert_x;
+    config.gyro_invert_y = gyro_invert_y;
+    config.gyro_gain_x = gyro_gain_x;
+    config.gyro_gain_y = gyro_gain_y;
     config.gyro_skew_y_from_x = skew_y_from_x;
     config.gyro_skew_x_from_y = skew_x_from_y;
 
@@ -275,6 +320,10 @@ fn subtract(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn magnitude(v: [f32; 3]) -> f32 {
     (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt()
+}
+
+fn vector_is_finite(v: [f32; 3]) -> bool {
+    v.iter().all(|value| value.is_finite())
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -602,6 +651,45 @@ mod tests {
     }
 
     #[test]
+    fn rejects_extreme_finite_samples_that_overflow_derived_math() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, f32::MAX, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -f32::MAX, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::AmbiguousDirection);
+        assert!(rec.config.gyro_gain_x.is_finite());
+        assert!(rec.config.gyro_gain_y.is_finite());
+        assert!(rec.config.gyro_skew_x_from_y.is_finite());
+        assert!(rec.config.gyro_skew_y_from_x.is_finite());
+    }
+
+    #[test]
     fn rejects_missing_hold_still_samples() {
         let samples = vec![
             MappingSample {
@@ -742,6 +830,41 @@ mod tests {
             MappingSample {
                 prompt: MappingPrompt::HoldStill,
                 gyro: [0.0, -20.0, 0.0],
+                at_rest: false,
+            },
+        ];
+
+        let rec = recommend_mapping(&samples, &base_config());
+
+        assert_eq!(rec.quality, MappingQuality::HighStillnessDrift);
+    }
+
+    #[test]
+    fn rejects_hold_still_samples_that_are_not_at_rest() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, 0.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 0.0, -40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, 0.0, 40.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.0, 0.0, 0.0],
                 at_rest: false,
             },
         ];
