@@ -207,6 +207,26 @@ pub struct ImuConfig {
     #[serde(default)]
     pub gyro_invert_y: bool,
 
+    /// Per-axis multiplier applied after gyro axis/sign selection and before
+    /// deadzone/filtering. Used by the orientation mapping lab to balance X/Y.
+    #[serde(default = "defaults::gyro_gain")]
+    pub gyro_gain_x: f32,
+
+    /// Per-axis multiplier applied after gyro axis/sign selection and before
+    /// deadzone/filtering. Used by the orientation mapping lab to balance X/Y.
+    #[serde(default = "defaults::gyro_gain")]
+    pub gyro_gain_y: f32,
+
+    /// Cross-axis correction: amount of mapped Y mixed into X before downstream
+    /// filtering. Neutral default preserves existing behavior.
+    #[serde(default)]
+    pub gyro_skew_x_from_y: f32,
+
+    /// Cross-axis correction: amount of mapped X mixed into Y before downstream
+    /// filtering. Neutral default preserves existing behavior.
+    #[serde(default)]
+    pub gyro_skew_y_from_x: f32,
+
     /// Deadzone in deg/s (or deg/s-equivalent for quaternion mode).
     /// Movements below this are ignored. Filters tremor.
     #[serde(default = "defaults::deadzone_deg_s")]
@@ -248,6 +268,10 @@ impl Default for ImuConfig {
             gyro_y_axis: defaults::gyro_y_axis(),
             gyro_invert_x: false,
             gyro_invert_y: false,
+            gyro_gain_x: defaults::gyro_gain(),
+            gyro_gain_y: defaults::gyro_gain(),
+            gyro_skew_x_from_y: 0.0,
+            gyro_skew_y_from_x: 0.0,
             deadzone_deg_s: defaults::deadzone_deg_s(),
             sensitivity: defaults::sensitivity(),
             curve_exponent: defaults::curve_exponent(),
@@ -500,6 +524,9 @@ mod defaults {
         // (3840-wide). Users with smaller screens can tune down.
         0.18
     }
+    pub fn gyro_gain() -> f32 {
+        1.0
+    }
     pub fn curve_exponent() -> f32 {
         1.4
     }
@@ -555,6 +582,10 @@ mod tests {
         cfg.imu.gyro_invert_y = true;
         cfg.imu.gyro_x_axis = GyroAxis::Z;
         cfg.imu.gyro_y_axis = GyroAxis::X;
+        cfg.imu.gyro_gain_x = 1.25;
+        cfg.imu.gyro_gain_y = 0.85;
+        cfg.imu.gyro_skew_x_from_y = -0.12;
+        cfg.imu.gyro_skew_y_from_x = 0.18;
         cfg.imu.sensitivity = 0.42;
         cfg.gestures.engagement_required = true;
         cfg.gestures.bindings.custom.push(CustomPoseBinding {
@@ -573,6 +604,10 @@ mod tests {
         assert!(loaded.imu.gyro_invert_y);
         assert_eq!(loaded.imu.gyro_x_axis, GyroAxis::Z);
         assert_eq!(loaded.imu.gyro_y_axis, GyroAxis::X);
+        assert!((loaded.imu.gyro_gain_x - 1.25).abs() < 1e-5);
+        assert!((loaded.imu.gyro_gain_y - 0.85).abs() < 1e-5);
+        assert!((loaded.imu.gyro_skew_x_from_y + 0.12).abs() < 1e-5);
+        assert!((loaded.imu.gyro_skew_y_from_x - 0.18).abs() < 1e-5);
         assert!((loaded.imu.sensitivity - 0.42).abs() < 1e-5);
         assert!(loaded.gestures.engagement_required);
         assert_eq!(loaded.gestures.bindings.custom.len(), 1);
@@ -584,6 +619,27 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn old_config_without_mapping_transform_uses_neutral_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+        [imu]
+        pointing_mode = "gyro"
+        gyro_x_axis = "y"
+        gyro_y_axis = "z"
+        gyro_invert_x = false
+        gyro_invert_y = true
+        sensitivity = 0.21
+        "#,
+        )
+        .expect("old config should parse");
+
+        assert_eq!(cfg.imu.gyro_gain_x, 1.0);
+        assert_eq!(cfg.imu.gyro_gain_y, 1.0);
+        assert_eq!(cfg.imu.gyro_skew_x_from_y, 0.0);
+        assert_eq!(cfg.imu.gyro_skew_y_from_x, 0.0);
     }
 
     #[test]

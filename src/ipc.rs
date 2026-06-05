@@ -320,6 +320,10 @@ fn fill_imu_config(mut b: schema::imu_config::Builder, c: &ImuConfig) {
     b.set_gyro_y_axis(c.gyro_y_axis.as_str());
     b.set_gyro_invert_x(c.gyro_invert_x);
     b.set_gyro_invert_y(c.gyro_invert_y);
+    b.set_gyro_gain_x(c.gyro_gain_x);
+    b.set_gyro_gain_y(c.gyro_gain_y);
+    b.set_gyro_skew_x_from_y(c.gyro_skew_x_from_y);
+    b.set_gyro_skew_y_from_x(c.gyro_skew_y_from_x);
 }
 
 fn fill_gesture_config(mut b: schema::gesture_config::Builder, c: &GestureConfig) {
@@ -552,6 +556,10 @@ fn read_imu_config(b: schema::imu_config::Reader<'_>) -> Result<ImuConfig> {
         gyro_y_axis,
         gyro_invert_x: b.get_gyro_invert_x(),
         gyro_invert_y: b.get_gyro_invert_y(),
+        gyro_gain_x: b.get_gyro_gain_x(),
+        gyro_gain_y: b.get_gyro_gain_y(),
+        gyro_skew_x_from_y: b.get_gyro_skew_x_from_y(),
+        gyro_skew_y_from_x: b.get_gyro_skew_y_from_x(),
         deadzone_deg_s: b.get_deadzone_deg_s(),
         sensitivity: b.get_sensitivity(),
         curve_exponent: b.get_curve_exponent(),
@@ -1039,6 +1047,10 @@ mod tests {
             gyro_y_axis: GyroAxis::Z,
             gyro_invert_x: true,
             gyro_invert_y: false,
+            gyro_gain_x: 1.4,
+            gyro_gain_y: 0.75,
+            gyro_skew_x_from_y: -0.22,
+            gyro_skew_y_from_x: 0.31,
             deadzone_deg_s: 12.0,
             sensitivity: 0.07,
             curve_exponent: 1.3,
@@ -1062,6 +1074,10 @@ mod tests {
                 assert_eq!(c.gyro_x_axis, GyroAxis::X);
                 assert!(c.gyro_invert_x);
                 assert!(!c.gyro_invert_y);
+                assert!((c.gyro_gain_x - 1.4).abs() < 1e-5);
+                assert!((c.gyro_gain_y - 0.75).abs() < 1e-5);
+                assert!((c.gyro_skew_x_from_y + 0.22).abs() < 1e-5);
+                assert!((c.gyro_skew_y_from_x - 0.31).abs() < 1e-5);
             }
             _ => panic!("wrong variant"),
         }

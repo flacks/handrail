@@ -129,6 +129,10 @@ struct ImuConfig {
   gyroYAxis        @8 :Text;
   gyroInvertX      @9 :Bool;
   gyroInvertY      @10 :Bool;
+  gyroGainX        @11 :Float32 = 1.0;
+  gyroGainY        @12 :Float32 = 1.0;
+  gyroSkewXFromY   @13 :Float32;
+  gyroSkewYFromX   @14 :Float32;
 }
 
 struct CustomPoseBinding {
