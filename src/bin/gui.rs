@@ -261,6 +261,9 @@ impl MappingLabState {
     }
 
     fn record(&mut self, imu: &ImuTelemetry) {
+        if self.recommendation.is_some() {
+            return;
+        }
         let gyro = [
             imu.gyroscope[0] - imu.bias_gyro[0],
             imu.gyroscope[1] - imu.bias_gyro[1],
@@ -546,18 +549,22 @@ impl App {
 
             Message::GyroXAxis(a) => {
                 self.imu.gyro_x_axis = a;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::GyroYAxis(a) => {
                 self.imu.gyro_y_axis = a;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::ToggleInvertX(v) => {
                 self.imu.gyro_invert_x = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::ToggleInvertY(v) => {
                 self.imu.gyro_invert_y = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
 
@@ -670,18 +677,22 @@ impl App {
             }
             Message::GyroGainX(v) => {
                 self.imu.gyro_gain_x = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::GyroGainY(v) => {
                 self.imu.gyro_gain_y = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::GyroSkewXFromY(v) => {
                 self.imu.gyro_skew_x_from_y = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::GyroSkewYFromX(v) => {
                 self.imu.gyro_skew_y_from_x = v;
+                self.clear_mapping_recommendation();
                 self.push_imu_config()
             }
             Message::AdvanceCalibration => {
@@ -692,6 +703,9 @@ impl App {
                     Some(CalibrationStage::Engage { .. }) => Some(CalibrationStage::MappingLab {
                         lab: MappingLabState::new(),
                     }),
+                    Some(CalibrationStage::MappingLab { lab }) if lab.recommendation.is_none() => {
+                        Some(CalibrationStage::MappingLab { lab })
+                    }
                     Some(CalibrationStage::MappingLab { .. }) => {
                         // Mapping lab → Done: persist the (possibly tweaked)
                         // axis/invert/gain/skew config to disk so the user's
@@ -735,6 +749,12 @@ impl App {
 
     fn push_imu_config(&mut self) -> Task<Message> {
         self.send(Command::SetImuConfig(self.imu.clone()))
+    }
+
+    fn clear_mapping_recommendation(&mut self) {
+        if let Some(CalibrationStage::MappingLab { lab }) = self.calibration.as_mut() {
+            lab.recommendation = None;
+        }
     }
 
     fn push_gesture_config(&mut self) -> Task<Message> {
@@ -1391,6 +1411,32 @@ mod tests {
     use super::*;
     use handrail::spatial::{LeapPreviewTelemetry, LeapPrimitiveTelemetry, RawTelemetry};
 
+    fn test_imu() -> ImuTelemetry {
+        ImuTelemetry {
+            frame: 1,
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            gyroscope: [10.0, 25.0, -5.0],
+            accelerometer: [0.0, 0.0, 1.0],
+            dx: 0,
+            dy: 0,
+            mouse_active: false,
+            pointer_active: false,
+            engaged: true,
+            bias_gyro: [1.0, 2.0, 3.0],
+            at_rest: false,
+        }
+    }
+
+    fn test_recommendation() -> MappingRecommendation {
+        MappingRecommendation {
+            config: ImuConfig::default(),
+            quality: MappingQuality::Good,
+            explanation: "test recommendation".into(),
+            dominant_x_axis: GyroAxis::Y,
+            dominant_y_axis: GyroAxis::Z,
+        }
+    }
+
     #[test]
     fn calibration_motion_stage_uses_directed_mapping_prompts() {
         let source = include_str!("gui.rs");
@@ -1404,24 +1450,67 @@ mod tests {
     #[test]
     fn mapping_lab_records_bias_corrected_gyro_samples() {
         let mut lab = MappingLabState::new();
-        let imu = ImuTelemetry {
-            frame: 1,
-            orientation: [1.0, 0.0, 0.0, 0.0],
-            gyroscope: [10.0, 25.0, -5.0],
-            accelerometer: [0.0, 0.0, 1.0],
-            dx: 0,
-            dy: 0,
-            mouse_active: false,
-            pointer_active: false,
-            engaged: true,
-            bias_gyro: [1.0, 2.0, 3.0],
-            at_rest: false,
-        };
+        let imu = test_imu();
 
         lab.record(&imu);
 
         assert_eq!(lab.samples.len(), 1);
         assert_eq!(lab.samples[0].gyro, [9.0, 23.0, -8.0]);
+    }
+
+    #[test]
+    fn mapping_lab_stops_recording_after_recommendation_exists() {
+        let mut lab = MappingLabState::new();
+        lab.recommendation = Some(test_recommendation());
+
+        lab.record(&test_imu());
+
+        assert!(lab.samples.is_empty());
+    }
+
+    #[test]
+    fn mapping_controls_clear_existing_mapping_recommendation() {
+        for message in [
+            Message::GyroXAxis(GyroAxis::X),
+            Message::GyroYAxis(GyroAxis::Y),
+            Message::ToggleInvertX(true),
+            Message::ToggleInvertY(true),
+            Message::GyroGainX(1.2),
+            Message::GyroGainY(0.8),
+            Message::GyroSkewXFromY(0.1),
+            Message::GyroSkewYFromX(-0.1),
+        ] {
+            let (mut app, _) = App::new();
+            app.calibration = Some(CalibrationStage::MappingLab {
+                lab: MappingLabState {
+                    prompt_index: MAPPING_PROMPTS.len() - 1,
+                    samples: Vec::new(),
+                    recommendation: Some(test_recommendation()),
+                },
+            });
+
+            let _ = app.update(message);
+
+            let Some(CalibrationStage::MappingLab { lab }) = app.calibration else {
+                panic!("expected app to stay in mapping lab");
+            };
+            assert!(lab.recommendation.is_none());
+        }
+    }
+
+    #[test]
+    fn advance_calibration_does_not_continue_without_mapping_recommendation() {
+        let (mut app, _) = App::new();
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState::new(),
+        });
+
+        let _ = app.update(Message::AdvanceCalibration);
+
+        assert!(matches!(
+            app.calibration,
+            Some(CalibrationStage::MappingLab { .. })
+        ));
     }
 
     #[test]
