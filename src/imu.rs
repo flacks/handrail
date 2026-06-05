@@ -411,8 +411,8 @@ fn apply_mapping_transform(x: f32, y: f32, cfg: &ImuConfig) -> (f32, f32) {
     let gained_x = x * cfg.gyro_gain_x;
     let gained_y = y * cfg.gyro_gain_y;
     (
-        gained_x + y * cfg.gyro_skew_x_from_y,
-        gained_y + x * cfg.gyro_skew_y_from_x,
+        gained_x + gained_y * cfg.gyro_skew_x_from_y,
+        gained_y + gained_x * cfg.gyro_skew_y_from_x,
     )
 }
 
@@ -486,8 +486,8 @@ mod tests {
 
         let (x, y) = apply_mapping_transform(10.0, 20.0, &cfg);
 
-        assert!((x - 15.0).abs() < 1e-5);
-        assert!((y - 11.0).abs() < 1e-5);
+        assert!((x - 17.5).abs() < 1e-5);
+        assert!((y - 12.0).abs() < 1e-5);
     }
 
     #[test]
