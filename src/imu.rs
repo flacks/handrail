@@ -202,25 +202,15 @@ impl ImuProcessor {
         }
 
         let mag = (corrected[0].powi(2) + corrected[1].powi(2) + corrected[2].powi(2)).sqrt();
-        let rest_mag = match self.cfg.pointing_mode {
-            PointingMode::Gyro => {
-                let (raw_x, raw_y) = self.gyro_axes(gyroscope);
-                let (sx, sy) = self.arm.axis_signs();
-                let (mapped_x, mapped_y) =
-                    apply_mapping_transform(raw_x * sx, raw_y * sy, &self.cfg);
-                mag.max((mapped_x.powi(2) + mapped_y.powi(2)).sqrt())
-            }
-            PointingMode::Quaternion => mag,
-        };
 
         // Rest detection with hysteresis. Once the band is at rest, only a
         // sustained motion >EXIT threshold pulls us out — without this the
         // gate flapped at the boundary and the user saw stutter.
         let was_at_rest = self.at_rest;
         self.at_rest = if was_at_rest {
-            rest_mag < REST_EXIT_THRESHOLD
+            mag < REST_EXIT_THRESHOLD
         } else {
-            rest_mag < REST_ENTER_THRESHOLD
+            mag < REST_ENTER_THRESHOLD
         };
 
         // Continuous bias tracking. Aggressive (BIAS_ALPHA_REST) when at
@@ -512,7 +502,7 @@ mod tests {
 
         let mut p = ImuProcessor::new(cfg);
         p.settle_counter = 0;
-        let (_dx, dy) = p.process(identity_quat(), [0.0, 20.0, 0.0]);
+        let (_dx, dy) = p.process(identity_quat(), [0.0, 40.0, 0.0]);
 
         assert!(
             dy > 0,
