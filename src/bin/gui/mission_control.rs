@@ -9,8 +9,8 @@ const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
 const WIDE_CONTROL_BAND_HEIGHT: f32 = 168.0;
-const COMPACT_CONTROL_BAND_HEIGHT: f32 = 236.0;
-const NARROW_CONTROL_BAND_HEIGHT: f32 = 360.0;
+const COMPACT_CONTROL_BAND_HEIGHT: f32 = 440.0;
+const NARROW_CONTROL_BAND_HEIGHT: f32 = 680.0;
 const CARD_MIN_HEIGHT: f32 = 188.0;
 const PREVIEW_HEIGHT: f32 = 132.0;
 
@@ -151,9 +151,14 @@ fn status_card(summary: StatusSummary) -> Element<'static, Message> {
     container(
         column![
             section_label(summary.title),
-            text(summary.primary).size(13),
+            text(summary.primary)
+                .size(13)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             text(summary.secondary)
                 .size(12)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .color(Color::from_rgb(0.70, 0.78, 0.80)),
         ]
         .spacing(4),
@@ -700,6 +705,12 @@ mod tests {
     }
 
     #[test]
+    fn stacked_control_band_heights_cover_status_cards_and_controls() {
+        assert!(control_band_height(ControlBandLayout::Compact) >= 440.0);
+        assert!(control_band_height(ControlBandLayout::Narrow) >= 680.0);
+    }
+
+    #[test]
     fn ipc_summary_preserves_full_status_text() {
         let summary = ipc_summary("disconnected (disabled)", Some(72));
 
@@ -748,6 +759,15 @@ mod tests {
 
         assert!(source.contains("ControlBandLayout::Narrow"));
         assert!(source.contains(".width(Length::Fill)"));
+    }
+
+    #[test]
+    fn status_card_text_uses_fill_width_wrapping() {
+        let source = include_str!("mission_control.rs");
+        let wrapping = ["wrapping(iced::widget::text::", "Wrapping::WordOrGlyph"].concat();
+
+        assert!(source.matches(".width(Length::Fill)").count() >= 2);
+        assert!(source.contains(&wrapping));
     }
 
     #[test]
