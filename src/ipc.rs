@@ -74,6 +74,12 @@ pub struct ImuTelemetry {
     pub at_rest: bool,
     pub arm_sign_x: f32,
     pub arm_sign_y: f32,
+    pub gravity: [f32; 3],
+    pub roll_rad: f32,
+    pub roll_confidence: f32,
+    pub pre_filter_x: f32,
+    pub pre_filter_y: f32,
+    pub roll_calibrated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +142,12 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                 set_f32_list(b.reborrow().init_gyroscope(3), &i.gyroscope);
                 set_f32_list(b.reborrow().init_accelerometer(3), &i.accelerometer);
                 set_f32_list(b.reborrow().init_bias_gyro(3), &i.bias_gyro);
+                set_f32_list(b.reborrow().init_gravity(3), &i.gravity);
+                b.set_roll_rad(i.roll_rad);
+                b.set_roll_confidence(i.roll_confidence);
+                b.set_pre_filter_x(i.pre_filter_x);
+                b.set_pre_filter_y(i.pre_filter_y);
+                b.set_roll_calibrated(i.roll_calibrated);
             }
             Telemetry::Pose(p) => {
                 let mut b = root.reborrow().init_pose();
@@ -322,10 +334,7 @@ fn fill_device_status(mut b: schema::device_status_update::Builder, device: &Dev
 }
 
 fn fill_imu_config(mut b: schema::imu_config::Builder, c: &ImuConfig) {
-    b.set_pointing_mode(match c.pointing_mode {
-        PointingMode::Quaternion => "quaternion",
-        PointingMode::Gyro => "gyro",
-    });
+    b.set_pointing_mode(c.pointing_mode.as_str());
     b.set_deadzone_deg_s(c.deadzone_deg_s);
     b.set_sensitivity(c.sensitivity);
     b.set_curve_exponent(c.curve_exponent);
@@ -340,6 +349,10 @@ fn fill_imu_config(mut b: schema::imu_config::Builder, c: &ImuConfig) {
     b.set_gyro_gain_y(c.gyro_gain_y);
     b.set_gyro_skew_x_from_y(c.gyro_skew_x_from_y);
     b.set_gyro_skew_y_from_x(c.gyro_skew_y_from_x);
+    b.set_roll_calibration_rad(c.roll_calibration_rad);
+    b.set_roll_calibration_valid(c.roll_calibration_valid);
+    b.set_auto_level_alpha(c.auto_level_alpha);
+    b.set_auto_level_gravity_tolerance(c.auto_level_gravity_tolerance);
 }
 
 fn fill_gesture_config(mut b: schema::gesture_config::Builder, c: &GestureConfig) {
@@ -404,6 +417,11 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 .ok()
                 .and_then(|l| read_f32_array_3(l).ok())
                 .unwrap_or([0.0, 0.0, 0.0]);
+            let gravity = b
+                .get_gravity()
+                .ok()
+                .and_then(|l| read_f32_array_3(l).ok())
+                .unwrap_or([0.0, 0.0, 0.0]);
             Telemetry::Imu(ImuTelemetry {
                 frame: b.get_frame(),
                 orientation: read_f32_array(b.get_orientation()?)?,
@@ -418,6 +436,12 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                 at_rest: b.get_at_rest(),
                 arm_sign_x: b.get_arm_sign_x(),
                 arm_sign_y: b.get_arm_sign_y(),
+                gravity,
+                roll_rad: b.get_roll_rad(),
+                roll_confidence: b.get_roll_confidence(),
+                pre_filter_x: b.get_pre_filter_x(),
+                pre_filter_y: b.get_pre_filter_y(),
+                roll_calibrated: b.get_roll_calibrated(),
             })
         }
         Which::Pose(b) => {
@@ -569,10 +593,7 @@ pub fn decode_command(reader: schema::command::Reader<'_>) -> Result<Command> {
 
 fn read_imu_config(b: schema::imu_config::Reader<'_>) -> Result<ImuConfig> {
     let pm = b.get_pointing_mode()?.to_str()?;
-    let pointing_mode = match pm {
-        "gyro" => PointingMode::Gyro,
-        _ => PointingMode::Quaternion,
-    };
+    let pointing_mode = PointingMode::parse(pm).unwrap_or(PointingMode::CanvasGyro);
     let gyro_x_axis = GyroAxis::parse(b.get_gyro_x_axis()?.to_str()?).unwrap_or(GyroAxis::Y);
     let gyro_y_axis = GyroAxis::parse(b.get_gyro_y_axis()?.to_str()?).unwrap_or(GyroAxis::Z);
     Ok(ImuConfig {
@@ -585,6 +606,10 @@ fn read_imu_config(b: schema::imu_config::Reader<'_>) -> Result<ImuConfig> {
         gyro_gain_y: b.get_gyro_gain_y(),
         gyro_skew_x_from_y: b.get_gyro_skew_x_from_y(),
         gyro_skew_y_from_x: b.get_gyro_skew_y_from_x(),
+        roll_calibration_rad: b.get_roll_calibration_rad(),
+        roll_calibration_valid: b.get_roll_calibration_valid(),
+        auto_level_alpha: b.get_auto_level_alpha(),
+        auto_level_gravity_tolerance: b.get_auto_level_gravity_tolerance(),
         deadzone_deg_s: b.get_deadzone_deg_s(),
         sensitivity: b.get_sensitivity(),
         curve_exponent: b.get_curve_exponent(),
@@ -755,6 +780,12 @@ mod tests {
             at_rest: true,
             arm_sign_x: -1.0,
             arm_sign_y: 1.0,
+            gravity: [0.0, 0.0, 0.0],
+            roll_rad: 0.0,
+            roll_confidence: 0.0,
+            pre_filter_x: 0.0,
+            pre_filter_y: 0.0,
+            roll_calibrated: false,
         });
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
@@ -812,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn config_snapshot_telemetry_round_trips_runtime_config() {
         let mut imu = ImuConfig::default();
-        imu.pointing_mode = PointingMode::Gyro;
+        imu.pointing_mode = PointingMode::CanvasGyroAutoLevel;
         imu.deadzone_deg_s = 9.5;
         imu.sensitivity = 0.08;
         imu.curve_exponent = 1.7;
@@ -827,6 +858,10 @@ mod tests {
         imu.gyro_gain_y = 0.7;
         imu.gyro_skew_x_from_y = 0.18;
         imu.gyro_skew_y_from_x = -0.25;
+        imu.roll_calibration_rad = 0.75;
+        imu.roll_calibration_valid = true;
+        imu.auto_level_alpha = 0.04;
+        imu.auto_level_gravity_tolerance = 0.22;
 
         let mut gestures = GestureConfig::default();
         gestures.pose_hold_ms = 125;
@@ -861,7 +896,14 @@ mod tests {
             Telemetry::ConfigSnapshot(snapshot) => {
                 // `ema_alpha` and `require_unlock` are legacy local-only fields
                 // and are intentionally not transmitted by the IPC schema.
-                assert!(matches!(snapshot.imu.pointing_mode, PointingMode::Gyro));
+                assert_eq!(
+                    snapshot.imu.pointing_mode,
+                    PointingMode::CanvasGyroAutoLevel
+                );
+                assert!((snapshot.imu.roll_calibration_rad - 0.75).abs() < 1e-5);
+                assert!(snapshot.imu.roll_calibration_valid);
+                assert!((snapshot.imu.auto_level_alpha - 0.04).abs() < 1e-5);
+                assert!((snapshot.imu.auto_level_gravity_tolerance - 0.22).abs() < 1e-5);
                 assert!((snapshot.imu.deadzone_deg_s - 9.5).abs() < 1e-5);
                 assert!((snapshot.imu.sensitivity - 0.08).abs() < 1e-5);
                 assert!((snapshot.imu.curve_exponent - 1.7).abs() < 1e-5);
@@ -903,6 +945,53 @@ mod tests {
                 ));
             }
             other => panic!("expected config snapshot telemetry, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn imu_telemetry_round_trips_roll_diagnostics() {
+        let original = Telemetry::Imu(ImuTelemetry {
+            frame: 7,
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            gyroscope: [1.0, 2.0, 3.0],
+            accelerometer: [0.0, 0.0, 1.0],
+            dx: 4,
+            dy: -5,
+            mouse_active: true,
+            pointer_active: true,
+            engaged: true,
+            bias_gyro: [0.1, 0.2, 0.3],
+            at_rest: false,
+            arm_sign_x: 1.0,
+            arm_sign_y: -1.0,
+            gravity: [0.0, 0.0, 1.0],
+            roll_rad: 0.75,
+            roll_confidence: 0.92,
+            pre_filter_x: 12.5,
+            pre_filter_y: -3.25,
+            roll_calibrated: true,
+        });
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .expect("write should succeed");
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        match read_telemetry(&mut read_cursor)
+            .await
+            .expect("read should succeed")
+        {
+            Telemetry::Imu(imu) => {
+                assert_eq!(imu.gravity, [0.0, 0.0, 1.0]);
+                assert!((imu.roll_rad - 0.75).abs() < 1e-5);
+                assert!((imu.roll_confidence - 0.92).abs() < 1e-5);
+                assert!((imu.pre_filter_x - 12.5).abs() < 1e-5);
+                assert!((imu.pre_filter_y + 3.25).abs() < 1e-5);
+                assert!(imu.roll_calibrated);
+            }
+            other => panic!("expected imu telemetry, got {other:?}"),
         }
     }
 
@@ -1204,6 +1293,10 @@ mod tests {
             gyro_gain_y: 0.75,
             gyro_skew_x_from_y: -0.22,
             gyro_skew_y_from_x: 0.31,
+            roll_calibration_rad: 0.0,
+            roll_calibration_valid: false,
+            auto_level_alpha: 0.02,
+            auto_level_gravity_tolerance: 0.18,
             deadzone_deg_s: 12.0,
             sensitivity: 0.07,
             curve_exponent: 1.3,

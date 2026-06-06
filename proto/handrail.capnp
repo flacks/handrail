@@ -29,6 +29,12 @@ struct ImuFrame {
   pointerActive @10 :Bool;            # true when this IMU frame was authorized to move the cursor
   armSignX      @11 :Float32 = 1.0;
   armSignY      @12 :Float32 = 1.0;
+  gravity             @13 :List(Float32);   # [gx, gy, gz] normalized estimate, or zeros
+  rollRad             @14 :Float32;
+  rollConfidence      @15 :Float32;
+  preFilterX          @16 :Float32;
+  preFilterY          @17 :Float32;
+  rollCalibrated      @18 :Bool;
 }
 
 struct PoseEvent {
@@ -125,7 +131,7 @@ struct Telemetry {
 # ───── Command payloads ──────────────────────────────────────────────────
 
 struct ImuConfig {
-  pointingMode     @0 :Text;          # "quaternion" | "gyro"
+  pointingMode     @0 :Text;          # "canvas_gyro" | "canvas_gyro_auto_level" | "air_pointer" | "manual_gyro"; old "gyro"/"quaternion" still parse
   deadzoneDegS     @1 :Float32;
   sensitivity      @2 :Float32;
   curveExponent    @3 :Float32;
@@ -141,6 +147,10 @@ struct ImuConfig {
   gyroGainY        @12 :Float32 = 1.0;
   gyroSkewXFromY   @13 :Float32;
   gyroSkewYFromX   @14 :Float32;
+  rollCalibrationRad           @15 :Float32;
+  rollCalibrationValid         @16 :Bool;
+  autoLevelAlpha               @17 :Float32 = 0.02;
+  autoLevelGravityTolerance    @18 :Float32 = 0.18;
 }
 
 struct CustomPoseBinding {

@@ -37,18 +37,57 @@ pub struct Config {
 
 /// How to convert IMU samples into cursor deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PointingMode {
-    /// Direct gyroscope mapping with continuous bias estimation. Default
-    /// because it doesn't depend on the firmware's Madgwick fusion (which
-    /// drifts badly when `imu_calibrated: 0`). Auto-recalibrates: wear
-    /// the band still for a few seconds and gyro-bias drift goes away.
+    /// Stable default: gyro relative motion corrected into a screen-canvas frame
+    /// using a fixed roll reference captured from gravity.
     #[default]
-    Gyro,
-    /// Laser-pointer style — uses the Myo's fused orientation quaternion to
-    /// compute yaw/pitch deltas. Only useful on a calibrated band; left in
-    /// for debugging.
-    Quaternion,
+    #[serde(alias = "gyro")]
+    CanvasGyro,
+    /// Experimental: same canvas-relative UX, but slowly adapts roll from live
+    /// gravity estimates when confidence is high.
+    CanvasGyroAutoLevel,
+    /// Experimental: yaw/pitch deltas from Myo firmware orientation.
+    #[serde(alias = "quaternion")]
+    AirPointer,
+    /// Raw/manual gyro mapping fallback. Existing axis/invert controls primarily
+    /// belong to this mode.
+    ManualGyro,
+}
+
+impl PointingMode {
+    #[allow(non_upper_case_globals)]
+    pub const Gyro: Self = Self::CanvasGyro;
+
+    #[allow(non_upper_case_globals)]
+    pub const Quaternion: Self = Self::AirPointer;
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PointingMode::CanvasGyro => "canvas_gyro",
+            PointingMode::CanvasGyroAutoLevel => "canvas_gyro_auto_level",
+            PointingMode::AirPointer => "air_pointer",
+            PointingMode::ManualGyro => "manual_gyro",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "canvas_gyro" | "gyro" => Some(PointingMode::CanvasGyro),
+            "canvas_gyro_auto_level" | "auto_level" | "autolevel" => {
+                Some(PointingMode::CanvasGyroAutoLevel)
+            }
+            "air_pointer" | "quaternion" => Some(PointingMode::AirPointer),
+            "manual_gyro" | "manual" => Some(PointingMode::ManualGyro),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PointingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Top-level operating mode of the daemon.
@@ -227,6 +266,24 @@ pub struct ImuConfig {
     #[serde(default)]
     pub gyro_skew_y_from_x: f32,
 
+    /// Fixed roll correction captured from gravity. Radians in the Myo Y/Z plane.
+    #[serde(default)]
+    pub roll_calibration_rad: f32,
+
+    /// True when `roll_calibration_rad` came from a trusted gravity estimate.
+    #[serde(default)]
+    pub roll_calibration_valid: bool,
+
+    /// Live auto-level blend factor per trusted frame. 0 disables adaptation,
+    /// 1 snaps immediately to the latest trusted roll estimate.
+    #[serde(default = "defaults::auto_level_alpha")]
+    pub auto_level_alpha: f32,
+
+    /// Allowed distance from 1g before accelerometer gravity is considered
+    /// untrusted for roll capture / auto-leveling.
+    #[serde(default = "defaults::auto_level_gravity_tolerance")]
+    pub auto_level_gravity_tolerance: f32,
+
     /// Deadzone in deg/s (or deg/s-equivalent for quaternion mode).
     /// Movements below this are ignored. Filters tremor.
     #[serde(default = "defaults::deadzone_deg_s")]
@@ -272,6 +329,10 @@ impl Default for ImuConfig {
             gyro_gain_y: defaults::gyro_gain(),
             gyro_skew_x_from_y: 0.0,
             gyro_skew_y_from_x: 0.0,
+            roll_calibration_rad: 0.0,
+            roll_calibration_valid: false,
+            auto_level_alpha: defaults::auto_level_alpha(),
+            auto_level_gravity_tolerance: defaults::auto_level_gravity_tolerance(),
             deadzone_deg_s: defaults::deadzone_deg_s(),
             sensitivity: defaults::sensitivity(),
             curve_exponent: defaults::curve_exponent(),
@@ -413,15 +474,6 @@ pub enum PoseAction {
     EngagePointer,
 }
 
-impl std::fmt::Display for PointingMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PointingMode::Quaternion => f.write_str("quaternion (laser pointer)"),
-            PointingMode::Gyro => f.write_str("gyro (relative)"),
-        }
-    }
-}
-
 impl std::fmt::Display for PoseAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -526,6 +578,12 @@ mod defaults {
     }
     pub fn gyro_gain() -> f32 {
         1.0
+    }
+    pub fn auto_level_alpha() -> f32 {
+        0.02
+    }
+    pub fn auto_level_gravity_tolerance() -> f32 {
+        0.18
     }
     pub fn curve_exponent() -> f32 {
         1.4
@@ -640,6 +698,39 @@ mod tests {
         assert_eq!(cfg.imu.gyro_gain_y, 1.0);
         assert_eq!(cfg.imu.gyro_skew_x_from_y, 0.0);
         assert_eq!(cfg.imu.gyro_skew_y_from_x, 0.0);
+    }
+
+    #[test]
+    fn old_pointing_mode_strings_load_as_new_safe_modes() {
+        let gyro_cfg: Config = toml::from_str(
+            r#"
+        [imu]
+        pointing_mode = "gyro"
+        "#,
+        )
+        .expect("old gyro mode should load");
+
+        let quat_cfg: Config = toml::from_str(
+            r#"
+        [imu]
+        pointing_mode = "quaternion"
+        "#,
+        )
+        .expect("old quaternion mode should load");
+
+        assert_eq!(gyro_cfg.imu.pointing_mode, PointingMode::CanvasGyro);
+        assert_eq!(quat_cfg.imu.pointing_mode, PointingMode::AirPointer);
+    }
+
+    #[test]
+    fn imu_defaults_use_canvas_gyro_without_saved_roll() {
+        let imu = ImuConfig::default();
+
+        assert_eq!(imu.pointing_mode, PointingMode::CanvasGyro);
+        assert!(!imu.roll_calibration_valid);
+        assert_eq!(imu.roll_calibration_rad, 0.0);
+        assert!(imu.auto_level_alpha > 0.0);
+        assert!(imu.auto_level_gravity_tolerance > 0.0);
     }
 
     #[test]
