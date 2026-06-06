@@ -1032,7 +1032,8 @@ async fn handle_control(
             let target = path.unwrap_or_else(|| {
                 choose_save_path(saved_config_path.clone(), config::default_config_path())
             });
-            let cfg = live_config.lock().await.clone();
+            let mut cfg = live_config.lock().await.clone();
+            cfg.imu = imu_proc.lock().await.config();
             match cfg.save(&target) {
                 Ok(()) => info!("Saved config to {}", target.display()),
                 Err(e) => error!("Failed to save config to {}: {e:#}", target.display()),
@@ -1055,8 +1056,9 @@ async fn handle_control(
             let last_raw_telemetry = snap.last_raw_telemetry.clone();
             drop(snap);
             let cfg = live_config.lock().await.clone();
+            let imu = imu_proc.lock().await.config();
             let _ = telemetry_tx.send(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
-                imu: cfg.imu,
+                imu,
                 gestures: cfg.gestures,
             }));
             if let Some(raw) = last_raw_telemetry {
@@ -1171,6 +1173,76 @@ async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn control_test_context(
+        live_cfg: config::Config,
+        processor_imu: config::ImuConfig,
+    ) -> (
+        Arc<Mutex<PointerOutputDevice>>,
+        Arc<Mutex<ImuProcessor>>,
+        Arc<Mutex<GestureProcessor>>,
+        Arc<Mutex<config::Config>>,
+        Arc<Mutex<SharedState>>,
+        mpsc::Sender<ble::MyoEvent>,
+        broadcast::Sender<Telemetry>,
+    ) {
+        let (ble_evt_tx, _ble_evt_rx) = mpsc::channel(1);
+        let (telemetry_tx, _telemetry_rx) = broadcast::channel(16);
+        (
+            Arc::new(Mutex::new(PointerOutputDevice::new(false).unwrap())),
+            Arc::new(Mutex::new(ImuProcessor::new(processor_imu))),
+            Arc::new(Mutex::new(GestureProcessor::new(
+                live_cfg.gestures.clone(),
+                live_cfg.initial_mode,
+            ))),
+            Arc::new(Mutex::new(live_cfg)),
+            Arc::new(Mutex::new(shared_state_with_primitives(None))),
+            ble_evt_tx,
+            telemetry_tx,
+        )
+    }
+
+    async fn handle_control_for_test(
+        ctl: ControlMsg,
+        live_cfg: config::Config,
+        processor_imu: config::ImuConfig,
+    ) -> broadcast::Receiver<Telemetry> {
+        let (mouse, imu_proc, gesture_proc, live_config, state, ble_evt_tx, telemetry_tx) =
+            control_test_context(live_cfg, processor_imu);
+        let mut myo_task = None;
+        let mut leap_task = None;
+        let telemetry_rx = telemetry_tx.subscribe();
+
+        handle_control(
+            ctl,
+            &mouse,
+            &imu_proc,
+            &gesture_proc,
+            &live_config,
+            &state,
+            &None,
+            &mut myo_task,
+            &ble_evt_tx,
+            &None,
+            &mut leap_task,
+            &None,
+            640,
+            240,
+            &telemetry_tx,
+        )
+        .await;
+
+        telemetry_rx
+    }
+
+    fn unique_temp_config_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("handrail-{name}-{nanos}.toml"))
+    }
 
     fn shared_state_with_primitives(
         last_leap_primitives: Option<LeapPrimitiveTelemetry>,
@@ -1233,6 +1305,57 @@ mod tests {
             },
         )));
         assert_eq!(leap_quality_from_status(&with_primitives), Some(0.8));
+    }
+
+    #[tokio::test]
+    async fn save_config_uses_processor_owned_imu_roll_calibration() {
+        let mut live_cfg = config::Config::default();
+        live_cfg.imu.roll_calibration_rad = 0.0;
+        live_cfg.imu.roll_calibration_valid = false;
+        let mut processor_imu = live_cfg.imu.clone();
+        processor_imu.roll_calibration_rad = 0.42;
+        processor_imu.roll_calibration_valid = true;
+        let path = unique_temp_config_path("save-processor-roll");
+
+        let _ = handle_control_for_test(
+            ControlMsg::SaveConfig(Some(path.clone())),
+            live_cfg,
+            processor_imu,
+        )
+        .await;
+
+        let saved = config::Config::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(saved.imu.roll_calibration_rad, 0.42);
+        assert!(saved.imu.roll_calibration_valid);
+    }
+
+    #[tokio::test]
+    async fn config_snapshot_uses_processor_owned_imu_and_live_gestures() {
+        let mut live_cfg = config::Config::default();
+        live_cfg.imu.roll_calibration_rad = 0.0;
+        live_cfg.imu.roll_calibration_valid = false;
+        live_cfg.gestures.bindings.fist = config::PoseAction::Recenter;
+        let mut processor_imu = live_cfg.imu.clone();
+        processor_imu.roll_calibration_rad = 0.73;
+        processor_imu.roll_calibration_valid = true;
+
+        let mut telemetry_rx =
+            handle_control_for_test(ControlMsg::SendSnapshot, live_cfg, processor_imu).await;
+
+        for _ in 0..8 {
+            if let Telemetry::ConfigSnapshot(snapshot) = telemetry_rx.recv().await.unwrap() {
+                assert_eq!(snapshot.imu.roll_calibration_rad, 0.73);
+                assert!(snapshot.imu.roll_calibration_valid);
+                assert!(matches!(
+                    snapshot.gestures.bindings.fist,
+                    config::PoseAction::Recenter
+                ));
+                return;
+            }
+        }
+
+        panic!("expected config snapshot telemetry");
     }
 
     #[test]
