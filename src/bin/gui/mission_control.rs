@@ -484,6 +484,36 @@ fn myo_output_card(app: &App) -> Element<'_, Message> {
         .as_ref()
         .map(|i| aim_trace(i.dx, i.dy))
         .unwrap_or_else(|| "[----------|----------]".into());
+    let gravity = app
+        .last_imu
+        .as_ref()
+        .map(|i| {
+            format!(
+                "[{:.2}, {:.2}, {:.2}]",
+                i.gravity[0], i.gravity[1], i.gravity[2]
+            )
+        })
+        .unwrap_or_else(|| "[--, --, --]".into());
+    let roll = app
+        .last_imu
+        .as_ref()
+        .map(|i| format!("{:.1} deg", i.roll_rad.to_degrees()))
+        .unwrap_or_else(|| "--.- deg".into());
+    let roll_confidence = app
+        .last_imu
+        .as_ref()
+        .map(|i| fixed_percent(Some(i.roll_confidence)))
+        .unwrap_or_else(|| " ---%".into());
+    let pre_filter = app
+        .last_imu
+        .as_ref()
+        .map(|i| format!("{:.1}, {:.1}", i.pre_filter_x, i.pre_filter_y))
+        .unwrap_or_else(|| "--.-, --.-".into());
+    let roll_captured = app
+        .last_imu
+        .as_ref()
+        .map(|i| if i.roll_calibrated { "yes" } else { "no" })
+        .unwrap_or("no");
 
     container(
         column![
@@ -499,6 +529,17 @@ fn myo_output_card(app: &App) -> Element<'_, Message> {
                 metric("Sensitivity", format!("{:>5.3}", app.imu.sensitivity)),
                 metric("Deadzone", format!("{:>5.1} deg/s", app.imu.deadzone_deg_s)),
                 metric("Max delta", format!("{:>3} px", app.imu.max_delta)),
+            ]
+            .spacing(8),
+            row![
+                metric("Gravity", gravity),
+                metric("Roll", roll),
+                metric("Roll Confidence", roll_confidence),
+            ]
+            .spacing(8),
+            row![
+                metric("Pre-Filter", pre_filter),
+                metric("Roll Captured", roll_captured.into()),
             ]
             .spacing(8),
             text(format!("Last interaction: {}", app.last_interaction)).size(13),
@@ -1072,6 +1113,29 @@ mod tests {
         ] {
             let expected = expected.join(" ");
             assert!(source.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn myo_output_card_renders_orientation_diagnostics() {
+        let source = include_str!("mission_control.rs");
+        let start = source
+            .find("fn myo_output_card")
+            .expect("myo output card should exist");
+        let end = source[start..]
+            .find("fn pose_action_options")
+            .map(|offset| start + offset)
+            .expect("pose options should follow myo card");
+        let slice = &source[start..end];
+
+        for expected in [
+            "Gravity",
+            "Roll",
+            "Roll Confidence",
+            "Pre-Filter",
+            "Roll Captured",
+        ] {
+            assert!(slice.contains(expected), "missing {expected}");
         }
     }
 
