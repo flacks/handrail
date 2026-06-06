@@ -104,6 +104,22 @@
             exec ${pkgs.qt6.qtbase}/bin/qmake "$@"
           '';
 
+          # The Task 2 entry point is still the legacy Iced/winit GUI. Keep
+          # the runtime libraries it dlopens until the Qt entry point replaces it.
+          guiRuntimeLibs = with pkgs; [
+            wayland
+            libxkbcommon
+            libGL
+            vulkan-loader
+            libx11
+            libxcursor
+            libxi
+            libxrandr
+            fontconfig
+          ];
+
+          guiLibPath = pkgs.lib.makeLibraryPath guiRuntimeLibs;
+
           libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
           bindgenExtraClangArgs = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
 
@@ -149,19 +165,25 @@
             }
           );
 
-          handrail-gui = pkgs.runCommand "handrail-gui" { } ''
-            mkdir -p $out/bin
-            ln -s ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui
-            ln -s ${handrail}/bin/handrail $out/bin/handrail
-          '';
+          handrail-gui =
+            pkgs.runCommand "handrail-gui"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+              }
+              ''
+                mkdir -p $out/bin
+                makeWrapper ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui \
+                  --prefix LD_LIBRARY_PATH : ${guiLibPath}
+                ln -s ${handrail}/bin/handrail $out/bin/handrail
+              '';
 
           handrail-with-gui = craneLib.buildPackage (
             commonArgs
             // {
               cargoArtifacts = cargoArtifactsGui;
-              cargoExtraArgs = "--features gui";
+              cargoExtraArgs = "--features gui --bin handrail-gui";
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
-              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
+              buildInputs = commonArgs.buildInputs ++ qtBuildInputs ++ guiRuntimeLibs;
               QMAKE = qtCxxQtQmake;
               preBuild = ''
                 export QMAKE=${qtCxxQtQmake}
@@ -261,7 +283,7 @@
           # ── dev shell ────────────────────────────────────────────────────
           devShells.default = pkgs.mkShell {
             nativeBuildInputs = nativeBuildInputs ++ qtNativeBuildInputs ++ [ config.treefmt.build.wrapper ];
-            buildInputs = buildInputs ++ qtBuildInputs;
+            buildInputs = buildInputs ++ qtBuildInputs ++ guiRuntimeLibs;
 
             packages = [
               rustToolchain
@@ -287,6 +309,7 @@
             LIBCLANG_PATH = libclangPath;
             BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
             QMAKE = qtCxxQtQmake;
+            LD_LIBRARY_PATH = guiLibPath;
 
             shellHook = ''
               # Install git-hooks into .git/hooks once per checkout. Idempotent.
