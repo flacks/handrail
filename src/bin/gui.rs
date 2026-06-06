@@ -1408,7 +1408,7 @@ fn calibration_view<'a>(
                     "The driver is estimating gyro bias, gravity, and logo roll so Canvas Gyro can use a stable 2D frame."
                 )
                 .size(13),
-                text("Logo Roll Captured · Gravity Stable · Canvas Frame Ready · Auto-Level Confidence").size(13),
+                text("Calibration Targets: Logo Roll Captured · Gravity Stable · Canvas Frame Ready · Auto-Level Confidence").size(13),
                 Space::new().height(Length::Fixed(12.0)),
                 row![
                     text("|gyro| (still)").width(Length::Fixed(150.0)),
@@ -1952,6 +1952,25 @@ mod tests {
         ] {
             assert!(slice.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn calibration_rest_stage_frames_roll_readiness_as_targets() {
+        let source = include_str!("gui.rs");
+        let body_start = source
+            .find("let body: Element<_> = match stage {")
+            .expect("calibration view body should exist");
+        let rest_start = source[body_start..]
+            .find("CalibrationStage::Rest { frames } =>")
+            .map(|offset| body_start + offset)
+            .expect("rest calibration stage should exist");
+        let rest_end = source[rest_start..]
+            .find("CalibrationStage::Engage { frames } =>")
+            .map(|offset| rest_start + offset)
+            .expect("engagement stage should follow rest stage");
+        let slice = &source[rest_start..rest_end];
+
+        assert!(slice.contains("Calibration Targets:"));
     }
 
     #[test]
