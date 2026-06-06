@@ -541,12 +541,21 @@ fn built_in_binding_row(
     .into()
 }
 
-fn pointing_mode_options() -> Vec<PointingMode> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointingModeOption(PointingMode);
+
+impl std::fmt::Display for PointingModeOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(pointing_mode_label(self.0))
+    }
+}
+
+fn pointing_mode_options() -> Vec<PointingModeOption> {
     vec![
-        PointingMode::CanvasGyro,
-        PointingMode::CanvasGyroAutoLevel,
-        PointingMode::AirPointer,
-        PointingMode::ManualGyro,
+        PointingModeOption(PointingMode::CanvasGyro),
+        PointingModeOption(PointingMode::CanvasGyroAutoLevel),
+        PointingModeOption(PointingMode::AirPointer),
+        PointingModeOption(PointingMode::ManualGyro),
     ]
 }
 
@@ -573,8 +582,8 @@ fn tuning_slider<'a>(
 fn pointer_feel_card(app: &App) -> Element<'_, Message> {
     let mode_pick = pick_list(
         pointing_mode_options(),
-        Some(app.imu.pointing_mode),
-        Message::PointingMode,
+        Some(PointingModeOption(app.imu.pointing_mode)),
+        |option| Message::PointingMode(option.0),
     )
     .placeholder("Pointing Mode")
     .width(Length::Fill);
@@ -1095,6 +1104,24 @@ mod tests {
         ] {
             assert!(slice.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn pointing_mode_picker_options_use_user_facing_labels() {
+        let labels: Vec<String> = pointing_mode_options()
+            .into_iter()
+            .map(|option| option.to_string())
+            .collect();
+
+        assert_eq!(
+            labels,
+            vec![
+                "Canvas Gyro",
+                "Canvas Gyro Auto-Level",
+                "Air Pointer",
+                "Manual Gyro",
+            ]
+        );
     }
 
     #[test]
