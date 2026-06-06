@@ -1,0 +1,419 @@
+use crate::config::{CustomPoseBinding, GestureConfig, ImuConfig, OperatingMode, PoseAction};
+use crate::gui::scenario_lab::{
+    ImuScenarioSample, MOTION_TRAIL_LEN, ScenarioCard, default_scenarios, typing_nearby_card,
+};
+use crate::ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
+use crate::spatial::{
+    DeviceKind, DeviceStatus, LeapPreviewTelemetry, LeapPrimitiveTelemetry, RawTelemetry,
+    SourceTarget,
+};
+use std::collections::VecDeque;
+
+fn save_config_command() -> Command {
+    Command::SaveConfig { path: None }
+}
+
+pub fn commands_with_optional_save(mut commands: Vec<Command>, autosave: bool) -> Vec<Command> {
+    if autosave {
+        commands.push(save_config_command());
+    }
+    commands
+}
+
+pub fn imu_config_commands(imu: ImuConfig, autosave: bool) -> Vec<Command> {
+    commands_with_optional_save(vec![Command::SetImuConfig(imu)], autosave)
+}
+
+pub fn gesture_config_commands(gesture: GestureConfig, autosave: bool) -> Vec<Command> {
+    commands_with_optional_save(vec![Command::SetGestureConfig(gesture)], autosave)
+}
+
+pub fn source_toggle_command(source: DeviceKind, enabled: bool) -> Command {
+    Command::SetSourceTarget {
+        source,
+        target: if enabled {
+            SourceTarget::Enabled
+        } else {
+            SourceTarget::Disabled
+        },
+    }
+}
+
+pub fn source_toggle_commands(source: DeviceKind, enabled: bool, autosave: bool) -> Vec<Command> {
+    commands_with_optional_save(vec![source_toggle_command(source, enabled)], autosave)
+}
+
+pub fn reset_defaults_commands(
+    imu: ImuConfig,
+    gesture: GestureConfig,
+    autosave: bool,
+) -> Vec<Command> {
+    commands_with_optional_save(
+        vec![
+            Command::SetImuConfig(imu),
+            Command::SetGestureConfig(gesture),
+        ],
+        autosave,
+    )
+}
+
+pub fn mode_commands(mode: OperatingMode) -> Vec<Command> {
+    vec![Command::SetMode(mode)]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingSlot {
+    Fist,
+    FingersSpread,
+    WaveIn,
+    WaveOut,
+    Custom(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct GuiState {
+    pub mode: OperatingMode,
+    pub imu: ImuConfig,
+    pub gestures: GestureConfig,
+    pub status: String,
+    pub last_pose: String,
+    pub last_pose_hex: Option<u16>,
+    pub last_imu: Option<ImuTelemetry>,
+    pub battery: Option<u8>,
+    pub devices: Vec<DeviceStatus>,
+    pub last_interaction: String,
+    pub last_raw_telemetry: String,
+    pub last_leap_preview: Option<LeapPreviewTelemetry>,
+    pub last_leap_primitives: Option<LeapPrimitiveTelemetry>,
+    pub autosave_enabled: bool,
+    pub new_binding_hex: String,
+    pub new_binding_name: String,
+    pub new_binding_action: PoseAction,
+    pub scenario_samples: VecDeque<ImuScenarioSample>,
+    pub scenario_cards: Vec<ScenarioCard>,
+}
+
+impl GuiState {
+    pub fn new() -> Self {
+        Self {
+            mode: OperatingMode::Disabled,
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+            status: "disconnected".into(),
+            last_pose: "-".into(),
+            last_pose_hex: None,
+            last_imu: None,
+            battery: None,
+            devices: Vec::new(),
+            last_interaction: "-".into(),
+            last_raw_telemetry: "-".into(),
+            last_leap_preview: None,
+            last_leap_primitives: None,
+            autosave_enabled: true,
+            new_binding_hex: "0x0400".into(),
+            new_binding_name: String::new(),
+            new_binding_action: PoseAction::None,
+            scenario_samples: VecDeque::with_capacity(MOTION_TRAIL_LEN),
+            scenario_cards: default_scenarios(),
+        }
+    }
+
+    pub fn apply_telemetry(&mut self, telemetry: Telemetry) {
+        match telemetry {
+            Telemetry::Imu(imu) => {
+                if self.scenario_samples.len() == MOTION_TRAIL_LEN {
+                    self.scenario_samples.pop_front();
+                }
+                self.scenario_samples
+                    .push_back(ImuScenarioSample::from(&imu));
+                if let Some(card) = self
+                    .scenario_cards
+                    .iter_mut()
+                    .find(|card| card.title == "Typing nearby")
+                {
+                    *card = typing_nearby_card(&self.scenario_samples);
+                }
+                self.last_imu = Some(imu);
+            }
+            Telemetry::Pose(pose) => {
+                if let Some(hex_str) = pose.pose.split("0x").nth(1)
+                    && let Ok(value) = u16::from_str_radix(
+                        hex_str.trim_end_matches(|c: char| !c.is_ascii_hexdigit()),
+                        16,
+                    )
+                {
+                    self.last_pose_hex = Some(value);
+                }
+                self.last_pose = pose.pose;
+            }
+            Telemetry::Status(StatusTelemetry {
+                connected,
+                address,
+                message,
+            }) => {
+                self.status = match (connected, address) {
+                    (true, Some(addr)) => format!("Myo {addr} ({message})"),
+                    (false, _) => format!("disconnected ({message})"),
+                    (true, None) => format!("connected ({message})"),
+                };
+            }
+            Telemetry::Mode(mode) => self.mode = mode,
+            Telemetry::Battery(level) => self.battery = Some(level),
+            Telemetry::DaemonStatus(status) => self.devices = status.devices,
+            Telemetry::Interaction(event) => {
+                self.last_interaction = format!(
+                    "{} from {} ({:.0}%): {} dx={} dy={}",
+                    event.kind.as_str(),
+                    event.source.as_str(),
+                    event.confidence * 100.0,
+                    event.label,
+                    event.dx,
+                    event.dy
+                );
+            }
+            Telemetry::ConfigSnapshot(snapshot) => {
+                self.imu = snapshot.imu;
+                self.gestures = snapshot.gestures;
+            }
+            Telemetry::RawTelemetry(raw) => self.apply_raw_telemetry(raw),
+        }
+    }
+
+    pub fn set_engagement_required(&mut self, enabled: bool) -> Vec<Command> {
+        self.gestures.engagement_required = enabled;
+        self.gesture_commands()
+    }
+
+    pub fn set_safety_double_tap_disable(&mut self, enabled: bool) -> Vec<Command> {
+        self.gestures.safety_double_tap_disable = enabled;
+        self.gesture_commands()
+    }
+
+    pub fn set_mode(&mut self, mode: OperatingMode) -> Vec<Command> {
+        self.mode = mode;
+        mode_commands(mode)
+    }
+
+    pub fn set_source(&mut self, source: DeviceKind, enabled: bool) -> Vec<Command> {
+        source_toggle_commands(source, enabled, self.autosave_enabled)
+    }
+
+    pub fn reset_defaults(&mut self) -> Vec<Command> {
+        self.imu = ImuConfig::default();
+        self.gestures = GestureConfig::default();
+        reset_defaults_commands(
+            self.imu.clone(),
+            self.gestures.clone(),
+            self.autosave_enabled,
+        )
+    }
+
+    pub fn add_custom_binding(&mut self) -> Vec<Command> {
+        let Some(raw_hex) = parse_hex_u16(&self.new_binding_hex) else {
+            return Vec::new();
+        };
+        let name = if self.new_binding_name.is_empty() {
+            format!("pose_{:#06x}", raw_hex)
+        } else {
+            self.new_binding_name.clone()
+        };
+        self.gestures.bindings.custom.push(CustomPoseBinding {
+            raw_hex,
+            name,
+            action: self.new_binding_action,
+        });
+        self.new_binding_hex.clear();
+        self.new_binding_name.clear();
+        self.gesture_commands()
+    }
+
+    pub fn set_binding_action(&mut self, slot: BindingSlot, action: PoseAction) -> Vec<Command> {
+        match slot {
+            BindingSlot::Fist => self.gestures.bindings.fist = action,
+            BindingSlot::FingersSpread => self.gestures.bindings.fingers_spread = action,
+            BindingSlot::WaveIn => self.gestures.bindings.wave_in = action,
+            BindingSlot::WaveOut => self.gestures.bindings.wave_out = action,
+            BindingSlot::Custom(index) => {
+                let Some(binding) = self.gestures.bindings.custom.get_mut(index) else {
+                    return Vec::new();
+                };
+                binding.action = action;
+            }
+        }
+        self.gesture_commands()
+    }
+
+    fn gesture_commands(&self) -> Vec<Command> {
+        gesture_config_commands(self.gestures.clone(), self.autosave_enabled)
+    }
+
+    fn apply_raw_telemetry(&mut self, raw: RawTelemetry) {
+        match raw {
+            RawTelemetry::LeapFrame(frame) => {
+                self.last_raw_telemetry = format!(
+                    "frame {} {}x{} bytes={} mean={:.1} max={}",
+                    frame.frame,
+                    frame.width,
+                    frame.height,
+                    frame.bytes_used,
+                    frame.mean_luma,
+                    frame.max_luma
+                );
+            }
+            RawTelemetry::LeapPrimitives(primitive) => {
+                self.last_raw_telemetry = if primitive.presence {
+                    format!(
+                        "Leap hand {:.0}% centroid=({:.2}, {:.2}) signal={} mean={:.1} max={}",
+                        primitive.confidence * 100.0,
+                        primitive.centroid_x,
+                        primitive.centroid_y,
+                        primitive.signal_pixels,
+                        primitive.mean_luma,
+                        primitive.max_luma,
+                    )
+                } else {
+                    format!(
+                        "Leap no hand signal={} mean={:.1} max={}",
+                        primitive.signal_pixels, primitive.mean_luma, primitive.max_luma,
+                    )
+                };
+                self.last_leap_primitives = Some(primitive);
+            }
+            RawTelemetry::LeapPreview(preview) => {
+                self.last_raw_telemetry = format!(
+                    "Leap preview frame {} {}x{} threshold={}",
+                    preview.frame, preview.preview_width, preview.preview_height, preview.threshold,
+                );
+                self.last_leap_preview = Some(preview);
+            }
+            RawTelemetry::Myo { label } => self.last_raw_telemetry = label,
+        }
+    }
+}
+
+impl Default for GuiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn parse_hex_u16(value: &str) -> Option<u16> {
+    let trimmed = value.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u16::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command_names(commands: &[Command]) -> Vec<&'static str> {
+        commands
+            .iter()
+            .map(|command| match command {
+                Command::SetMode(_) => "set_mode",
+                Command::SetImuConfig(_) => "set_imu",
+                Command::SetGestureConfig(_) => "set_gesture",
+                Command::Recenter => "recenter",
+                Command::SaveConfig { .. } => "save",
+                Command::Vibrate { .. } => "vibrate",
+                Command::RequestSnapshot => "snapshot",
+                Command::SetSourceTarget { .. } => "set_source",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn imu_updates_autosave_after_live_config_update() {
+        let commands = imu_config_commands(ImuConfig::default(), true);
+        assert_eq!(command_names(&commands), vec!["set_imu", "save"]);
+    }
+
+    #[test]
+    fn gesture_updates_autosave_after_live_config_update() {
+        let commands = gesture_config_commands(GestureConfig::default(), true);
+        assert_eq!(command_names(&commands), vec!["set_gesture", "save"]);
+    }
+
+    #[test]
+    fn mode_updates_do_not_autosave_startup_mode() {
+        let commands = mode_commands(OperatingMode::Mouse);
+        assert_eq!(command_names(&commands), vec!["set_mode"]);
+    }
+
+    #[test]
+    fn source_toggle_autosaves_when_allowed() {
+        let commands = source_toggle_commands(DeviceKind::Leap, false, true);
+        assert_eq!(command_names(&commands), vec!["set_source", "save"]);
+        assert!(matches!(
+            commands[0],
+            Command::SetSourceTarget {
+                source: DeviceKind::Leap,
+                target: SourceTarget::Disabled,
+            }
+        ));
+    }
+
+    #[test]
+    fn reset_defaults_autosaves_after_both_configs() {
+        let commands =
+            reset_defaults_commands(ImuConfig::default(), GestureConfig::default(), true);
+        assert_eq!(
+            command_names(&commands),
+            vec!["set_imu", "set_gesture", "save"]
+        );
+    }
+
+    #[test]
+    fn config_snapshot_hydrates_imu_and_gestures() {
+        use crate::config::{PoseAction, PoseBindings};
+        use crate::ipc::{ConfigSnapshotTelemetry, Telemetry};
+
+        let mut state = GuiState::new();
+        let mut imu = ImuConfig::default();
+        imu.sensitivity = 0.31;
+
+        let gestures = GestureConfig {
+            pose_hold_ms: 123,
+            require_unlock: true,
+            safety_double_tap_disable: true,
+            engagement_required: false,
+            bindings: PoseBindings {
+                fist: PoseAction::RightClick,
+                ..PoseBindings::default()
+            },
+        };
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: imu.clone(),
+            gestures: gestures.clone(),
+        }));
+
+        assert_eq!(state.imu.sensitivity, 0.31);
+        assert_eq!(state.gestures.pose_hold_ms, 123);
+        assert!(state.gestures.require_unlock);
+        assert!(state.gestures.safety_double_tap_disable);
+        assert!(!state.gestures.engagement_required);
+        assert!(matches!(
+            state.gestures.bindings.fist,
+            PoseAction::RightClick
+        ));
+    }
+
+    #[test]
+    fn gesture_mutation_preserves_legacy_require_unlock_value() {
+        let mut state = GuiState::new();
+        state.gestures.require_unlock = true;
+
+        let commands = state.set_engagement_required(false);
+
+        let Command::SetGestureConfig(sent) = &commands[0] else {
+            panic!("expected first command to set gesture config");
+        };
+        assert!(sent.require_unlock);
+        assert!(!sent.engagement_required);
+    }
+}
