@@ -773,7 +773,8 @@ mod tests {
         let scroll_content = source
             .split_once("let scroll_content")
             .map(|(_, after)| after)
-            .expect("instrument_deck should define scroll_content");
+            .and_then(|after| after.split_once("let content_width").map(|(init, _)| init))
+            .expect("instrument_deck should define scroll_content before content_width");
         let control_band = scroll_content
             .find("control_band(app, control_layout)")
             .expect("scroll content should include controls");
