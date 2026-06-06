@@ -10,6 +10,9 @@ pub fn estimate_gravity(accel: [f32; 3], tolerance: f32) -> Option<GravityEstima
     if !mag.is_finite() || mag <= 1e-5 {
         return None;
     }
+    if !tolerance.is_finite() {
+        return None;
+    }
 
     let tolerance = tolerance.max(1e-5);
     let error = (mag - 1.0).abs();
@@ -70,6 +73,12 @@ mod tests {
     #[test]
     fn gravity_estimate_rejects_acceleration_far_from_one_g() {
         assert!(estimate_gravity([0.0, 0.0, 1.45], 0.20).is_none());
+    }
+
+    #[test]
+    fn gravity_estimate_rejects_non_finite_tolerance() {
+        assert!(estimate_gravity([0.0, 0.0, 1.0], f32::INFINITY).is_none());
+        assert!(estimate_gravity([0.0, 0.0, 1000.0], f32::INFINITY).is_none());
     }
 
     #[test]
