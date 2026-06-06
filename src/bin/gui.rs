@@ -1929,6 +1929,32 @@ mod tests {
     }
 
     #[test]
+    fn calibration_rest_stage_mentions_roll_capture_and_canvas_frame() {
+        let source = include_str!("gui.rs");
+        let body_start = source
+            .find("let body: Element<_> = match stage {")
+            .expect("calibration view body should exist");
+        let start = source[body_start..]
+            .find("CalibrationStage::Rest { frames } =>")
+            .map(|offset| body_start + offset)
+            .expect("rest calibration stage should exist");
+        let end = source[start..]
+            .find("CalibrationStage::Engage { frames } =>")
+            .map(|offset| start + offset)
+            .expect("engagement stage should follow rest stage");
+        let slice = &source[start..end];
+
+        for expected in [
+            "Logo Roll Captured",
+            "Gravity Stable",
+            "Canvas Frame Ready",
+            "Auto-Level Confidence",
+        ] {
+            assert!(slice.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
     fn mapping_lab_view_contains_directed_prompt_copy() {
         let source = include_str!("gui.rs");
         let move_cursor_right = ["Move Cursor", "Right"].join(" ");
