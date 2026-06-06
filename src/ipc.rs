@@ -812,15 +812,30 @@ mod tests {
     #[tokio::test]
     async fn config_snapshot_telemetry_round_trips_runtime_config() {
         let mut imu = ImuConfig::default();
+        imu.pointing_mode = PointingMode::Gyro;
+        imu.deadzone_deg_s = 9.5;
+        imu.sensitivity = 0.08;
+        imu.curve_exponent = 1.7;
+        imu.one_euro_min_cutoff = 0.9;
+        imu.one_euro_beta = 0.05;
+        imu.max_delta = 55;
         imu.gyro_x_axis = GyroAxis::Z;
         imu.gyro_y_axis = GyroAxis::X;
         imu.gyro_invert_x = true;
+        imu.gyro_invert_y = true;
         imu.gyro_gain_x = 1.4;
+        imu.gyro_gain_y = 0.7;
+        imu.gyro_skew_x_from_y = 0.18;
         imu.gyro_skew_y_from_x = -0.25;
 
         let mut gestures = GestureConfig::default();
+        gestures.pose_hold_ms = 125;
+        gestures.safety_double_tap_disable = true;
         gestures.engagement_required = false;
         gestures.bindings.fist = PoseAction::RightClick;
+        gestures.bindings.fingers_spread = PoseAction::LeftClick;
+        gestures.bindings.wave_in = PoseAction::ScrollUp;
+        gestures.bindings.wave_out = PoseAction::ScrollDown;
         gestures.bindings.custom.push(CustomPoseBinding {
             raw_hex: 0x1024,
             name: "Thumb Pinch".into(),
@@ -844,17 +859,48 @@ mod tests {
             .expect("read should succeed")
         {
             Telemetry::ConfigSnapshot(snapshot) => {
+                // `ema_alpha` and `require_unlock` are legacy local-only fields
+                // and are intentionally not transmitted by the IPC schema.
+                assert!(matches!(snapshot.imu.pointing_mode, PointingMode::Gyro));
+                assert!((snapshot.imu.deadzone_deg_s - 9.5).abs() < 1e-5);
+                assert!((snapshot.imu.sensitivity - 0.08).abs() < 1e-5);
+                assert!((snapshot.imu.curve_exponent - 1.7).abs() < 1e-5);
+                assert!((snapshot.imu.one_euro_min_cutoff - 0.9).abs() < 1e-5);
+                assert!((snapshot.imu.one_euro_beta - 0.05).abs() < 1e-5);
+                assert_eq!(snapshot.imu.max_delta, 55);
                 assert_eq!(snapshot.imu.gyro_x_axis, GyroAxis::Z);
                 assert_eq!(snapshot.imu.gyro_y_axis, GyroAxis::X);
                 assert!(snapshot.imu.gyro_invert_x);
+                assert!(snapshot.imu.gyro_invert_y);
                 assert!((snapshot.imu.gyro_gain_x - 1.4).abs() < 1e-5);
+                assert!((snapshot.imu.gyro_gain_y - 0.7).abs() < 1e-5);
+                assert!((snapshot.imu.gyro_skew_x_from_y - 0.18).abs() < 1e-5);
                 assert!((snapshot.imu.gyro_skew_y_from_x + 0.25).abs() < 1e-5);
+                assert_eq!(snapshot.gestures.pose_hold_ms, 125);
+                assert!(snapshot.gestures.safety_double_tap_disable);
                 assert!(!snapshot.gestures.engagement_required);
                 assert!(matches!(
                     snapshot.gestures.bindings.fist,
                     PoseAction::RightClick
                 ));
+                assert!(matches!(
+                    snapshot.gestures.bindings.fingers_spread,
+                    PoseAction::LeftClick
+                ));
+                assert!(matches!(
+                    snapshot.gestures.bindings.wave_in,
+                    PoseAction::ScrollUp
+                ));
+                assert!(matches!(
+                    snapshot.gestures.bindings.wave_out,
+                    PoseAction::ScrollDown
+                ));
                 assert_eq!(snapshot.gestures.bindings.custom[0].raw_hex, 0x1024);
+                assert_eq!(snapshot.gestures.bindings.custom[0].name, "Thumb Pinch");
+                assert!(matches!(
+                    snapshot.gestures.bindings.custom[0].action,
+                    PoseAction::Recenter
+                ));
             }
             other => panic!("expected config snapshot telemetry, got {other:?}"),
         }
