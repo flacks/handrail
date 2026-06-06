@@ -24,7 +24,7 @@
 ///      either arm and the cursor still tracks correctly).
 use crate::config::{ImuConfig, PointingMode};
 use crate::filters::{OneEuroFilter, OneEuroParams};
-use crate::myo_orientation::{compensate_canvas_axes, estimate_gravity};
+use crate::myo_orientation::{blend_angle, compensate_canvas_axes, estimate_gravity};
 use crate::protocol::{Arm, XDirection};
 
 const SETTLE_FRAMES: u32 = 25;
@@ -459,6 +459,18 @@ impl ImuProcessor {
         {
             self.diagnostics.gravity = gravity.vector;
             self.diagnostics.roll_confidence = gravity.confidence;
+            if matches!(self.cfg.pointing_mode, PointingMode::CanvasGyroAutoLevel) {
+                let alpha = self.cfg.auto_level_alpha;
+                self.diagnostics.roll_rad = if self.diagnostics.roll_calibrated {
+                    blend_angle(self.diagnostics.roll_rad, gravity.roll_rad, alpha)
+                } else {
+                    gravity.roll_rad
+                };
+                self.diagnostics.roll_calibrated = true;
+                self.cfg.roll_calibration_rad = self.diagnostics.roll_rad;
+                self.cfg.roll_calibration_valid = true;
+                return;
+            }
             if matches!(self.cfg.pointing_mode, PointingMode::CanvasGyro)
                 && !self.diagnostics.roll_calibrated
                 && self.at_rest
@@ -658,6 +670,41 @@ mod tests {
         let diag = p.diagnostics();
         assert!((diag.roll_rad - 0.25).abs() < 1e-5);
         assert!(diag.roll_calibrated);
+    }
+
+    #[test]
+    fn auto_level_updates_roll_when_gravity_is_trusted() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyroAutoLevel;
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = 0.0;
+        cfg.auto_level_alpha = 1.0;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.process(identity_quat(), [0.0, 1.0, 1.0], [0.0, 1.0, 0.0]);
+
+        let diag = p.diagnostics();
+        assert!((diag.roll_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!(diag.roll_calibrated);
+    }
+
+    #[test]
+    fn auto_level_freezes_roll_when_gravity_is_untrusted() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyroAutoLevel;
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = 0.33;
+        cfg.auto_level_alpha = 1.0;
+        cfg.auto_level_gravity_tolerance = 0.20;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.process(identity_quat(), [0.0, 1.0, 1.0], [0.0, 2.0, 0.0]);
+
+        let diag = p.diagnostics();
+        assert!((diag.roll_rad - 0.33).abs() < 1e-5);
+        assert_eq!(diag.roll_confidence, 0.0);
     }
 
     #[test]
