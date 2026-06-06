@@ -13,6 +13,7 @@ This directory holds durable design and implementation notes for Handrail. They 
 
 ## Implementation Plans
 
+- [Iced Myo Autosave Bug Fix Implementation](plans/2026-06-05-iced-myo-autosave-bugfix-implementation.md)
 - [Leap Diagnostics Instrument Deck Implementation](plans/2026-06-04-leap-diagnostics-instrument-deck-implementation.md)
 - [Myo + Leap Fusion Mission Control Implementation](plans/2026-06-04-myo-leap-fusion-mission-control-implementation.md)
 - [Stable Leap Discovery Implementation](plans/2026-06-03-stable-leap-discovery-implementation.md)
