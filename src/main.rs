@@ -42,6 +42,8 @@ mod input;
 mod ipc;
 mod leap;
 mod leap_tracker;
+#[allow(dead_code)]
+mod myo_orientation;
 mod output;
 #[allow(dead_code)]
 mod protocol;

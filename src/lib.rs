@@ -24,6 +24,7 @@ pub mod ipc;
 pub mod leap;
 pub mod leap_tracker;
 pub mod myo_mapping;
+pub mod myo_orientation;
 pub mod output;
 pub mod protocol;
 pub mod spatial;
