@@ -794,6 +794,10 @@ mod tests {
     #[test]
     fn mission_control_buttons_use_title_case() {
         let source = include_str!("mission_control.rs");
+        let button_source = source
+            .split_once("fn mode_buttons")
+            .and_then(|(_, after)| after.split_once("fn control_band").map(|(body, _)| body))
+            .expect("mission control button builders should precede control_band");
 
         for parts in [
             &["DIS", "ABLED"][..],
@@ -808,23 +812,23 @@ mod tests {
         ] {
             let forbidden = parts.concat();
             assert!(
-                !source.contains(&forbidden),
+                !button_source.contains(&forbidden),
                 "forbidden all-caps label {forbidden}"
             );
         }
         for parts in [
-            &["Disabled"][..],
-            &["Mouse"][..],
-            &["Myo", " Off"][..],
-            &["Myo", " On"][..],
-            &["Leap", " Off"][..],
-            &["Leap", " On"][..],
-            &["Re", "center"][..],
-            &["Cali", "brate"][..],
+            &["button(text(\"", "Disabled", "\"))"][..],
+            &["button(text(\"", "Mouse", "\"))"][..],
+            &["\"", "Myo", " Off", "\""][..],
+            &["\"", "Myo", " On", "\""][..],
+            &["\"", "Leap", " Off", "\""][..],
+            &["\"", "Leap", " On", "\""][..],
+            &["button(text(\"", "Re", "center", "\"))"][..],
+            &["button(text(\"", "Cali", "brate", "\"))"][..],
         ] {
             let expected = parts.concat();
             assert!(
-                source.contains(&expected),
+                button_source.contains(&expected),
                 "missing Title Case label {expected}"
             );
         }
