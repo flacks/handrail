@@ -1405,9 +1405,10 @@ fn calibration_view<'a>(
             column![
                 text("Wear the band and hold your arm completely still.").size(20),
                 text(
-                    "The driver is estimating gyro bias. We auto-advance once it detects ~2s of rest."
+                    "The driver is estimating gyro bias, gravity, and logo roll so Canvas Gyro can use a stable 2D frame."
                 )
                 .size(13),
+                text("Logo Roll Captured · Gravity Stable · Canvas Frame Ready · Auto-Level Confidence").size(13),
                 Space::new().height(Length::Fixed(12.0)),
                 row![
                     text("|gyro| (still)").width(Length::Fixed(150.0)),
@@ -1911,6 +1912,20 @@ mod tests {
         assert!(!source.contains(&old_filter));
         assert!(source.contains(&new_filter));
         assert!(source.contains(&cancel));
+    }
+
+    #[test]
+    fn calibration_copy_mentions_roll_capture_and_canvas_frame() {
+        let source = include_str!("gui.rs");
+
+        for expected in [
+            "Logo Roll Captured",
+            "Gravity Stable",
+            "Canvas Frame Ready",
+            "Auto-Level Confidence",
+        ] {
+            assert!(source.contains(expected), "missing {expected}");
+        }
     }
 
     #[test]
