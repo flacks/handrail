@@ -1,8 +1,11 @@
 use super::{App, LeapPreviewImages, Message};
-use handrail::config::OperatingMode;
+use handrail::config::{OperatingMode, PoseAction};
 use handrail::spatial::{DeviceKind, DeviceState, LeapPrimitiveTelemetry};
 use iced::widget::image::FilterMethod;
-use iced::widget::{button, column, container, image, responsive, row, scrollable, text};
+use iced::widget::{
+    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, text,
+    text_input,
+};
 use iced::{Color, ContentFit, Element, Length, Size};
 
 const PANEL_GAP: u32 = 12;
@@ -54,9 +57,14 @@ fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
         .into(),
     };
 
-    let scroll_content = column![control_band(app, control_layout), deck, scenario_strip(app),]
-        .spacing(PANEL_GAP)
-        .width(Length::Fill);
+    let scroll_content = column![
+        control_band(app, control_layout),
+        deck,
+        gesture_settings_card(app),
+        scenario_strip(app),
+    ]
+    .spacing(PANEL_GAP)
+    .width(Length::Fill);
 
     let content_width = content_max_width_for(size)
         .map(Length::Fixed)
@@ -503,6 +511,107 @@ fn myo_output_card(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+fn pose_action_options() -> Vec<PoseAction> {
+    vec![
+        PoseAction::None,
+        PoseAction::LeftClick,
+        PoseAction::RightClick,
+        PoseAction::MiddleClick,
+        PoseAction::LeftButtonHold,
+        PoseAction::ScrollUp,
+        PoseAction::ScrollDown,
+        PoseAction::Recenter,
+        PoseAction::EngagePointer,
+    ]
+}
+
+fn built_in_binding_row(
+    label: &'static str,
+    selected: PoseAction,
+    on_pick: fn(PoseAction) -> Message,
+) -> Element<'static, Message> {
+    row![
+        text(label).width(Length::Fixed(172.0)),
+        pick_list(pose_action_options(), Some(selected), on_pick).width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn gesture_settings_card(app: &App) -> Element<'_, Message> {
+    let mut custom_rows = column![].spacing(8).width(Length::Fill);
+    for (index, binding) in app.bindings.custom.iter().enumerate() {
+        custom_rows = custom_rows.push(
+            row![
+                text(format!("0x{:04x}", binding.raw_hex)).width(Length::Fixed(74.0)),
+                text(binding.name.clone()).width(Length::FillPortion(2)),
+                pick_list(pose_action_options(), Some(binding.action), move |action| {
+                    Message::CustomActionChange(index, action)
+                })
+                .width(Length::FillPortion(2)),
+                button(text("Remove")).on_press(Message::CustomRemove(index)),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+
+    container(
+        column![
+            section_label("Gesture Settings"),
+            text("Myo Pose Bindings")
+                .size(22)
+                .color(Color::from_rgb(0.88, 0.96, 0.94)),
+            built_in_binding_row("Fist Action", app.bindings.fist, Message::BindFist),
+            built_in_binding_row(
+                "Fingers-Spread Action",
+                app.bindings.fingers_spread,
+                Message::BindFingersSpread,
+            ),
+            built_in_binding_row("Wave-In Action", app.bindings.wave_in, Message::BindWaveIn),
+            built_in_binding_row(
+                "Wave-Out Action",
+                app.bindings.wave_out,
+                Message::BindWaveOut
+            ),
+            checkbox(app.engagement_required)
+                .label("Engagement Required")
+                .on_toggle(Message::ToggleEngagementRequired),
+            checkbox(app.safety_double_tap_disable)
+                .label("Safety Double-Tap Disable")
+                .on_toggle(Message::ToggleSafetyDoubleTap),
+            text("Custom Pose Bindings").size(16),
+            custom_rows,
+            row![
+                text_input("0x0400", &app.new_hex)
+                    .on_input(Message::CustomHexEdit)
+                    .width(Length::Fixed(104.0)),
+                button(text("Use Last Pose")).on_press(Message::UseLastPoseHex),
+            ]
+            .spacing(8),
+            row![
+                text_input("Binding Name", &app.new_name)
+                    .on_input(Message::CustomNameEdit)
+                    .width(Length::FillPortion(2)),
+                pick_list(
+                    pose_action_options(),
+                    Some(app.new_action),
+                    Message::CustomActionPick
+                )
+                .width(Length::FillPortion(2)),
+                button(text("Add Binding")).on_press(Message::CustomAdd),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    )
+    .padding(PANEL_PAD)
+    .width(Length::Fill)
+    .into()
+}
+
 fn scenario_strip(app: &App) -> Element<'_, Message> {
     let mut cards = row![].spacing(8);
     for card in &app.scenario_cards {
@@ -765,6 +874,27 @@ mod tests {
 
         assert!(source.matches(".width(Length::Fill)").count() >= 2);
         assert!(source.contains(&wrapping));
+    }
+
+    #[test]
+    fn mission_control_renders_gesture_settings_controls() {
+        let source = include_str!("mission_control.rs");
+
+        for expected in [
+            &["Gesture", "Settings"][..],
+            &["Fist", "Action"][..],
+            &["Fingers-Spread", "Action"][..],
+            &["Wave-In", "Action"][..],
+            &["Wave-Out", "Action"][..],
+            &["Engagement", "Required"][..],
+            &["Safety", "Double-Tap", "Disable"][..],
+            &["Custom", "Pose", "Bindings"][..],
+            &["Use", "Last", "Pose"][..],
+            &["Add", "Binding"][..],
+        ] {
+            let expected = expected.join(" ");
+            assert!(source.contains(&expected), "missing {expected}");
+        }
     }
 
     #[test]
