@@ -277,8 +277,10 @@ async fn handle_key(
         // Toggle pointing mode quaternion / gyro.
         (KeyCode::Char('p'), _) => {
             state.imu.pointing_mode = match state.imu.pointing_mode {
-                PointingMode::Quaternion => PointingMode::Gyro,
-                PointingMode::Gyro => PointingMode::Quaternion,
+                PointingMode::AirPointer => PointingMode::CanvasGyro,
+                PointingMode::CanvasGyro
+                | PointingMode::CanvasGyroAutoLevel
+                | PointingMode::ManualGyro => PointingMode::AirPointer,
             };
             push_imu(state, cmd_tx).await;
             state.flash(format!("pointing = {:?}", state.imu.pointing_mode));

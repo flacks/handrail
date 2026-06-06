@@ -850,8 +850,10 @@ impl App {
             }
             Message::CyclePointingMode => {
                 self.imu.pointing_mode = match self.imu.pointing_mode {
-                    PointingMode::Quaternion => PointingMode::Gyro,
-                    PointingMode::Gyro => PointingMode::Quaternion,
+                    PointingMode::AirPointer => PointingMode::CanvasGyro,
+                    PointingMode::CanvasGyro
+                    | PointingMode::CanvasGyroAutoLevel
+                    | PointingMode::ManualGyro => PointingMode::AirPointer,
                 };
                 self.push_imu_config()
             }
@@ -1749,6 +1751,12 @@ mod tests {
             at_rest: false,
             arm_sign_x: 1.0,
             arm_sign_y: 1.0,
+            gravity: [0.0, 0.0, 0.0],
+            roll_rad: 0.0,
+            roll_confidence: 0.0,
+            pre_filter_x: 0.0,
+            pre_filter_y: 0.0,
+            roll_calibrated: false,
         }
     }
 

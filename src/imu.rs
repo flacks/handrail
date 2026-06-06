@@ -236,7 +236,7 @@ impl ImuProcessor {
             }
             // Hard zero the cursor at rest — silently update the quaternion
             // reference so we don't emit a jump when motion resumes.
-            if let PointingMode::Quaternion = self.cfg.pointing_mode {
+            if let PointingMode::AirPointer = self.cfg.pointing_mode {
                 let (yaw, pitch) = quat_to_yaw_pitch(orientation);
                 self.last_yaw = Some(yaw);
                 self.last_pitch = Some(pitch);
@@ -250,8 +250,10 @@ impl ImuProcessor {
 
         // Compute the canonical-frame raw axis values.
         let (raw_x, raw_y) = match self.cfg.pointing_mode {
-            PointingMode::Quaternion => self.quaternion_axes(orientation),
-            PointingMode::Gyro => self.gyro_axes(gyroscope),
+            PointingMode::AirPointer => self.quaternion_axes(orientation),
+            PointingMode::CanvasGyro
+            | PointingMode::CanvasGyroAutoLevel
+            | PointingMode::ManualGyro => self.gyro_axes(gyroscope),
         };
 
         // Apply arm-aware sign flips.
@@ -260,8 +262,10 @@ impl ImuProcessor {
         let raw_y = raw_y * sy;
 
         let (mapped_x, mapped_y) = match self.cfg.pointing_mode {
-            PointingMode::Gyro => apply_mapping_transform(raw_x, raw_y, &self.cfg),
-            PointingMode::Quaternion => (raw_x, raw_y),
+            PointingMode::CanvasGyro
+            | PointingMode::CanvasGyroAutoLevel
+            | PointingMode::ManualGyro => apply_mapping_transform(raw_x, raw_y, &self.cfg),
+            PointingMode::AirPointer => (raw_x, raw_y),
         };
 
         // Deadzone in the same units as the input. Quaternion mode is in
@@ -465,6 +469,10 @@ mod tests {
             gyro_gain_y: 1.0,
             gyro_skew_x_from_y: 0.0,
             gyro_skew_y_from_x: 0.0,
+            roll_calibration_rad: 0.0,
+            roll_calibration_valid: false,
+            auto_level_alpha: 0.02,
+            auto_level_gravity_tolerance: 0.18,
             one_euro_min_cutoff: 1.0,
             one_euro_beta: 0.05,
         }

@@ -738,6 +738,12 @@ async fn handle_ble_event(
                     at_rest,
                     arm_sign_x,
                     arm_sign_y,
+                    gravity: [0.0, 0.0, 0.0],
+                    roll_rad: 0.0,
+                    roll_confidence: 0.0,
+                    pre_filter_x: 0.0,
+                    pre_filter_y: 0.0,
+                    roll_calibrated: false,
                 }));
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::myo_motion_event(
                     dx,
