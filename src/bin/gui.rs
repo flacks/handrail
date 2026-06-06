@@ -1216,7 +1216,8 @@ fn recommendation_review_text(
         return "Complete Every Prompt To Compare Against The Current Baseline".into();
     };
     let same_float = |left: f32, right: f32| (left - right).abs() <= 1e-5;
-    if recommendation.config.gyro_x_axis == base.gyro_x_axis
+    if recommendation.config.pointing_mode == base.pointing_mode
+        && recommendation.config.gyro_x_axis == base.gyro_x_axis
         && recommendation.config.gyro_y_axis == base.gyro_y_axis
         && recommendation.config.gyro_invert_x == base.gyro_invert_x
         && recommendation.config.gyro_invert_y == base.gyro_invert_y
@@ -1937,6 +1938,21 @@ mod tests {
         base.gyro_gain_x = 1.25;
         base.gyro_skew_y_from_x = 0.15;
         let recommendation = test_recommendation();
+
+        let review = recommendation_review_text(Some(&recommendation), &base);
+
+        assert_eq!(
+            review,
+            "Captured Motion Suggests A Different Mapping; Review Before Applying"
+        );
+    }
+
+    #[test]
+    fn recommendation_review_detects_pointing_mode_difference_from_baseline() {
+        let mut base = ImuConfig::default();
+        base.pointing_mode = PointingMode::Quaternion;
+        let mut recommendation = test_recommendation();
+        recommendation.config.pointing_mode = PointingMode::Gyro;
 
         let review = recommendation_review_text(Some(&recommendation), &base);
 
