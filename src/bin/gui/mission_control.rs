@@ -8,9 +8,7 @@ use iced::{Color, ContentFit, Element, Length, Size};
 const PANEL_GAP: u32 = 12;
 const SHELL_PAD: u16 = 12;
 const PANEL_PAD: u16 = 14;
-const WIDE_CONTROL_BAND_HEIGHT: f32 = 168.0;
-const COMPACT_CONTROL_BAND_HEIGHT: f32 = 440.0;
-const NARROW_CONTROL_BAND_HEIGHT: f32 = 680.0;
+const CONTENT_MAX_WIDTH: f32 = 1180.0;
 const CARD_MIN_HEIGHT: f32 = 188.0;
 const PREVIEW_HEIGHT: f32 = 132.0;
 
@@ -56,19 +54,28 @@ fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
         .into(),
     };
 
-    let scroll_content = column![deck, scenario_strip(app)]
+    let scroll_content = column![control_band(app, control_layout), deck, scenario_strip(app),]
         .spacing(PANEL_GAP)
         .width(Length::Fill);
 
-    column![
-        control_band(app, control_layout),
-        scrollable(container(scroll_content).width(Length::Fill)).height(Length::Fill),
-    ]
-    .spacing(PANEL_GAP)
-    .padding(SHELL_PAD)
-    .height(Length::Fill)
-    .width(Length::Fill)
-    .into()
+    let content_width = content_max_width_for(size)
+        .map(Length::Fixed)
+        .unwrap_or(Length::Fill);
+
+    container(scrollable(container(scroll_content).width(content_width)).height(Length::Fill))
+        .padding(SHELL_PAD)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .into()
+}
+
+fn content_max_width_for(size: Size) -> Option<f32> {
+    if size.width >= CONTENT_MAX_WIDTH + (SHELL_PAD as f32 * 2.0) {
+        Some(CONTENT_MAX_WIDTH)
+    } else {
+        None
+    }
 }
 
 fn deck_layout_for(size: Size) -> DeckLayout {
@@ -93,14 +100,6 @@ fn fixed_percent(value: Option<f32>) -> String {
     value
         .map(|v| format!("{:>4.0}%", v.clamp(0.0, 1.0) * 100.0))
         .unwrap_or_else(|| " ---%".into())
-}
-
-fn control_band_height(layout: ControlBandLayout) -> f32 {
-    match layout {
-        ControlBandLayout::Wide => WIDE_CONTROL_BAND_HEIGHT,
-        ControlBandLayout::Compact => COMPACT_CONTROL_BAND_HEIGHT,
-        ControlBandLayout::Narrow => NARROW_CONTROL_BAND_HEIGHT,
-    }
 }
 
 fn source_enabled(app: &App, kind: DeviceKind) -> bool {
@@ -290,7 +289,6 @@ fn control_band(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
 
     container(content)
         .padding(PANEL_PAD)
-        .height(Length::Fixed(control_band_height(layout)))
         .width(Length::Fill)
         .into()
 }
@@ -656,20 +654,41 @@ mod tests {
     }
 
     #[test]
+    fn three_sixty_by_six_forty_uses_narrow_portrait_layout() {
+        let size = Size::new(360.0, 640.0);
+
+        assert_eq!(deck_layout_for(size), DeckLayout::Portrait);
+        assert_eq!(control_band_layout_for(size), ControlBandLayout::Narrow);
+        assert_eq!(content_max_width_for(size), None);
+    }
+
+    #[test]
+    fn large_windows_center_a_max_width_shell() {
+        assert_eq!(
+            content_max_width_for(Size::new(1600.0, 900.0)),
+            Some(1180.0)
+        );
+    }
+
+    #[test]
+    fn mission_control_uses_one_vertical_scroll_shell() {
+        let source = include_str!("mission_control.rs");
+        let scroll_shell = ["scrollable(container(", "scroll_content"].concat();
+        let centered = ["center_x", "(Length::Fill)"].concat();
+        let fixed_control_height = ["height(Length::Fixed(", "control_band_height"].concat();
+
+        assert!(source.contains(&scroll_shell));
+        assert!(source.contains(&centered));
+        assert!(!source.contains(&fixed_control_height));
+    }
+
+    #[test]
     fn metric_value_width_is_stable_for_normal_updates() {
         assert_eq!(
             fixed_percent(Some(0.0)).len(),
             fixed_percent(Some(0.99)).len()
         );
         assert_eq!(fixed_percent(None).len(), fixed_percent(Some(0.42)).len());
-    }
-
-    #[test]
-    fn portrait_control_band_is_taller_than_landscape() {
-        assert!(
-            control_band_height(ControlBandLayout::Narrow)
-                > control_band_height(ControlBandLayout::Wide)
-        );
     }
 
     #[test]
@@ -686,24 +705,6 @@ mod tests {
             control_band_layout_for(Size::new(900.0, 700.0)),
             ControlBandLayout::Compact
         );
-    }
-
-    #[test]
-    fn narrow_control_band_is_tallest() {
-        assert!(
-            control_band_height(ControlBandLayout::Narrow)
-                > control_band_height(ControlBandLayout::Compact)
-        );
-        assert!(
-            control_band_height(ControlBandLayout::Compact)
-                > control_band_height(ControlBandLayout::Wide)
-        );
-    }
-
-    #[test]
-    fn stacked_control_band_heights_cover_status_cards_and_controls() {
-        assert!(control_band_height(ControlBandLayout::Compact) >= 440.0);
-        assert!(control_band_height(ControlBandLayout::Narrow) >= 680.0);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use iced::widget::{
     Space, button, canvas, checkbox, column, container, pick_list, progress_bar, row, slider, text,
 };
 use iced::{
-    Color, Element, Length, Point, Rectangle, Renderer, Subscription, Task, Theme,
+    Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
     futures::{SinkExt, stream::BoxStream},
     keyboard::{self, Key, key::Named},
     mouse, stream,
@@ -24,6 +24,7 @@ use iced::{
         canvas::{Frame, Geometry, Path},
         operation::{focus_next, focus_previous},
     },
+    window,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -48,7 +49,12 @@ pub fn main() -> iced::Result {
         Theme::Dark
     }
     iced::application(App::new, App::update, App::view)
-        .title("handrail calibration")
+        .title("Handrail Calibration")
+        .window(window::Settings {
+            size: Size::new(900.0, 720.0),
+            min_size: Some(Size::new(360.0, 640.0)),
+            ..Default::default()
+        })
         .subscription(App::subscription)
         .theme(dark_theme)
         .run()
@@ -1738,6 +1744,14 @@ mod tests {
                 Command::RequestSnapshot => "snapshot",
             })
             .collect()
+    }
+
+    #[test]
+    fn gui_window_has_thin_window_minimum_size() {
+        let source = include_str!("gui.rs");
+        let min_size = ["min_size: Some(", "Size::new(360.0, 640.0))"].concat();
+
+        assert!(source.contains(&min_size));
     }
 
     #[test]
