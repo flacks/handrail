@@ -15,6 +15,7 @@ This directory holds durable design and implementation notes for Handrail. They 
 
 ## Implementation Plans
 
+- [Qt QML GUI Migration Implementation](plans/2026-06-06-qt-qml-gui-migration-implementation.md)
 - [Myo Orientation Controls Implementation](plans/2026-06-06-myo-orientation-controls-implementation.md)
 - [Iced Myo Autosave Bug Fix Implementation](plans/2026-06-05-iced-myo-autosave-bugfix-implementation.md)
 - [Leap Diagnostics Instrument Deck Implementation](plans/2026-06-04-leap-diagnostics-instrument-deck-implementation.md)
