@@ -24,6 +24,7 @@
 ///      either arm and the cursor still tracks correctly).
 use crate::config::{ImuConfig, PointingMode};
 use crate::filters::{OneEuroFilter, OneEuroParams};
+use crate::myo_orientation::{compensate_canvas_axes, estimate_gravity};
 use crate::protocol::{Arm, XDirection};
 
 const SETTLE_FRAMES: u32 = 25;
@@ -91,9 +92,33 @@ impl ArmOrientation {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ImuDiagnostics {
+    pub gravity: [f32; 3],
+    pub roll_rad: f32,
+    pub roll_confidence: f32,
+    pub pre_filter_x: f32,
+    pub pre_filter_y: f32,
+    pub roll_calibrated: bool,
+}
+
+impl Default for ImuDiagnostics {
+    fn default() -> Self {
+        Self {
+            gravity: [0.0, 0.0, 0.0],
+            roll_rad: 0.0,
+            roll_confidence: 0.0,
+            pre_filter_x: 0.0,
+            pre_filter_y: 0.0,
+            roll_calibrated: false,
+        }
+    }
+}
+
 pub struct ImuProcessor {
     cfg: ImuConfig,
     arm: ArmOrientation,
+    diagnostics: ImuDiagnostics,
     settle_counter: u32,
 
     // Gyro-mode state -------------------------------------------------------
@@ -128,9 +153,16 @@ pub struct ImuProcessor {
 impl ImuProcessor {
     pub fn new(cfg: ImuConfig) -> Self {
         let one_euro = cfg.one_euro_params();
+        let roll_rad = cfg.roll_calibration_rad;
+        let roll_calibrated = cfg.roll_calibration_valid;
         Self {
             cfg,
             arm: ArmOrientation::default(),
+            diagnostics: ImuDiagnostics {
+                roll_rad,
+                roll_calibrated,
+                ..ImuDiagnostics::default()
+            },
             settle_counter: SETTLE_FRAMES,
             bias: [0.0; 3],
             at_rest: false,
@@ -149,6 +181,8 @@ impl ImuProcessor {
         self.filter_x.set_params(one_euro);
         self.filter_y.set_params(one_euro);
         self.cfg = cfg;
+        self.diagnostics.roll_rad = self.cfg.roll_calibration_rad;
+        self.diagnostics.roll_calibrated = self.cfg.roll_calibration_valid;
     }
 
     pub fn set_arm(&mut self, arm: ArmOrientation) {
@@ -158,6 +192,14 @@ impl ImuProcessor {
     /// Last cursor delta in pixels (for UI telemetry).
     pub fn last_delta(&self) -> (i32, i32) {
         (self.last_dx_pixels, self.last_dy_pixels)
+    }
+
+    pub fn diagnostics(&self) -> ImuDiagnostics {
+        self.diagnostics
+    }
+
+    pub fn config(&self) -> ImuConfig {
+        self.cfg.clone()
     }
 
     /// Current gyro-bias estimate (deg/s) on each axis. Surfaced through
@@ -177,7 +219,12 @@ impl ImuProcessor {
     }
 
     /// Process one IMU frame. Returns (dx, dy) pixel deltas.
-    pub fn process(&mut self, orientation: [f32; 4], gyroscope: [f32; 3]) -> (i32, i32) {
+    pub fn process(
+        &mut self,
+        orientation: [f32; 4],
+        gyroscope: [f32; 3],
+        accelerometer: [f32; 3],
+    ) -> (i32, i32) {
         // Bias-correct first; rest detection and downstream output all use
         // the corrected magnitude so a stuck-on bias can't masquerade as
         // motion forever.
@@ -227,6 +274,8 @@ impl ImuProcessor {
             self.track_bias_slow(gyroscope);
         }
 
+        self.update_gravity_diagnostics(accelerometer);
+
         if self.at_rest {
             self.rest_counter = self.rest_counter.saturating_add(1);
             if self.rest_counter == REST_FRAMES_FOR_RECENTER {
@@ -250,10 +299,11 @@ impl ImuProcessor {
 
         // Compute the canonical-frame raw axis values.
         let (raw_x, raw_y) = match self.cfg.pointing_mode {
+            PointingMode::CanvasGyro | PointingMode::CanvasGyroAutoLevel => {
+                self.canvas_gyro_axes(corrected)
+            }
             PointingMode::AirPointer => self.quaternion_axes(orientation),
-            PointingMode::CanvasGyro
-            | PointingMode::CanvasGyroAutoLevel
-            | PointingMode::ManualGyro => self.gyro_axes(gyroscope),
+            PointingMode::ManualGyro => self.manual_gyro_axes(corrected),
         };
 
         // Apply arm-aware sign flips.
@@ -267,6 +317,8 @@ impl ImuProcessor {
             | PointingMode::ManualGyro => apply_mapping_transform(raw_x, raw_y, &self.cfg),
             PointingMode::AirPointer => (raw_x, raw_y),
         };
+        self.diagnostics.pre_filter_x = mapped_x;
+        self.diagnostics.pre_filter_y = mapped_y;
 
         // Deadzone in the same units as the input. Quaternion mode is in
         // deg-equivalent units (we converted yaw/pitch deltas back to a
@@ -315,11 +367,26 @@ impl ImuProcessor {
     /// vector with optional manual sign flips. Bias tracking is centralized
     /// in `process()` so all three axes always have a current estimate,
     /// regardless of which two the user has remapped to cursor X/Y.
-    fn gyro_axes(&mut self, gyro: [f32; 3]) -> (f32, f32) {
+    fn manual_gyro_axes(&mut self, corrected: [f32; 3]) -> (f32, f32) {
         let xi = self.cfg.gyro_x_axis.index();
         let yi = self.cfg.gyro_y_axis.index();
-        let mut x = gyro[xi] - self.bias[xi];
-        let mut y = gyro[yi] - self.bias[yi];
+        let mut x = corrected[xi];
+        let mut y = corrected[yi];
+        if self.cfg.gyro_invert_x {
+            x = -x;
+        }
+        if self.cfg.gyro_invert_y {
+            y = -y;
+        }
+        (x, y)
+    }
+
+    fn canvas_gyro_axes(&mut self, corrected: [f32; 3]) -> (f32, f32) {
+        let (mut x, mut y) = compensate_canvas_axes(
+            corrected[crate::config::GyroAxis::Y.index()],
+            corrected[crate::config::GyroAxis::Z.index()],
+            self.diagnostics.roll_rad,
+        );
         if self.cfg.gyro_invert_x {
             x = -x;
         }
@@ -356,6 +423,47 @@ impl ImuProcessor {
         self.filter_x.reset();
         self.filter_y.reset();
         self.rest_counter = 0;
+        if matches!(
+            self.cfg.pointing_mode,
+            PointingMode::CanvasGyro | PointingMode::CanvasGyroAutoLevel
+        ) {
+            self.diagnostics.roll_calibrated = false;
+            self.cfg.roll_calibration_valid = false;
+        }
+    }
+
+    pub fn recenter_with_accel(&mut self, accelerometer: [f32; 3]) {
+        self.recenter();
+        if let Some(gravity) =
+            estimate_gravity(accelerometer, self.cfg.auto_level_gravity_tolerance)
+        {
+            self.diagnostics.gravity = gravity.vector;
+            self.diagnostics.roll_rad = gravity.roll_rad;
+            self.diagnostics.roll_confidence = gravity.confidence;
+            self.diagnostics.roll_calibrated = true;
+            self.cfg.roll_calibration_rad = gravity.roll_rad;
+            self.cfg.roll_calibration_valid = true;
+        }
+    }
+
+    fn update_gravity_diagnostics(&mut self, accelerometer: [f32; 3]) {
+        if let Some(gravity) =
+            estimate_gravity(accelerometer, self.cfg.auto_level_gravity_tolerance)
+        {
+            self.diagnostics.gravity = gravity.vector;
+            self.diagnostics.roll_confidence = gravity.confidence;
+            if matches!(self.cfg.pointing_mode, PointingMode::CanvasGyro)
+                && !self.diagnostics.roll_calibrated
+                && self.at_rest
+            {
+                self.diagnostics.roll_rad = gravity.roll_rad;
+                self.diagnostics.roll_calibrated = true;
+                self.cfg.roll_calibration_rad = gravity.roll_rad;
+                self.cfg.roll_calibration_valid = true;
+            }
+        } else {
+            self.diagnostics.roll_confidence = 0.0;
+        }
     }
 
     /// Pull gyro-bias estimate hard toward the current sample on all three
@@ -460,7 +568,7 @@ mod tests {
             curve_exponent: 1.2,
             ema_alpha: 0.6,
             max_delta: 80,
-            pointing_mode: PointingMode::Gyro,
+            pointing_mode: PointingMode::CanvasGyro,
             gyro_x_axis: crate::config::GyroAxis::Y,
             gyro_y_axis: crate::config::GyroAxis::Z,
             gyro_invert_x: false,
@@ -470,7 +578,7 @@ mod tests {
             gyro_skew_x_from_y: 0.0,
             gyro_skew_y_from_x: 0.0,
             roll_calibration_rad: 0.0,
-            roll_calibration_valid: false,
+            roll_calibration_valid: true,
             auto_level_alpha: 0.02,
             auto_level_gravity_tolerance: 0.18,
             one_euro_min_cutoff: 1.0,
@@ -486,6 +594,78 @@ mod tests {
 
     fn identity_quat() -> [f32; 4] {
         [1.0, 0.0, 0.0, 0.0]
+    }
+
+    #[test]
+    fn canvas_gyro_roll_compensation_preserves_direction_under_band_roll() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.deadzone_deg_s = 0.0;
+        cfg.curve_exponent = 1.0;
+        cfg.sensitivity = 1.0;
+        cfg.one_euro_min_cutoff = 30.0;
+        cfg.one_euro_beta = 0.0;
+        cfg.roll_calibration_valid = true;
+
+        let mut flat = ImuProcessor::new(cfg.clone());
+        flat.settle_counter = 0;
+        let (flat_dx, flat_dy) = flat.process(identity_quat(), [0.0, 40.0, -12.0], [0.0, 0.0, 1.0]);
+
+        cfg.roll_calibration_rad = std::f32::consts::FRAC_PI_2;
+        let mut rolled = ImuProcessor::new(cfg);
+        rolled.settle_counter = 0;
+        let (rolled_dx, rolled_dy) =
+            rolled.process(identity_quat(), [0.0, 12.0, 40.0], [0.0, 1.0, 0.0]);
+
+        assert_eq!((rolled_dx, rolled_dy), (flat_dx, flat_dy));
+    }
+
+    #[test]
+    fn recenter_captures_canvas_roll_when_gravity_is_trusted() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.auto_level_gravity_tolerance = 0.20;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.recenter_with_accel([0.0, 1.0, 0.0]);
+
+        let diag = p.diagnostics();
+        assert!(diag.roll_calibrated);
+        assert!((diag.roll_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!(diag.roll_confidence > 0.9);
+    }
+
+    #[test]
+    fn fixed_canvas_roll_ignores_untrusted_acceleration() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = 0.25;
+        cfg.auto_level_gravity_tolerance = 0.20;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.process(identity_quat(), [0.0, 1.0, 1.0], [0.0, 2.0, 0.0]);
+
+        let diag = p.diagnostics();
+        assert!((diag.roll_rad - 0.25).abs() < 1e-5);
+        assert!(diag.roll_calibrated);
+    }
+
+    #[test]
+    fn recenter_marks_canvas_roll_for_refresh() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = 0.25;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.recenter();
+
+        assert!(!p.diagnostics().roll_calibrated);
+        assert!(!p.config().roll_calibration_valid);
     }
 
     #[test]
@@ -511,10 +691,11 @@ mod tests {
         cfg.one_euro_min_cutoff = 30.0;
         cfg.one_euro_beta = 0.0;
         cfg.gyro_skew_y_from_x = 1.0;
+        cfg.pointing_mode = PointingMode::ManualGyro;
 
         let mut p = ImuProcessor::new(cfg);
         p.settle_counter = 0;
-        let (_dx, dy) = p.process(identity_quat(), [0.0, 40.0, 0.0]);
+        let (_dx, dy) = p.process(identity_quat(), [0.0, 40.0, 0.0], [0.0, 0.0, 1.0]);
 
         assert!(
             dy > 0,
@@ -543,21 +724,21 @@ mod tests {
     #[test]
     fn settling_outputs_zero() {
         let mut p = ImuProcessor::new(test_cfg());
-        let (dx, dy) = p.process(identity_quat(), [0.0, 200.0, 200.0]);
+        let (dx, dy) = p.process(identity_quat(), [0.0, 200.0, 200.0], [0.0, 0.0, 1.0]);
         assert_eq!((dx, dy), (0, 0));
     }
 
     #[test]
     fn spike_rejected() {
         let mut p = settled_proc();
-        let (dx, dy) = p.process(identity_quat(), [0.0, 1000.0, 0.0]);
+        let (dx, dy) = p.process(identity_quat(), [0.0, 1000.0, 0.0], [0.0, 0.0, 1.0]);
         assert_eq!((dx, dy), (0, 0));
     }
 
     #[test]
     fn no_movement_no_output() {
         let mut p = settled_proc();
-        let (dx, dy) = p.process(identity_quat(), [0.0, 0.0, 0.0]);
+        let (dx, dy) = p.process(identity_quat(), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         assert_eq!((dx, dy), (0, 0));
     }
 
@@ -571,7 +752,11 @@ mod tests {
         let bias_offset = 5.0;
         // Settle the bias for 100 frames of "still" with a constant offset.
         for _ in 0..100 {
-            p.process(identity_quat(), [0.0, bias_offset, bias_offset]);
+            p.process(
+                identity_quat(),
+                [0.0, bias_offset, bias_offset],
+                [0.0, 0.0, 1.0],
+            );
         }
         // After convergence the bias estimate should be ~the offset.
         assert!(
@@ -585,7 +770,11 @@ mod tests {
             p.bias[2]
         );
         // And the cursor stays put under the residual.
-        let (dx, dy) = p.process(identity_quat(), [0.0, bias_offset, bias_offset]);
+        let (dx, dy) = p.process(
+            identity_quat(),
+            [0.0, bias_offset, bias_offset],
+            [0.0, 0.0, 1.0],
+        );
         assert_eq!((dx, dy), (0, 0));
     }
 
@@ -597,13 +786,13 @@ mod tests {
         let mut p = settled_proc();
         // Park at rest with a tiny offset.
         for _ in 0..30 {
-            p.process(identity_quat(), [0.0, 1.0, 1.0]);
+            p.process(identity_quat(), [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]);
         }
         assert!(p.at_rest);
         // |gyro_corrected| = 30, which sits between ENTER (25) and EXIT
         // (35). The hysteresis must keep us at rest.
         for _ in 0..10 {
-            let (dx, dy) = p.process(identity_quat(), [0.0, 30.0, 0.0]);
+            let (dx, dy) = p.process(identity_quat(), [0.0, 30.0, 0.0], [0.0, 0.0, 1.0]);
             assert_eq!((dx, dy), (0, 0), "cursor moved during hysteresis dead-band");
         }
         assert!(p.at_rest, "lost rest state inside hysteresis band");
@@ -616,7 +805,7 @@ mod tests {
         // drifting. Without the rest gate this leaks small non-zero deltas
         // into the cursor; with it, the cursor stays put.
         let mut cfg = test_cfg();
-        cfg.pointing_mode = PointingMode::Quaternion;
+        cfg.pointing_mode = PointingMode::AirPointer;
         let mut p = ImuProcessor::new(cfg);
         p.settle_counter = 0;
         // Drifting quaternion: tiny yaw rotations frame-over-frame.
@@ -626,7 +815,7 @@ mod tests {
             let c = (theta * 0.5).cos();
             let q = [c, 0.0, 0.0, s];
             // Gyro reads ~zero (band is being held still; firmware drift).
-            let (dx, dy) = p.process(q, [0.0, 0.5, 0.5]);
+            let (dx, dy) = p.process(q, [0.0, 0.5, 0.5], [0.0, 0.0, 1.0]);
             assert_eq!(
                 (dx, dy),
                 (0, 0),
@@ -640,7 +829,7 @@ mod tests {
         // After a rest period, the next active frame should produce a small
         // delta tied to the *new* motion only — not a saturated jump.
         let mut cfg = test_cfg();
-        cfg.pointing_mode = PointingMode::Quaternion;
+        cfg.pointing_mode = PointingMode::AirPointer;
         let mut p = ImuProcessor::new(cfg);
         p.settle_counter = 0;
         // Drift through rest for 30 frames.
@@ -648,14 +837,14 @@ mod tests {
             let theta = (i as f32) * 0.01;
             let s = (theta * 0.5).sin();
             let c = (theta * 0.5).cos();
-            p.process([c, 0.0, 0.0, s], [0.0, 0.5, 0.5]);
+            p.process([c, 0.0, 0.0, s], [0.0, 0.5, 0.5], [0.0, 0.0, 1.0]);
         }
         // Now move actively — should produce only the *new* delta, not
         // the accumulated drift.
         let theta_active = 0.30_f32; // ~17°
         let s = (theta_active * 0.5).sin();
         let c = (theta_active * 0.5).cos();
-        let (dx, _) = p.process([c, 0.0, 0.0, s], [0.0, 50.0, 0.0]);
+        let (dx, _) = p.process([c, 0.0, 0.0, s], [0.0, 50.0, 0.0], [0.0, 0.0, 1.0]);
         // Without the silent reference update the dx would correspond to
         // ~17° in one frame (saturating to max_delta=80). With it, dx
         // corresponds to (0.30 - 0.29) rad = 0.01 rad ≈ 0.57°/frame,
@@ -721,7 +910,7 @@ mod tests {
     #[test]
     fn reset_invalidates_state() {
         let mut p = settled_proc();
-        p.process(identity_quat(), [0.0, 50.0, 0.0]);
+        p.process(identity_quat(), [0.0, 50.0, 0.0], [0.0, 0.0, 1.0]);
         p.reset();
         assert_eq!(p.settle_counter, SETTLE_FRAMES);
         assert!(p.last_yaw.is_none());
@@ -731,9 +920,9 @@ mod tests {
     fn recenter_clears_quaternion_reference() {
         let mut p = settled_proc();
         let mut cfg = test_cfg();
-        cfg.pointing_mode = PointingMode::Quaternion;
+        cfg.pointing_mode = PointingMode::AirPointer;
         p.set_config(cfg);
-        p.process(identity_quat(), [0.0, 0.0, 0.0]);
+        p.process(identity_quat(), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         assert!(p.last_yaw.is_some());
         p.recenter();
         assert!(p.last_yaw.is_none());

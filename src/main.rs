@@ -711,17 +711,18 @@ async fn handle_ble_event(
             // axis mapping in Disabled mode. Only the actual uinput cursor
             // write is gated on pointer_active, so the cursor doesn't move
             // unless we're in Mouse mode AND engagement-required is met.
-            let (dx, dy, bias_gyro, at_rest, arm_sign_x, arm_sign_y) = {
+            let (dx, dy, bias_gyro, at_rest, arm_sign_x, arm_sign_y, imu_diag) = {
                 let mut ip = imu_proc.lock().await;
-                let (dx, dy) = ip.process(imu.orientation, imu.gyroscope);
+                let (dx, dy) = ip.process(imu.orientation, imu.gyroscope, imu.accelerometer);
                 let bias = ip.bias();
                 let at_rest = ip.is_at_rest();
                 let (arm_sign_x, arm_sign_y) = ip.arm_axis_signs();
+                let imu_diag = ip.diagnostics();
                 drop(ip);
                 if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
                     error!("Failed to move cursor: {e:#}");
                 }
-                (dx, dy, bias, at_rest, arm_sign_x, arm_sign_y)
+                (dx, dy, bias, at_rest, arm_sign_x, arm_sign_y, imu_diag)
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
@@ -740,12 +741,12 @@ async fn handle_ble_event(
                     at_rest,
                     arm_sign_x,
                     arm_sign_y,
-                    gravity: [0.0, 0.0, 0.0],
-                    roll_rad: 0.0,
-                    roll_confidence: 0.0,
-                    pre_filter_x: 0.0,
-                    pre_filter_y: 0.0,
-                    roll_calibrated: false,
+                    gravity: imu_diag.gravity,
+                    roll_rad: imu_diag.roll_rad,
+                    roll_confidence: imu_diag.roll_confidence,
+                    pre_filter_x: imu_diag.pre_filter_x,
+                    pre_filter_y: imu_diag.pre_filter_y,
+                    roll_calibrated: imu_diag.roll_calibrated,
                 }));
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::myo_motion_event(
                     dx,
