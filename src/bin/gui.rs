@@ -347,6 +347,21 @@ fn source_toggle_command(source: DeviceKind, enabled: bool) -> Command {
     }
 }
 
+fn save_config_command() -> Command {
+    Command::SaveConfig { path: None }
+}
+
+fn commands_with_optional_save(mut commands: Vec<Command>, autosave: bool) -> Vec<Command> {
+    if autosave {
+        commands.push(save_config_command());
+    }
+    commands
+}
+
+fn mode_commands(mode: OperatingMode) -> Vec<Command> {
+    vec![Command::SetMode(mode)]
+}
+
 impl CalibrationStage {
     fn label(&self) -> &'static str {
         match self {
@@ -541,11 +556,11 @@ impl App {
 
             Message::SetMode(m) => {
                 self.mode = m; // optimistic; daemon will confirm via Telemetry::Mode
-                self.send(Command::SetMode(m))
+                self.send_commands(mode_commands(m))
             }
-            Message::ToggleSource(source, enabled) => {
-                self.send(source_toggle_command(source, enabled))
-            }
+            Message::ToggleSource(source, enabled) => self.send_commands(
+                commands_with_optional_save(vec![source_toggle_command(source, enabled)], true),
+            ),
 
             Message::Sensitivity(v) => {
                 self.imu.sensitivity = v;
@@ -678,7 +693,7 @@ impl App {
                 ) {
                     Task::none()
                 } else {
-                    self.send(Command::SaveConfig { path: None })
+                    self.send(save_config_command())
                 }
             }
             Message::VibrateShort => self.send(Command::Vibrate {
@@ -691,12 +706,16 @@ impl App {
             Message::ResetDefaults => {
                 self.clear_mapping_recommendation();
                 self.imu = ImuConfig::default();
-                let default_gestures = GestureConfig::default();
-                self.bindings = default_gestures.bindings;
-                self.pose_hold_ms = default_gestures.pose_hold_ms;
-                self.safety_double_tap_disable = default_gestures.safety_double_tap_disable;
-                self.engagement_required = default_gestures.engagement_required;
-                Task::batch([self.push_imu_config(), self.push_gesture_config()])
+                let gestures = GestureConfig::default();
+                self.pose_hold_ms = gestures.pose_hold_ms;
+                self.bindings = gestures.bindings;
+                self.safety_double_tap_disable = gestures.safety_double_tap_disable;
+                self.engagement_required = gestures.engagement_required;
+                self.send_commands(vec![
+                    Command::SetImuConfig(self.imu.clone()),
+                    Command::SetGestureConfig(self.gesture_config()),
+                    save_config_command(),
+                ])
             }
 
             Message::StartCalibration => {
@@ -818,7 +837,10 @@ impl App {
     }
 
     fn push_imu_config(&mut self) -> Task<Message> {
-        self.send(Command::SetImuConfig(self.imu.clone()))
+        self.send_commands(commands_with_optional_save(
+            vec![Command::SetImuConfig(self.imu.clone())],
+            self.autosave_allowed(),
+        ))
     }
 
     fn gesture_config(&self) -> GestureConfig {
@@ -838,7 +860,35 @@ impl App {
     }
 
     fn push_gesture_config(&mut self) -> Task<Message> {
-        self.send(Command::SetGestureConfig(self.gesture_config()))
+        self.send_commands(commands_with_optional_save(
+            vec![Command::SetGestureConfig(self.gesture_config())],
+            self.autosave_allowed(),
+        ))
+    }
+
+    fn send_commands(&self, commands: Vec<Command>) -> Task<Message> {
+        if let Some(tx) = self.cmd_tx.clone() {
+            Task::perform(
+                async move {
+                    for command in commands {
+                        if tx.send(command).await.is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                },
+                |_| Message::Noop,
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn autosave_allowed(&self) -> bool {
+        !matches!(
+            self.calibration.as_ref(),
+            Some(CalibrationStage::MappingLab { lab }) if !lab.can_finish()
+        )
     }
 
     fn send(&self, cmd: Command) -> Task<Message> {
@@ -1648,6 +1698,57 @@ mod tests {
                 at_rest: true,
             },
         ]
+    }
+
+    fn command_names(commands: &[Command]) -> Vec<&'static str> {
+        commands
+            .iter()
+            .map(|command| match command {
+                Command::SetMode(_) => "set_mode",
+                Command::SetImuConfig(_) => "set_imu",
+                Command::SetGestureConfig(_) => "set_gesture",
+                Command::SetSourceTarget { .. } => "set_source",
+                Command::SaveConfig { .. } => "save",
+                Command::Recenter => "recenter",
+                Command::Vibrate { .. } => "vibrate",
+                Command::RequestSnapshot => "snapshot",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn imu_updates_autosave_after_live_config_update() {
+        let commands =
+            commands_with_optional_save(vec![Command::SetImuConfig(ImuConfig::default())], true);
+
+        assert_eq!(command_names(&commands), vec!["set_imu", "save"]);
+    }
+
+    #[test]
+    fn gesture_updates_autosave_after_live_config_update() {
+        let commands = commands_with_optional_save(
+            vec![Command::SetGestureConfig(GestureConfig::default())],
+            true,
+        );
+
+        assert_eq!(command_names(&commands), vec!["set_gesture", "save"]);
+    }
+
+    #[test]
+    fn mode_updates_do_not_autosave_startup_mode() {
+        let commands = mode_commands(OperatingMode::Mouse);
+
+        assert_eq!(command_names(&commands), vec!["set_mode"]);
+    }
+
+    #[test]
+    fn incomplete_mapping_lab_blocks_autosave() {
+        let (mut app, _) = App::new();
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState::new(),
+        });
+
+        assert!(!app.autosave_allowed());
     }
 
     #[test]

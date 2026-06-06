@@ -210,21 +210,17 @@ fn source_buttons(app: &App, layout: ControlBandLayout) -> Element<'_, Message> 
 
 fn action_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
     let recenter = button(text("RECENTER")).on_press(Message::Recenter);
-    let save = button(text("SAVE")).on_press(Message::SaveConfig);
     let calibrate = button(text("CALIBRATE")).on_press(Message::StartCalibration);
 
     match layout {
-        ControlBandLayout::Narrow => column![
-            recenter.width(Length::Fill),
-            save.width(Length::Fill),
-            calibrate.width(Length::Fill),
-        ]
-        .spacing(8)
-        .into(),
+        ControlBandLayout::Narrow => {
+            column![recenter.width(Length::Fill), calibrate.width(Length::Fill),]
+                .spacing(8)
+                .into()
+        }
         ControlBandLayout::Compact | ControlBandLayout::Wide => row![
-            recenter.width(Length::Fixed(96.0)),
-            save.width(Length::Fixed(72.0)),
-            calibrate.width(Length::Fixed(104.0)),
+            recenter.width(Length::Fixed(104.0)),
+            calibrate.width(Length::Fixed(112.0)),
         ]
         .spacing(8)
         .into(),
