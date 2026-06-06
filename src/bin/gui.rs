@@ -134,6 +134,7 @@ pub(crate) struct App {
     mode: OperatingMode,
     imu: ImuConfig,
     bindings: PoseBindings,
+    pose_hold_ms: u64,
     safety_double_tap_disable: bool,
     /// When true, cursor only moves while an EngagePointer-bound pose is held.
     engagement_required: bool,
@@ -370,13 +371,15 @@ impl CalibrationStage {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        let default_gestures = GestureConfig::default();
         let app = Self {
             socket_path: ipc::default_socket_path(),
             mode: OperatingMode::Disabled,
             imu: ImuConfig::default(),
-            bindings: PoseBindings::default(),
-            safety_double_tap_disable: false,
-            engagement_required: true,
+            bindings: default_gestures.bindings,
+            pose_hold_ms: default_gestures.pose_hold_ms,
+            safety_double_tap_disable: default_gestures.safety_double_tap_disable,
+            engagement_required: default_gestures.engagement_required,
             show_advanced: false,
             last_pose_hex: None,
             status: "disconnected".into(),
@@ -455,6 +458,7 @@ impl App {
                     }
                     Telemetry::ConfigSnapshot(snapshot) => {
                         self.imu = snapshot.imu;
+                        self.pose_hold_ms = snapshot.gestures.pose_hold_ms;
                         self.bindings = snapshot.gestures.bindings;
                         self.safety_double_tap_disable =
                             snapshot.gestures.safety_double_tap_disable;
@@ -687,9 +691,11 @@ impl App {
             Message::ResetDefaults => {
                 self.clear_mapping_recommendation();
                 self.imu = ImuConfig::default();
-                self.bindings = PoseBindings::default();
-                self.safety_double_tap_disable = false;
-                self.engagement_required = true;
+                let default_gestures = GestureConfig::default();
+                self.bindings = default_gestures.bindings;
+                self.pose_hold_ms = default_gestures.pose_hold_ms;
+                self.safety_double_tap_disable = default_gestures.safety_double_tap_disable;
+                self.engagement_required = default_gestures.engagement_required;
                 Task::batch([self.push_imu_config(), self.push_gesture_config()])
             }
 
@@ -815,6 +821,16 @@ impl App {
         self.send(Command::SetImuConfig(self.imu.clone()))
     }
 
+    fn gesture_config(&self) -> GestureConfig {
+        GestureConfig {
+            pose_hold_ms: self.pose_hold_ms,
+            require_unlock: false,
+            safety_double_tap_disable: self.safety_double_tap_disable,
+            engagement_required: self.engagement_required,
+            bindings: self.bindings.clone(),
+        }
+    }
+
     fn clear_mapping_recommendation(&mut self) {
         if let Some(CalibrationStage::MappingLab { lab }) = self.calibration.as_mut() {
             lab.recommendation = None;
@@ -822,14 +838,7 @@ impl App {
     }
 
     fn push_gesture_config(&mut self) -> Task<Message> {
-        let g = GestureConfig {
-            pose_hold_ms: 80,
-            require_unlock: false,
-            safety_double_tap_disable: self.safety_double_tap_disable,
-            engagement_required: self.engagement_required,
-            bindings: self.bindings.clone(),
-        };
-        self.send(Command::SetGestureConfig(g))
+        self.send(Command::SetGestureConfig(self.gesture_config()))
     }
 
     fn send(&self, cmd: Command) -> Task<Message> {
@@ -2028,6 +2037,29 @@ mod tests {
         assert_eq!(stored.frame, 17);
         assert!(stored.presence);
         assert_eq!(stored.signal_pixels, 1234);
+    }
+
+    #[test]
+    fn pose_hold_ms_hydrates_from_config_snapshot() {
+        let (mut app, _) = App::new();
+        let mut gestures = GestureConfig::default();
+        gestures.pose_hold_ms = 123;
+        gestures.safety_double_tap_disable = true;
+        gestures.engagement_required = false;
+        gestures.bindings.fist = PoseAction::RightClick;
+
+        let _ = app.update(Message::Telemetry(Telemetry::ConfigSnapshot(
+            ipc::ConfigSnapshotTelemetry {
+                imu: ImuConfig::default(),
+                gestures,
+            },
+        )));
+
+        let hydrated = app.gesture_config();
+        assert_eq!(hydrated.pose_hold_ms, 123);
+        assert!(hydrated.safety_double_tap_disable);
+        assert!(!hydrated.engagement_required);
+        assert!(matches!(hydrated.bindings.fist, PoseAction::RightClick));
     }
 
     #[test]
