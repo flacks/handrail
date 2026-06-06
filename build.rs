@@ -25,9 +25,7 @@ fn main() {
         println!("cargo:rerun-if-changed=qml/Handrail/components/MetricCard.qml");
         println!("cargo:rerun-if-changed=src/gui/qobjects.rs");
 
-        if std::env::var("PROFILE").as_deref() == Ok("release") {
-            link_cxx_qt_initializer_objects();
-        }
+        link_cxx_qt_initializer_objects();
     }
 }
 
@@ -64,7 +62,7 @@ fn link_public_initializer_objects(out_dir: &Path) {
                 || file_name.ends_with("-qmlcache_loader.o")
                 || file_name.ends_with(".qml.o")
             {
-                println!("cargo:rustc-link-arg={}", path.display());
+                println!("cargo:rustc-link-arg-bin=handrail-gui={}", path.display());
             }
         }
     }
