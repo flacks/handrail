@@ -284,6 +284,38 @@
             fmt = craneLib.cargoFmt {
               inherit src;
             };
+
+            nixosModule =
+              let
+                evaluated = inputs.nixpkgs.lib.nixosSystem {
+                  system = pkgs.system;
+                  specialArgs = {
+                    inputs = inputs // {
+                      handrail = self;
+                    };
+                  };
+                  modules = [
+                    self.nixosModules.handrail
+                    {
+                      module.handrail = {
+                        enable = true;
+                        user = "jean";
+                      };
+                      users.users.jean = {
+                        home = "/home/jean";
+                        isNormalUser = true;
+                      };
+                    }
+                  ];
+                };
+                serviceConfig = evaluated.config.systemd.user.services.handrail.serviceConfig;
+                readWritePaths = serviceConfig.ReadWritePaths or [ ];
+              in
+              assert lib.elem "%t" readWritePaths;
+              assert lib.elem "%h/.config" readWritePaths;
+              pkgs.runCommand "handrail-nixos-module-check" { } ''
+                touch $out
+              '';
           };
         };
 

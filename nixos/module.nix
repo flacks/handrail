@@ -141,7 +141,13 @@ in
         ProtectHome = "read-only";
         PrivateTmp = true;
         PrivateNetwork = false; # needs Bluetooth
-        ReadWritePaths = [ "%t" ];
+        # The daemon persists GUI/TUI settings to $XDG_CONFIG_HOME/handrail.
+        # Allow ~/.config so the first save can create the handrail subdir
+        # while keeping the rest of home read-only.
+        ReadWritePaths = [
+          "%t"
+          "%h/.config"
+        ];
         RuntimeDirectory = "handrail";
       };
     };
