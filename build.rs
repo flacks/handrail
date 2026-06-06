@@ -1,4 +1,4 @@
-use cxx_qt_build::{CxxQtBuilder, QmlModule};
+use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -13,7 +13,7 @@ fn main() {
         CxxQtBuilder::new_qml_module(
             QmlModule::new("com.handrail.app")
                 .qml_file("qml/Handrail/Main.qml")
-                .qml_file("qml/Handrail/Theme.qml")
+                .qml_file(QmlFile::from("qml/Handrail/Theme.qml").singleton(true))
                 .qml_file("qml/Handrail/components/MetricCard.qml"),
         )
         .qt_module("Network")

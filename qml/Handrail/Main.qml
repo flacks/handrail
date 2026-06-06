@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQml
 import com.handrail.app
 import "components"
 
@@ -15,11 +16,11 @@ ApplicationWindow {
     title: "Handrail Lab"
     color: Theme.canvas
 
-    HandrailAppModel {
+    QtObject {
         id: appModel
-        connection_status: "booting"
-        active_mode: "disabled"
-        connected: false
+        property string connection_status: "booting"
+        property string active_mode: "disabled"
+        property bool connected: false
     }
 
     ScrollView {
