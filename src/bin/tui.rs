@@ -107,6 +107,8 @@ struct TuiState {
     /// Live config mirror — what we'll send back to the daemon when edited.
     imu: ImuConfig,
     bindings: PoseBindings,
+    pose_hold_ms: u64,
+    require_unlock: bool,
     safety_double_tap_disable: bool,
     /// Mirror of `GestureConfig.engagement_required`. When true, cursor
     /// motion is suppressed unless an EngagePointer-bound pose is held.
@@ -135,6 +137,8 @@ impl TuiState {
             quit: false,
             imu: ImuConfig::default(),
             bindings: PoseBindings::default(),
+            pose_hold_ms: GestureConfig::default().pose_hold_ms,
+            require_unlock: GestureConfig::default().require_unlock,
             safety_double_tap_disable: false,
             engagement_required: true,
             editing: false,
@@ -147,6 +151,15 @@ impl TuiState {
 
     fn flash(&mut self, msg: impl Into<String>) {
         self.flash = Some((msg.into(), std::time::Instant::now()));
+    }
+
+    fn apply_config_snapshot(&mut self, snapshot: ipc::ConfigSnapshotTelemetry) {
+        self.imu = snapshot.imu;
+        self.pose_hold_ms = snapshot.gestures.pose_hold_ms;
+        self.require_unlock = snapshot.gestures.require_unlock;
+        self.safety_double_tap_disable = snapshot.gestures.safety_double_tap_disable;
+        self.engagement_required = snapshot.gestures.engagement_required;
+        self.bindings = snapshot.gestures.bindings;
     }
 }
 
@@ -198,7 +211,7 @@ async fn run_loop(
                     state.battery = Some(level);
                 }
                 Telemetry::DaemonStatus(_) => {}
-                Telemetry::ConfigSnapshot(_) => {}
+                Telemetry::ConfigSnapshot(snapshot) => state.apply_config_snapshot(snapshot),
                 Telemetry::Interaction(_) => {}
                 Telemetry::RawTelemetry(_) => {}
             },
@@ -283,9 +296,12 @@ async fn handle_key(
         // Reset config to defaults (capital R; lowercase r is recenter).
         (KeyCode::Char('R'), _) => {
             state.imu = ImuConfig::default();
-            state.bindings = PoseBindings::default();
-            state.safety_double_tap_disable = false;
-            state.engagement_required = true;
+            let gestures = GestureConfig::default();
+            state.bindings = gestures.bindings;
+            state.pose_hold_ms = gestures.pose_hold_ms;
+            state.require_unlock = gestures.require_unlock;
+            state.safety_double_tap_disable = gestures.safety_double_tap_disable;
+            state.engagement_required = gestures.engagement_required;
             push_imu(state, cmd_tx).await;
             push_gesture(state, cmd_tx).await;
             state.flash("reset to defaults");
@@ -382,8 +398,8 @@ async fn push_imu(state: &TuiState, cmd_tx: &mpsc::Sender<Command>) {
 
 async fn push_gesture(state: &TuiState, cmd_tx: &mpsc::Sender<Command>) {
     let g = GestureConfig {
-        pose_hold_ms: 80,
-        require_unlock: false,
+        pose_hold_ms: state.pose_hold_ms,
+        require_unlock: state.require_unlock,
         safety_double_tap_disable: state.safety_double_tap_disable,
         engagement_required: state.engagement_required,
         bindings: state.bindings.clone(),
@@ -450,6 +466,58 @@ mod tests {
 
         handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
         assert!(matches!(state.imu.pointing_mode, PointingMode::CanvasGyro));
+    }
+
+    #[tokio::test]
+    async fn config_snapshot_hydrates_tui_imu_before_mode_cycle() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let mut state = TuiState::new(PathBuf::from("/tmp/handrail-test.sock"));
+        let mut imu = ImuConfig::default();
+        imu.pointing_mode = PointingMode::ManualGyro;
+        imu.sensitivity = 0.37;
+        imu.gyro_gain_x = 1.23;
+
+        state.apply_config_snapshot(ipc::ConfigSnapshotTelemetry {
+            imu,
+            gestures: GestureConfig::default(),
+        });
+
+        handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
+
+        let Command::SetImuConfig(sent) = cmd_rx.recv().await.unwrap() else {
+            panic!("expected SetImuConfig");
+        };
+        assert_eq!(sent.pointing_mode, PointingMode::CanvasGyro);
+        assert_eq!(sent.sensitivity, 0.37);
+        assert_eq!(sent.gyro_gain_x, 1.23);
+    }
+
+    #[tokio::test]
+    async fn config_snapshot_hydrates_tui_gesture_before_pose_update() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let mut state = TuiState::new(PathBuf::from("/tmp/handrail-test.sock"));
+        let mut gestures = GestureConfig::default();
+        gestures.pose_hold_ms = 240;
+        gestures.require_unlock = true;
+        gestures.safety_double_tap_disable = true;
+        gestures.engagement_required = false;
+        gestures.bindings.fist = PoseAction::RightClick;
+
+        state.apply_config_snapshot(ipc::ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures,
+        });
+
+        handle_key(&mut state, KeyCode::Char('e'), KeyModifiers::NONE, &cmd_tx).await;
+
+        let Command::SetGestureConfig(sent) = cmd_rx.recv().await.unwrap() else {
+            panic!("expected SetGestureConfig");
+        };
+        assert_eq!(sent.pose_hold_ms, 240);
+        assert!(sent.require_unlock);
+        assert!(sent.safety_double_tap_disable);
+        assert!(sent.engagement_required);
+        assert_eq!(sent.bindings.fist, PoseAction::RightClick);
     }
 }
 
