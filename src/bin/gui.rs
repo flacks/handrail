@@ -1172,6 +1172,60 @@ fn quality_label(quality: MappingQuality) -> &'static str {
     }
 }
 
+fn title_axis(axis: GyroAxis) -> &'static str {
+    match axis {
+        GyroAxis::X => "X",
+        GyroAxis::Y => "Y",
+        GyroAxis::Z => "Z",
+    }
+}
+
+fn mapping_baseline_text(cfg: &ImuConfig) -> String {
+    let gain_text = if (cfg.gyro_gain_x - 1.0).abs() < 1e-5 && (cfg.gyro_gain_y - 1.0).abs() < 1e-5
+    {
+        "Neutral Gain".to_string()
+    } else {
+        format!(
+            "Gain X {:.2}, Gain Y {:.2}",
+            cfg.gyro_gain_x, cfg.gyro_gain_y
+        )
+    };
+    let skew_text = if cfg.gyro_skew_x_from_y.abs() < 1e-5 && cfg.gyro_skew_y_from_x.abs() < 1e-5 {
+        "No Skew".to_string()
+    } else {
+        format!(
+            "Skew X From Y {:+.2}, Skew Y From X {:+.2}",
+            cfg.gyro_skew_x_from_y, cfg.gyro_skew_y_from_x
+        )
+    };
+
+    format!(
+        "Current Baseline: Cursor X Uses Gyro {}, Cursor Y Uses Gyro {}; {}; {}",
+        title_axis(cfg.gyro_x_axis),
+        title_axis(cfg.gyro_y_axis),
+        gain_text,
+        skew_text,
+    )
+}
+
+fn recommendation_review_text(
+    recommendation: Option<&MappingRecommendation>,
+    base: &ImuConfig,
+) -> String {
+    let Some(recommendation) = recommendation else {
+        return "Complete Every Prompt To Compare Against The Current Baseline".into();
+    };
+    if recommendation.config.gyro_x_axis == base.gyro_x_axis
+        && recommendation.config.gyro_y_axis == base.gyro_y_axis
+        && recommendation.config.gyro_skew_x_from_y.abs() <= 0.20
+        && recommendation.config.gyro_skew_y_from_x.abs() <= 0.20
+    {
+        "Captured Motion Agrees With The Current Baseline".into()
+    } else {
+        "Captured Motion Suggests A Different Mapping; Review Before Applying".into()
+    }
+}
+
 fn metric_text<'a>(label: &'a str, value: String) -> Element<'a, Message> {
     container(column![text(label).size(11), text(value).size(13)].spacing(2))
         .padding(8)
@@ -1460,6 +1514,8 @@ fn calibration_view<'a>(
             let recommendation_text = recommendation.map(|r| r.explanation.as_str()).unwrap_or(
                 "Complete every directed prompt, then review the suggested orientation mapping.",
             );
+            let baseline_text = mapping_baseline_text(imu_cfg);
+            let review_text = recommendation_review_text(recommendation, imu_cfg);
             let can_apply = matches!(recommendation, Some(r) if r.quality == MappingQuality::Good);
             let next_button = if lab.has_sample_for_current_prompt() {
                 button(text("Next prompt")).on_press(Message::AdvanceMappingPrompt)
@@ -1467,15 +1523,15 @@ fn calibration_view<'a>(
                 button(text("Next prompt"))
             };
             let apply_button = if can_apply {
-                button(text("Apply recommended mapping"))
+                button(text("Apply Recommended Mapping"))
                     .on_press(Message::ApplyMappingRecommendation)
             } else {
-                button(text("Apply recommended mapping"))
+                button(text("Apply Recommended Mapping"))
             };
-            let continue_button = if lab.can_finish() {
-                button(text("continue ->")).on_press(Message::AdvanceCalibration)
+            let keep_current_button = if lab.can_finish() {
+                button(text("Keep Current Mapping")).on_press(Message::AdvanceCalibration)
             } else {
-                button(text("continue ->"))
+                button(text("Keep Current Mapping"))
             };
             let signal_strength = if prompt_samples == 0 {
                 "waiting for movement".into()
@@ -1576,7 +1632,7 @@ fn calibration_view<'a>(
                 next_button,
             ]
             .spacing(8);
-            let review_action_row = row![apply_button, continue_button,].spacing(8);
+            let review_action_row = row![keep_current_button, apply_button].spacing(8);
 
             column![
                 text(prompt_title(prompt)).size(20),
@@ -1591,6 +1647,8 @@ fn calibration_view<'a>(
                     recommendation_quality,
                 ))
                 .size(14),
+                text(baseline_text).size(13),
+                text(review_text).size(13),
                 text(format!("recommendation: {recommendation_text}")).size(13),
                 row![
                     metric_text("signal strength", signal_strength),
@@ -1822,11 +1880,12 @@ mod tests {
     fn mapping_lab_view_contains_directed_prompt_copy() {
         let source = include_str!("gui.rs");
         let move_cursor_right = ["move cursor", "right"].join(" ");
-        let apply_recommended_mapping = ["Apply recommended", "mapping"].join(" ");
+        let apply_recommended_mapping = ["Apply Recommended", "Mapping"].join(" ");
         let retake_movement = ["Retake", "movement"].join(" ");
         let signal_strength = ["signal", "strength"].join(" ");
         let cross_axis_leakage = ["cross-axis", "leakage"].join(" ");
         let cursor_x_uses_gyro = ["cursor X uses", "gyro"].join(" ");
+        let keep_current_mapping = ["Keep Current", "Mapping"].join(" ");
 
         assert!(source.contains(&move_cursor_right));
         assert!(source.contains(&apply_recommended_mapping));
@@ -1834,6 +1893,17 @@ mod tests {
         assert!(source.contains(&signal_strength));
         assert!(source.contains(&cross_axis_leakage));
         assert!(source.contains(&cursor_x_uses_gyro));
+        assert!(source.contains(&keep_current_mapping));
+    }
+
+    #[test]
+    fn mapping_lab_copy_explains_default_gyro_yz_baseline() {
+        let baseline = mapping_baseline_text(&ImuConfig::default());
+
+        assert!(baseline.contains("Cursor X Uses Gyro Y"));
+        assert!(baseline.contains("Cursor Y Uses Gyro Z"));
+        assert!(baseline.contains("Neutral Gain"));
+        assert!(baseline.contains("No Skew"));
     }
 
     #[test]
@@ -2042,6 +2112,30 @@ mod tests {
             app.calibration,
             Some(CalibrationStage::MappingLab { .. })
         ));
+    }
+
+    #[test]
+    fn complete_mapping_lab_can_continue_without_applying_recommendation() {
+        let (mut app, _) = App::new();
+        let original_imu = app.imu.clone();
+        let mut recommendation = test_recommendation();
+        recommendation.config.gyro_x_axis = GyroAxis::X;
+        recommendation.config.gyro_y_axis = GyroAxis::Y;
+        app.calibration = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: MAPPING_PROMPTS.len() - 1,
+                samples: complete_mapping_samples(),
+                recommendation: Some(recommendation),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
+            },
+        });
+
+        let _ = app.update(Message::AdvanceCalibration);
+
+        assert!(matches!(app.calibration, Some(CalibrationStage::Done)));
+        assert_eq!(app.imu.gyro_x_axis, original_imu.gyro_x_axis);
+        assert_eq!(app.imu.gyro_y_axis, original_imu.gyro_y_axis);
     }
 
     #[test]
