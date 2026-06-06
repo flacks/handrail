@@ -1215,10 +1215,21 @@ fn recommendation_review_text(
     let Some(recommendation) = recommendation else {
         return "Complete Every Prompt To Compare Against The Current Baseline".into();
     };
+    let same_float = |left: f32, right: f32| (left - right).abs() <= 1e-5;
     if recommendation.config.gyro_x_axis == base.gyro_x_axis
         && recommendation.config.gyro_y_axis == base.gyro_y_axis
-        && recommendation.config.gyro_skew_x_from_y.abs() <= 0.20
-        && recommendation.config.gyro_skew_y_from_x.abs() <= 0.20
+        && recommendation.config.gyro_invert_x == base.gyro_invert_x
+        && recommendation.config.gyro_invert_y == base.gyro_invert_y
+        && same_float(recommendation.config.gyro_gain_x, base.gyro_gain_x)
+        && same_float(recommendation.config.gyro_gain_y, base.gyro_gain_y)
+        && same_float(
+            recommendation.config.gyro_skew_x_from_y,
+            base.gyro_skew_x_from_y,
+        )
+        && same_float(
+            recommendation.config.gyro_skew_y_from_x,
+            base.gyro_skew_y_from_x,
+        )
     {
         "Captured Motion Agrees With The Current Baseline".into()
     } else {
@@ -1904,6 +1915,35 @@ mod tests {
         assert!(baseline.contains("Cursor Y Uses Gyro Z"));
         assert!(baseline.contains("Neutral Gain"));
         assert!(baseline.contains("No Skew"));
+    }
+
+    #[test]
+    fn recommendation_review_detects_invert_difference_from_baseline() {
+        let base = ImuConfig::default();
+        let mut recommendation = test_recommendation();
+        recommendation.config.gyro_invert_x = !base.gyro_invert_x;
+
+        let review = recommendation_review_text(Some(&recommendation), &base);
+
+        assert_eq!(
+            review,
+            "Captured Motion Suggests A Different Mapping; Review Before Applying"
+        );
+    }
+
+    #[test]
+    fn recommendation_review_detects_gain_or_skew_difference_from_baseline() {
+        let mut base = ImuConfig::default();
+        base.gyro_gain_x = 1.25;
+        base.gyro_skew_y_from_x = 0.15;
+        let recommendation = test_recommendation();
+
+        let review = recommendation_review_text(Some(&recommendation), &base);
+
+        assert_eq!(
+            review,
+            "Captured Motion Suggests A Different Mapping; Review Before Applying"
+        );
     }
 
     #[test]
