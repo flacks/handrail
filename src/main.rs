@@ -54,7 +54,9 @@ use clap::Parser;
 use config::OperatingMode;
 use gestures::{Action, ButtonState, GestureProcessor};
 use imu::{ArmOrientation, ImuProcessor};
-use ipc::{Command, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry};
+use ipc::{
+    Command, ConfigSnapshotTelemetry, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry,
+};
 use output::{PointerOutput, PointerOutputDevice};
 use spatial::{
     DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
@@ -1041,7 +1043,14 @@ async fn handle_control(
             }
             let daemon_status = daemon_status_from_state(&snap);
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
-            if let Some(raw) = snap.last_raw_telemetry.clone() {
+            let last_raw_telemetry = snap.last_raw_telemetry.clone();
+            drop(snap);
+            let cfg = live_config.lock().await.clone();
+            let _ = telemetry_tx.send(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+                imu: cfg.imu,
+                gestures: cfg.gestures,
+            }));
+            if let Some(raw) = last_raw_telemetry {
                 let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw));
             }
         }

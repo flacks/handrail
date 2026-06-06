@@ -103,6 +103,11 @@ struct RawTelemetryUpdate {
   bboxPresent @24 :Bool;
 }
 
+struct ConfigSnapshotUpdate {
+  imu      @0 :ImuConfig;
+  gestures @1 :GestureConfig;
+}
+
 struct Telemetry {
   union {
     imu          @0 :ImuFrame;
@@ -113,6 +118,7 @@ struct Telemetry {
     daemonStatus @5 :DaemonStatusUpdate;
     interaction  @6 :InteractionUpdate;
     rawTelemetry @7 :RawTelemetryUpdate;
+    configSnapshot @8 :ConfigSnapshotUpdate;
   }
 }
 

@@ -54,6 +54,7 @@ pub enum Telemetry {
     DaemonStatus(DaemonStatus),
     Interaction(InteractionEvent),
     RawTelemetry(RawTelemetry),
+    ConfigSnapshot(ConfigSnapshotTelemetry),
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +87,12 @@ pub struct StatusTelemetry {
     pub connected: bool,
     pub address: Option<String>,
     pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigSnapshotTelemetry {
+    pub imu: ImuConfig,
+    pub gestures: GestureConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +249,11 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_threshold(preview.threshold);
                     }
                 }
+            }
+            Telemetry::ConfigSnapshot(snapshot) => {
+                let mut b = root.reborrow().init_config_snapshot();
+                fill_imu_config(b.reborrow().init_imu(), &snapshot.imu);
+                fill_gesture_config(b.reborrow().init_gestures(), &snapshot.gestures);
             }
         }
     }
@@ -506,6 +518,13 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
                     label: b.get_label()?.to_string()?,
                 })
             }
+        }
+        Which::ConfigSnapshot(b) => {
+            let b = b?;
+            Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+                imu: read_imu_config(b.get_imu()?)?,
+                gestures: read_gesture_config(b.get_gestures()?)?,
+            })
         }
     })
 }
@@ -787,6 +806,57 @@ mod tests {
                 assert_eq!(i.arm_sign_y, 1.0);
             }
             other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn config_snapshot_telemetry_round_trips_runtime_config() {
+        let mut imu = ImuConfig::default();
+        imu.gyro_x_axis = GyroAxis::Z;
+        imu.gyro_y_axis = GyroAxis::X;
+        imu.gyro_invert_x = true;
+        imu.gyro_gain_x = 1.4;
+        imu.gyro_skew_y_from_x = -0.25;
+
+        let mut gestures = GestureConfig::default();
+        gestures.engagement_required = false;
+        gestures.bindings.fist = PoseAction::RightClick;
+        gestures.bindings.custom.push(CustomPoseBinding {
+            raw_hex: 0x1024,
+            name: "Thumb Pinch".into(),
+            action: PoseAction::Recenter,
+        });
+
+        let original = Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: imu.clone(),
+            gestures: gestures.clone(),
+        });
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .expect("write should succeed");
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        match read_telemetry(&mut read_cursor)
+            .await
+            .expect("read should succeed")
+        {
+            Telemetry::ConfigSnapshot(snapshot) => {
+                assert_eq!(snapshot.imu.gyro_x_axis, GyroAxis::Z);
+                assert_eq!(snapshot.imu.gyro_y_axis, GyroAxis::X);
+                assert!(snapshot.imu.gyro_invert_x);
+                assert!((snapshot.imu.gyro_gain_x - 1.4).abs() < 1e-5);
+                assert!((snapshot.imu.gyro_skew_y_from_x + 0.25).abs() < 1e-5);
+                assert!(!snapshot.gestures.engagement_required);
+                assert!(matches!(
+                    snapshot.gestures.bindings.fist,
+                    PoseAction::RightClick
+                ));
+                assert_eq!(snapshot.gestures.bindings.custom[0].raw_hex, 0x1024);
+            }
+            other => panic!("expected config snapshot telemetry, got {other:?}"),
         }
     }
 

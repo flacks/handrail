@@ -453,6 +453,13 @@ impl App {
                     Telemetry::DaemonStatus(status) => {
                         self.devices = status.devices;
                     }
+                    Telemetry::ConfigSnapshot(snapshot) => {
+                        self.imu = snapshot.imu;
+                        self.bindings = snapshot.gestures.bindings;
+                        self.safety_double_tap_disable =
+                            snapshot.gestures.safety_double_tap_disable;
+                        self.engagement_required = snapshot.gestures.engagement_required;
+                    }
                     Telemetry::Interaction(event) => {
                         self.last_interaction = format!(
                             "{} from {} ({:.0}%): {} dx={} dy={}",

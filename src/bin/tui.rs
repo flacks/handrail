@@ -198,6 +198,7 @@ async fn run_loop(
                     state.battery = Some(level);
                 }
                 Telemetry::DaemonStatus(_) => {}
+                Telemetry::ConfigSnapshot(_) => {}
                 Telemetry::Interaction(_) => {}
                 Telemetry::RawTelemetry(_) => {}
             },
