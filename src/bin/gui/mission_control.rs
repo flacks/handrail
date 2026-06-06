@@ -768,14 +768,25 @@ mod tests {
     }
 
     #[test]
-    fn control_band_is_outside_scroll_region() {
+    fn scroll_content_includes_controls_deck_and_scenarios() {
         let source = include_str!("mission_control.rs");
-        let obsolete_scroll_shell =
-            ["scrollable(container(shell)", ".width(Length::Fill))"].concat();
+        let scroll_content = source
+            .split_once("let scroll_content")
+            .map(|(_, after)| after)
+            .expect("instrument_deck should define scroll_content");
+        let control_band = scroll_content
+            .find("control_band(app, control_layout)")
+            .expect("scroll content should include controls");
+        let deck = scroll_content
+            .find("deck")
+            .expect("scroll content should include the instrument deck");
+        let scenario_strip = scroll_content
+            .find("scenario_strip(app)")
+            .expect("scroll content should include scenarios");
 
         assert!(
-            !source.contains(&obsolete_scroll_shell),
-            "instrument deck controls must not be wrapped by the scrollable content shell"
+            control_band < deck && deck < scenario_strip,
+            "scroll content must include controls, deck, and scenarios in one vertical shell"
         );
     }
 }
