@@ -237,9 +237,7 @@ impl ImuProcessor {
         if self.settle_counter > 0 {
             self.settle_counter -= 1;
             self.track_bias_aggressive(gyroscope);
-            self.last_dx_pixels = 0;
-            self.last_dy_pixels = 0;
-            return (0, 0);
+            return self.zero_output();
         }
 
         // Spike rejection on the *raw* magnitude — bias correction can't
@@ -247,9 +245,7 @@ impl ImuProcessor {
         let raw_mag = (gyroscope[0].powi(2) + gyroscope[1].powi(2) + gyroscope[2].powi(2)).sqrt();
         if raw_mag > SPIKE_THRESHOLD {
             tracing::debug!("Spike rejected: |gyro|={raw_mag:.0} deg/s");
-            self.last_dx_pixels = 0;
-            self.last_dy_pixels = 0;
-            return (0, 0);
+            return self.zero_output();
         }
 
         let mag = (corrected[0].powi(2) + corrected[1].powi(2) + corrected[2].powi(2)).sqrt();
@@ -290,9 +286,7 @@ impl ImuProcessor {
                 self.last_yaw = Some(yaw);
                 self.last_pitch = Some(pitch);
             }
-            self.last_dx_pixels = 0;
-            self.last_dy_pixels = 0;
-            return (0, 0);
+            return self.zero_output();
         } else {
             self.rest_counter = 0;
         }
@@ -382,10 +376,15 @@ impl ImuProcessor {
     }
 
     fn canvas_gyro_axes(&mut self, corrected: [f32; 3]) -> (f32, f32) {
+        let roll_rad = if self.diagnostics.roll_calibrated {
+            self.diagnostics.roll_rad
+        } else {
+            0.0
+        };
         let (mut x, mut y) = compensate_canvas_axes(
             corrected[crate::config::GyroAxis::Y.index()],
             corrected[crate::config::GyroAxis::Z.index()],
-            self.diagnostics.roll_rad,
+            roll_rad,
         );
         if self.cfg.gyro_invert_x {
             x = -x;
@@ -394,6 +393,14 @@ impl ImuProcessor {
             y = -y;
         }
         (x, y)
+    }
+
+    fn zero_output(&mut self) -> (i32, i32) {
+        self.last_dx_pixels = 0;
+        self.last_dy_pixels = 0;
+        self.diagnostics.pre_filter_x = 0.0;
+        self.diagnostics.pre_filter_y = 0.0;
+        (0, 0)
     }
 
     /// Reset on connect/sync. Restarts settling, clears smoothing state, and
@@ -666,6 +673,56 @@ mod tests {
 
         assert!(!p.diagnostics().roll_calibrated);
         assert!(!p.config().roll_calibration_valid);
+    }
+
+    #[test]
+    fn canvas_gyro_recenter_uses_neutral_roll_until_recaptured() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.deadzone_deg_s = 0.0;
+        cfg.curve_exponent = 1.0;
+        cfg.sensitivity = 1.0;
+        cfg.one_euro_min_cutoff = 30.0;
+        cfg.one_euro_beta = 0.0;
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = std::f32::consts::FRAC_PI_2;
+
+        let mut recentered = ImuProcessor::new(cfg.clone());
+        recentered.settle_counter = 0;
+        recentered.recenter();
+        let recentered_delta =
+            recentered.process(identity_quat(), [0.0, 12.0, 40.0], [0.0, 2.0, 0.0]);
+
+        cfg.roll_calibration_valid = true;
+        cfg.roll_calibration_rad = 0.0;
+        let mut neutral = ImuProcessor::new(cfg);
+        neutral.settle_counter = 0;
+        let neutral_delta = neutral.process(identity_quat(), [0.0, 12.0, 40.0], [0.0, 2.0, 0.0]);
+
+        assert_eq!(recentered_delta, neutral_delta);
+    }
+
+    #[test]
+    fn pre_filter_diagnostics_clear_on_zero_output() {
+        let mut cfg = test_cfg();
+        cfg.pointing_mode = PointingMode::CanvasGyro;
+        cfg.deadzone_deg_s = 0.0;
+        cfg.curve_exponent = 1.0;
+        cfg.sensitivity = 1.0;
+        cfg.one_euro_min_cutoff = 30.0;
+        cfg.one_euro_beta = 0.0;
+        let mut p = ImuProcessor::new(cfg);
+        p.settle_counter = 0;
+
+        p.process(identity_quat(), [0.0, 50.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_ne!(p.diagnostics().pre_filter_x, 0.0);
+
+        let (dx, dy) = p.process(identity_quat(), [0.0, 1000.0, 0.0], [0.0, 0.0, 1.0]);
+
+        let diag = p.diagnostics();
+        assert_eq!((dx, dy), (0, 0));
+        assert_eq!(diag.pre_filter_x, 0.0);
+        assert_eq!(diag.pre_filter_y, 0.0);
     }
 
     #[test]
