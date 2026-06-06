@@ -850,10 +850,10 @@ impl App {
             }
             Message::CyclePointingMode => {
                 self.imu.pointing_mode = match self.imu.pointing_mode {
-                    PointingMode::AirPointer => PointingMode::CanvasGyro,
-                    PointingMode::CanvasGyro
-                    | PointingMode::CanvasGyroAutoLevel
-                    | PointingMode::ManualGyro => PointingMode::AirPointer,
+                    PointingMode::CanvasGyro => PointingMode::CanvasGyroAutoLevel,
+                    PointingMode::CanvasGyroAutoLevel => PointingMode::AirPointer,
+                    PointingMode::AirPointer => PointingMode::ManualGyro,
+                    PointingMode::ManualGyro => PointingMode::CanvasGyro,
                 };
                 self.push_imu_config()
             }

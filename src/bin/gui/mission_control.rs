@@ -1,10 +1,10 @@
 use super::{App, LeapPreviewImages, Message};
-use handrail::config::{OperatingMode, PoseAction};
+use handrail::config::{OperatingMode, PointingMode, PoseAction};
 use handrail::spatial::{DeviceKind, DeviceState, LeapPrimitiveTelemetry};
 use iced::widget::image::FilterMethod;
 use iced::widget::{
-    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, text,
-    text_input,
+    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, slider,
+    text, text_input,
 };
 use iced::{Color, ContentFit, Element, Length, Size};
 
@@ -60,6 +60,7 @@ fn instrument_deck(app: &App, size: Size) -> Element<'_, Message> {
     let scroll_content = column![
         control_band(app, control_layout),
         deck,
+        pointer_feel_card(app),
         gesture_settings_card(app),
         scenario_strip(app),
     ]
@@ -540,6 +541,131 @@ fn built_in_binding_row(
     .into()
 }
 
+fn pointing_mode_options() -> Vec<PointingMode> {
+    vec![
+        PointingMode::CanvasGyro,
+        PointingMode::CanvasGyroAutoLevel,
+        PointingMode::AirPointer,
+        PointingMode::ManualGyro,
+    ]
+}
+
+fn tuning_slider<'a>(
+    label: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    on_change: fn(f32) -> Message,
+    display: String,
+) -> Element<'a, Message> {
+    column![
+        row![
+            text(label).width(Length::Fill),
+            text(display).width(Length::Fixed(96.0))
+        ]
+        .spacing(8),
+        slider(range, value, on_change),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn pointer_feel_card(app: &App) -> Element<'_, Message> {
+    let mode_pick = pick_list(
+        pointing_mode_options(),
+        Some(app.imu.pointing_mode),
+        Message::PointingMode,
+    )
+    .placeholder("Pointing Mode")
+    .width(Length::Fill);
+
+    let advanced = if app.show_advanced {
+        column![
+            tuning_slider(
+                "Deadzone",
+                app.imu.deadzone_deg_s,
+                0.0..=80.0,
+                Message::Deadzone,
+                format!("{:.1} deg/s", app.imu.deadzone_deg_s),
+            ),
+            tuning_slider(
+                "Fast-Move Responsiveness",
+                app.imu.one_euro_beta,
+                0.0..=0.40,
+                Message::OneEuroBeta,
+                format!("{:.2}", app.imu.one_euro_beta),
+            ),
+            tuning_slider(
+                "Max Step",
+                app.imu.max_delta as f32,
+                10.0..=180.0,
+                Message::MaxDelta,
+                format!("{} px", app.imu.max_delta),
+            ),
+        ]
+        .spacing(10)
+    } else {
+        column![text(
+            "Advanced pointer controls hidden. Press Ctrl+A to show diagnostics and fine tuning."
+        )
+        .size(12)]
+        .spacing(10)
+    };
+
+    container(
+        column![
+            section_label("Pointer Feel"),
+            text("Myo Cursor Controls")
+                .size(22)
+                .color(Color::from_rgb(0.88, 0.96, 0.94)),
+            row![text("Pointing Mode").width(Length::Fixed(156.0)), mode_pick]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            text(format!(
+                "Active: {}",
+                pointing_mode_label(app.imu.pointing_mode)
+            ))
+            .size(12),
+            tuning_slider(
+                "Speed",
+                app.imu.sensitivity,
+                0.02..=0.60,
+                Message::Sensitivity,
+                format!("{:.2}", app.imu.sensitivity),
+            ),
+            tuning_slider(
+                "Sharpness",
+                app.imu.curve_exponent,
+                1.0..=2.2,
+                Message::CurveExponent,
+                format!("{:.2}", app.imu.curve_exponent),
+            ),
+            tuning_slider(
+                "Smoothness",
+                app.imu.one_euro_min_cutoff,
+                0.05..=3.0,
+                Message::OneEuroMinCutoff,
+                format!("{:.2} Hz", app.imu.one_euro_min_cutoff),
+            ),
+            advanced,
+            button(text("Recenter / Capture Roll")).on_press(Message::Recenter),
+        ]
+        .spacing(10),
+    )
+    .padding(PANEL_PAD)
+    .width(Length::Fill)
+    .into()
+}
+
+fn pointing_mode_label(mode: PointingMode) -> &'static str {
+    match mode {
+        PointingMode::CanvasGyro => "Canvas Gyro",
+        PointingMode::CanvasGyroAutoLevel => "Canvas Gyro Auto-Level",
+        PointingMode::AirPointer => "Air Pointer",
+        PointingMode::ManualGyro => "Manual Gyro",
+    }
+}
+
 fn gesture_settings_card(app: &App) -> Element<'_, Message> {
     let mut custom_rows = column![].spacing(8).width(Length::Fill);
     for (index, binding) in app.bindings.custom.iter().enumerate() {
@@ -941,6 +1067,37 @@ mod tests {
     }
 
     #[test]
+    fn mission_control_renders_pointer_feel_controls() {
+        let source = include_str!("mission_control.rs");
+        let start = source
+            .find("fn pointer_feel_card")
+            .expect("pointer feel card should exist");
+        let end = source[start..]
+            .find("fn gesture_settings_card")
+            .map(|offset| start + offset)
+            .expect("gesture settings should follow pointer feel card");
+        let slice = &source[start..end];
+
+        for expected in [
+            "Pointer Feel",
+            "Pointing Mode",
+            "Canvas Gyro",
+            "Auto-Level",
+            "Air Pointer",
+            "Manual Gyro",
+            "Speed",
+            "Deadzone",
+            "Sharpness",
+            "Smoothness",
+            "Fast-Move Responsiveness",
+            "Max Step",
+            "Recenter / Capture Roll",
+        ] {
+            assert!(slice.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
     fn scroll_content_includes_controls_deck_and_scenarios() {
         let source = include_str!("mission_control.rs");
         let scroll_content = source
@@ -954,13 +1111,22 @@ mod tests {
         let deck = scroll_content
             .find("deck")
             .expect("scroll content should include the instrument deck");
+        let pointer_feel = scroll_content
+            .find("pointer_feel_card(app)")
+            .expect("scroll content should include pointer feel controls");
+        let gesture_settings = scroll_content
+            .find("gesture_settings_card(app)")
+            .expect("scroll content should include gesture settings");
         let scenario_strip = scroll_content
             .find("scenario_strip(app)")
             .expect("scroll content should include scenarios");
 
         assert!(
-            control_band < deck && deck < scenario_strip,
-            "scroll content must include controls, deck, and scenarios in one vertical shell"
+            control_band < deck
+                && deck < pointer_feel
+                && pointer_feel < gesture_settings
+                && gesture_settings < scenario_strip,
+            "scroll content must include controls, deck, pointer feel, gesture settings, and scenarios in one vertical shell"
         );
     }
 }
