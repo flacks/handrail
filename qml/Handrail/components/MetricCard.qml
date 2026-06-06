@@ -1,0 +1,57 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import com.handrail.app
+
+Frame {
+    id: root
+
+    property string label: "Metric"
+    property string value: "--"
+    property color accent: Theme.cyan
+
+    Layout.fillWidth: true
+    implicitHeight: Math.max(88, content.implicitHeight + 28)
+    padding: 14
+
+    background: Rectangle {
+        radius: Theme.radius
+        color: Theme.panel
+        border.color: root.accent
+        border.width: 1
+
+        Rectangle {
+            width: 4
+            radius: 2
+            color: root.accent
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.margins: 12
+        }
+    }
+
+    ColumnLayout {
+        id: content
+        anchors.fill: parent
+        spacing: 8
+
+        Label {
+            text: root.label.toUpperCase()
+            color: Theme.muted
+            font.pixelSize: 12
+            font.letterSpacing: 1.4
+            Layout.fillWidth: true
+        }
+
+        Label {
+            text: root.value
+            color: Theme.text
+            font.family: "monospace"
+            font.pixelSize: 24
+            font.bold: true
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+        }
+    }
+}

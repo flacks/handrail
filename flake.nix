@@ -64,31 +64,59 @@
             dbus
           ];
 
+          qtNativeBuildInputs = with pkgs; [
+            qt6.wrapQtAppsHook
+          ];
+
+          qtBuildInputs = [
+            pkgs.qt6.qtbase
+            pkgs.qt6.qtdeclarative
+          ]
+          ++ lib.optional (pkgs.qt6 ? qtquickcontrols2) pkgs.qt6.qtquickcontrols2;
+
+          qtCxxQtPrefix = pkgs.symlinkJoin {
+            name = "handrail-cxx-qt-prefix";
+            paths = qtBuildInputs;
+          };
+
+          qtCxxQtQmake = pkgs.writeShellScript "handrail-qmake" ''
+            if [ "$1" = "-query" ]; then
+              case "$2" in
+                QT_HOST_BINS|QT_INSTALL_BINS)
+                  echo ${qtCxxQtPrefix}/bin
+                  exit 0
+                  ;;
+                QT_HOST_LIBEXECS|QT_INSTALL_LIBEXECS)
+                  echo ${qtCxxQtPrefix}/libexec
+                  exit 0
+                  ;;
+                QT_HOST_PREFIX|QT_INSTALL_PREFIX)
+                  echo ${qtCxxQtPrefix}
+                  exit 0
+                  ;;
+                QT_INSTALL_LIBS)
+                  echo ${qtCxxQtPrefix}/lib
+                  exit 0
+                  ;;
+              esac
+            fi
+
+            exec ${pkgs.qt6.qtbase}/bin/qmake "$@"
+          '';
+
           libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
           bindgenExtraClangArgs = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
 
-          # Extra runtime libs required by the iced GUI (winit dlopens these
-          # at runtime — they are NOT linked at build time).
-          guiRuntimeLibs = with pkgs; [
-            wayland
-            libxkbcommon
-            libGL
-            vulkan-loader
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            fontconfig
-          ];
-
-          guiLibPath = pkgs.lib.makeLibraryPath guiRuntimeLibs;
-
-          # craneLib.cleanCargoSource keeps only Rust/Cargo files; we also
-          # need the capnp schema(s) under proto/ since build.rs invokes
-          # capnpc on them at compile time.
+          # craneLib.cleanCargoSource keeps only Rust/Cargo files; build.rs
+          # also needs Cap'n Proto schemas and Qt/QML resources.
           src = lib.cleanSourceWith {
             src = ./.;
-            filter = path: type: (lib.hasSuffix ".capnp" path) || (craneLib.filterCargoSources path type);
+            filter =
+              path: type:
+              (lib.hasSuffix ".capnp" path)
+              || (lib.hasSuffix ".qml" path)
+              || (lib.hasSuffix ".qrc" path)
+              || (craneLib.filterCargoSources path type);
             name = "source";
           };
 
@@ -100,6 +128,19 @@
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
+          cargoArtifactsGui = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              cargoExtraArgs = "--features gui";
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
+              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
+              QMAKE = qtCxxQtQmake;
+              preBuild = ''
+                export QMAKE=${qtCxxQtQmake}
+              '';
+            }
+          );
+
           handrail = craneLib.buildPackage (
             commonArgs
             // {
@@ -108,24 +149,23 @@
             }
           );
 
-          handrail-gui =
-            pkgs.runCommand "handrail-gui"
-              {
-                nativeBuildInputs = [ pkgs.makeWrapper ];
-              }
-              ''
-                mkdir -p $out/bin
-                makeWrapper ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui \
-                  --prefix LD_LIBRARY_PATH : ${guiLibPath}
-                ln -s ${handrail}/bin/handrail $out/bin/handrail
-              '';
+          handrail-gui = pkgs.runCommand "handrail-gui" { } ''
+            mkdir -p $out/bin
+            ln -s ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui
+            ln -s ${handrail}/bin/handrail $out/bin/handrail
+          '';
 
           handrail-with-gui = craneLib.buildPackage (
             commonArgs
             // {
-              inherit cargoArtifacts;
+              cargoArtifacts = cargoArtifactsGui;
               cargoExtraArgs = "--features gui";
-              buildInputs = commonArgs.buildInputs ++ guiRuntimeLibs;
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
+              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
+              QMAKE = qtCxxQtQmake;
+              preBuild = ''
+                export QMAKE=${qtCxxQtQmake}
+              '';
             }
           );
         in
@@ -220,8 +260,8 @@
 
           # ── dev shell ────────────────────────────────────────────────────
           devShells.default = pkgs.mkShell {
-            nativeBuildInputs = nativeBuildInputs ++ [ config.treefmt.build.wrapper ];
-            buildInputs = buildInputs ++ guiRuntimeLibs;
+            nativeBuildInputs = nativeBuildInputs ++ qtNativeBuildInputs ++ [ config.treefmt.build.wrapper ];
+            buildInputs = buildInputs ++ qtBuildInputs;
 
             packages = [
               rustToolchain
@@ -238,16 +278,21 @@
               # Cargo dev tools
               pkgs.cargo-watch
               pkgs.cargo-expand
+
+              # Qt/QML dev tools
+              pkgs.qt6.qttools
             ];
 
             PKG_CONFIG_PATH = "${pkgs.dbus.dev}/lib/pkgconfig";
             LIBCLANG_PATH = libclangPath;
             BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
-            LD_LIBRARY_PATH = guiLibPath;
+            QMAKE = qtCxxQtQmake;
 
             shellHook = ''
               # Install git-hooks into .git/hooks once per checkout. Idempotent.
               ${config.pre-commit.installationScript}
+
+              export QMAKE=${qtCxxQtQmake}
 
               echo ""
               echo "handrail dev shell"
