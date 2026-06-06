@@ -513,7 +513,7 @@ fn myo_output_card(app: &App) -> Element<'_, Message> {
         .last_imu
         .as_ref()
         .map(|i| if i.roll_calibrated { "yes" } else { "no" })
-        .unwrap_or("no");
+        .unwrap_or("--");
 
     container(
         column![
@@ -548,7 +548,7 @@ fn myo_output_card(app: &App) -> Element<'_, Message> {
         .spacing(9),
     )
     .padding(18)
-    .height(Length::Fixed(CARD_MIN_HEIGHT + 56.0))
+    .height(Length::Fixed(CARD_MIN_HEIGHT + 112.0))
     .width(Length::Fill)
     .into()
 }
@@ -1137,6 +1137,36 @@ mod tests {
         ] {
             assert!(slice.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn myo_output_card_uses_unknown_placeholder_for_absent_roll_capture() {
+        let source = include_str!("mission_control.rs");
+        let start = source
+            .find("fn myo_output_card")
+            .expect("myo output card should exist");
+        let end = source[start..]
+            .find("fn pose_action_options")
+            .map(|offset| start + offset)
+            .expect("pose options should follow myo card");
+        let slice = &source[start..end];
+
+        assert!(slice.contains(".unwrap_or(\"--\")"));
+    }
+
+    #[test]
+    fn myo_output_card_allows_space_for_orientation_diagnostics() {
+        let source = include_str!("mission_control.rs");
+        let start = source
+            .find("fn myo_output_card")
+            .expect("myo output card should exist");
+        let end = source[start..]
+            .find("fn pose_action_options")
+            .map(|offset| start + offset)
+            .expect("pose options should follow myo card");
+        let slice = &source[start..end];
+
+        assert!(slice.contains(".height(Length::Fixed(CARD_MIN_HEIGHT + 112.0))"));
     }
 
     #[test]
