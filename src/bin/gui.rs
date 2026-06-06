@@ -393,10 +393,10 @@ fn mode_commands(mode: OperatingMode) -> Vec<Command> {
 impl CalibrationStage {
     fn label(&self) -> &'static str {
         match self {
-            CalibrationStage::Rest { .. } => "1 / 4  ·  rest",
-            CalibrationStage::Engage { .. } => "2 / 4  ·  engagement",
-            CalibrationStage::MappingLab { .. } => "3 / 4  ·  mapping lab",
-            CalibrationStage::Done => "4 / 4  ·  done",
+            CalibrationStage::Rest { .. } => "1 / 4  ·  Rest",
+            CalibrationStage::Engage { .. } => "2 / 4  ·  Engagement",
+            CalibrationStage::MappingLab { .. } => "3 / 4  ·  Mapping Lab",
+            CalibrationStage::Done => "4 / 4  ·  Done",
         }
     }
 
@@ -1145,11 +1145,11 @@ fn calibration_wait_reason(
 
 fn prompt_title(prompt: MappingPrompt) -> &'static str {
     match prompt {
-        MappingPrompt::MoveRight => "move cursor right",
-        MappingPrompt::MoveLeft => "move cursor left",
-        MappingPrompt::MoveUp => "move cursor up",
-        MappingPrompt::MoveDown => "move cursor down",
-        MappingPrompt::HoldStill => "hold still",
+        MappingPrompt::MoveRight => "Move Cursor Right",
+        MappingPrompt::MoveLeft => "Move Cursor Left",
+        MappingPrompt::MoveUp => "Move Cursor Up",
+        MappingPrompt::MoveDown => "Move Cursor Down",
+        MappingPrompt::HoldStill => "Hold Still",
     }
 }
 
@@ -1347,8 +1347,9 @@ fn calibration_view<'a>(
     devices: &[DeviceStatus],
 ) -> Element<'a, Message> {
     let mut header_content = column![
-        text("calibrate handrail").size(28),
+        text("Calibrate Handrail").size(28),
         text(stage.label()).size(16),
+        text("Adaptive Smoothing / 1€ Filter").size(13),
         progress_bar(0.0..=1.0, stage.progress()).girth(Length::Fixed(12.0)),
     ];
     if let Some(reason) = calibration_wait_reason(stage, imu, devices) {
@@ -1530,9 +1531,9 @@ fn calibration_view<'a>(
             let review_text = recommendation_review_text(recommendation, imu_cfg);
             let can_apply = matches!(recommendation, Some(r) if r.quality == MappingQuality::Good);
             let next_button = if lab.has_sample_for_current_prompt() {
-                button(text("Next prompt")).on_press(Message::AdvanceMappingPrompt)
+                button(text("Next Prompt")).on_press(Message::AdvanceMappingPrompt)
             } else {
-                button(text("Next prompt"))
+                button(text("Next Prompt"))
             };
             let apply_button = if can_apply {
                 button(text("Apply Recommended Mapping"))
@@ -1640,7 +1641,7 @@ fn calibration_view<'a>(
             .spacing(8);
 
             let movement_action_row = row![
-                button(text("Retake movement")).on_press(Message::RetakeMappingPrompt),
+                button(text("Retake Movement")).on_press(Message::RetakeMappingPrompt),
                 next_button,
             ]
             .spacing(8);
@@ -1680,7 +1681,7 @@ fn calibration_view<'a>(
         CalibrationStage::Done => {
             let bias = imu.map(|i| i.bias_gyro).unwrap_or([0.0; 3]);
             column![
-                text("Calibration complete ✓")
+                text("Calibration Complete")
                     .size(28)
                     .style(|_: &Theme| iced::widget::text::Style {
                         color: Some(Color::from_rgb(0.4, 0.85, 0.4)),
@@ -1691,8 +1692,8 @@ fn calibration_view<'a>(
                     bias[0], bias[1], bias[2]
                 ))
                 .size(14),
-                text("engagement pose detected ✓").size(14),
-                text("mapping recommendation reviewed ✓").size(14),
+                text("Engagement Pose Detected").size(14),
+                text("Mapping Recommendation Reviewed").size(14),
                 Space::new().height(Length::Fixed(16.0)),
                 text(
                     "You're calibrated. Click Done to return to the main view, then switch to Mouse mode and engage to drive the cursor."
@@ -1713,7 +1714,7 @@ fn calibration_view<'a>(
     let cancel_row = container(
         row![
             Space::new().width(Length::Fill),
-            button(text("x cancel calibration")).on_press(Message::CancelCalibration),
+            button(text("Cancel Calibration")).on_press(Message::CancelCalibration),
         ]
         .spacing(8),
     )
@@ -1889,11 +1890,27 @@ mod tests {
     }
 
     #[test]
+    fn calibration_copy_uses_title_case_and_symbol_requirements() {
+        let source = include_str!("gui.rs");
+        let old_continue = ["continue", " ->"].concat();
+        let old_cancel = ["x ", "cancel calibration"].concat();
+        let old_filter = ["1 Euro", " filter"].concat();
+        let new_filter = ["1€", " Filter"].concat();
+        let cancel = ["Cancel", " Calibration"].concat();
+
+        assert!(!source.contains(&old_continue));
+        assert!(!source.contains(&old_cancel));
+        assert!(!source.contains(&old_filter));
+        assert!(source.contains(&new_filter));
+        assert!(source.contains(&cancel));
+    }
+
+    #[test]
     fn mapping_lab_view_contains_directed_prompt_copy() {
         let source = include_str!("gui.rs");
-        let move_cursor_right = ["move cursor", "right"].join(" ");
+        let move_cursor_right = ["Move Cursor", "Right"].join(" ");
         let apply_recommended_mapping = ["Apply Recommended", "Mapping"].join(" ");
-        let retake_movement = ["Retake", "movement"].join(" ");
+        let retake_movement = ["Retake", "Movement"].join(" ");
         let signal_strength = ["signal", "strength"].join(" ");
         let cross_axis_leakage = ["cross-axis", "leakage"].join(" ");
         let cursor_x_uses_gyro = ["cursor X uses", "gyro"].join(" ");

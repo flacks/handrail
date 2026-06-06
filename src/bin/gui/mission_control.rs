@@ -176,8 +176,8 @@ fn status_card(summary: StatusSummary) -> Element<'static, Message> {
 }
 
 fn mode_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
-    let disabled = button(text("DISABLED")).on_press(Message::SetMode(OperatingMode::Disabled));
-    let mouse = button(text("MOUSE")).on_press(Message::SetMode(OperatingMode::Mouse));
+    let disabled = button(text("Disabled")).on_press(Message::SetMode(OperatingMode::Disabled));
+    let mouse = button(text("Mouse")).on_press(Message::SetMode(OperatingMode::Mouse));
 
     match layout {
         ControlBandLayout::Narrow => {
@@ -197,9 +197,9 @@ fn mode_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
 fn source_buttons(app: &App, layout: ControlBandLayout) -> Element<'_, Message> {
     let myo_enabled = source_enabled(app, DeviceKind::Myo);
     let leap_enabled = source_enabled(app, DeviceKind::Leap);
-    let myo = button(text(if myo_enabled { "MYO OFF" } else { "MYO ON" }))
+    let myo = button(text(if myo_enabled { "Myo Off" } else { "Myo On" }))
         .on_press(Message::ToggleSource(DeviceKind::Myo, !myo_enabled));
-    let leap = button(text(if leap_enabled { "LEAP OFF" } else { "LEAP ON" }))
+    let leap = button(text(if leap_enabled { "Leap Off" } else { "Leap On" }))
         .on_press(Message::ToggleSource(DeviceKind::Leap, !leap_enabled));
 
     match layout {
@@ -216,8 +216,8 @@ fn source_buttons(app: &App, layout: ControlBandLayout) -> Element<'_, Message> 
 }
 
 fn action_buttons(layout: ControlBandLayout) -> Element<'static, Message> {
-    let recenter = button(text("RECENTER")).on_press(Message::Recenter);
-    let calibrate = button(text("CALIBRATE")).on_press(Message::StartCalibration);
+    let recenter = button(text("Recenter")).on_press(Message::Recenter);
+    let calibrate = button(text("Calibrate")).on_press(Message::StartCalibration);
 
     match layout {
         ControlBandLayout::Narrow => {
@@ -675,7 +675,7 @@ fn explanation_panel(app: &App) -> Element<'_, Message> {
             text(format!("Mode: {}", app.mode.as_str()))
                 .size(14)
                 .color(mode_color(app.mode)),
-            text("Adaptive smoothing / 1 Euro filter")
+            text("Adaptive Smoothing / 1€ Filter")
                 .size(14)
                 .color(Color::from_rgb(0.49, 0.84, 0.90)),
             text("Smooths jitter at rest while opening the throttle during intentional movement.")
@@ -702,7 +702,7 @@ fn explanation_panel(app: &App) -> Element<'_, Message> {
 }
 
 fn section_label(label: &str) -> iced::widget::Text<'_> {
-    text(label.to_uppercase())
+    text(label)
         .size(12)
         .color(Color::from_rgb(0.95, 0.65, 0.35))
 }
@@ -789,6 +789,45 @@ mod tests {
         assert!(source.contains(&scroll_shell));
         assert!(source.contains(&centered));
         assert!(!source.contains(&fixed_control_height));
+    }
+
+    #[test]
+    fn mission_control_buttons_use_title_case() {
+        let source = include_str!("mission_control.rs");
+
+        for parts in [
+            &["DIS", "ABLED"][..],
+            &["M", "OUSE"][..],
+            &["MYO", " OFF"][..],
+            &["MYO", " ON"][..],
+            &["LEAP", " OFF"][..],
+            &["LEAP", " ON"][..],
+            &["RE", "CENTER"][..],
+            &["CALI", "BRATE"][..],
+            &["SA", "VE"][..],
+        ] {
+            let forbidden = parts.concat();
+            assert!(
+                !source.contains(&forbidden),
+                "forbidden all-caps label {forbidden}"
+            );
+        }
+        for parts in [
+            &["Disabled"][..],
+            &["Mouse"][..],
+            &["Myo", " Off"][..],
+            &["Myo", " On"][..],
+            &["Leap", " Off"][..],
+            &["Leap", " On"][..],
+            &["Re", "center"][..],
+            &["Cali", "brate"][..],
+        ] {
+            let expected = parts.concat();
+            assert!(
+                source.contains(&expected),
+                "missing Title Case label {expected}"
+            );
+        }
     }
 
     #[test]
