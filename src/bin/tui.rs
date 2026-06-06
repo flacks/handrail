@@ -276,12 +276,7 @@ async fn handle_key(
         }
         // Toggle pointing mode quaternion / gyro.
         (KeyCode::Char('p'), _) => {
-            state.imu.pointing_mode = match state.imu.pointing_mode {
-                PointingMode::AirPointer => PointingMode::CanvasGyro,
-                PointingMode::CanvasGyro
-                | PointingMode::CanvasGyroAutoLevel
-                | PointingMode::ManualGyro => PointingMode::AirPointer,
-            };
+            state.imu.pointing_mode = next_pointing_mode(state.imu.pointing_mode);
             push_imu(state, cmd_tx).await;
             state.flash(format!("pointing = {:?}", state.imu.pointing_mode));
         }
@@ -404,6 +399,15 @@ fn cycle_axis(a: GyroAxis) -> GyroAxis {
     }
 }
 
+fn next_pointing_mode(mode: PointingMode) -> PointingMode {
+    match mode {
+        PointingMode::CanvasGyro => PointingMode::CanvasGyroAutoLevel,
+        PointingMode::CanvasGyroAutoLevel => PointingMode::AirPointer,
+        PointingMode::AirPointer => PointingMode::ManualGyro,
+        PointingMode::ManualGyro => PointingMode::CanvasGyro,
+    }
+}
+
 fn cycle_pose_action(a: PoseAction) -> PoseAction {
     match a {
         PoseAction::None => PoseAction::LeftClick,
@@ -415,6 +419,37 @@ fn cycle_pose_action(a: PoseAction) -> PoseAction {
         PoseAction::ScrollDown => PoseAction::Recenter,
         PoseAction::Recenter => PoseAction::EngagePointer,
         PoseAction::EngagePointer => PoseAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pointing_mode_cycle_visits_all_orientation_modes() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let mut state = TuiState::new(PathBuf::from("/tmp/handrail-test.sock"));
+        state.imu.pointing_mode = PointingMode::CanvasGyro;
+
+        handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
+        assert!(matches!(
+            state.imu.pointing_mode,
+            PointingMode::CanvasGyroAutoLevel
+        ));
+        assert!(matches!(
+            cmd_rx.recv().await.unwrap(),
+            Command::SetImuConfig(_)
+        ));
+
+        handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
+        assert!(matches!(state.imu.pointing_mode, PointingMode::AirPointer));
+
+        handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
+        assert!(matches!(state.imu.pointing_mode, PointingMode::ManualGyro));
+
+        handle_key(&mut state, KeyCode::Char('p'), KeyModifiers::NONE, &cmd_tx).await;
+        assert!(matches!(state.imu.pointing_mode, PointingMode::CanvasGyro));
     }
 }
 

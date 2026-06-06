@@ -215,7 +215,7 @@ pub fn recommend_mapping_with_arm_signs(
         );
     }
 
-    config.pointing_mode = PointingMode::Gyro;
+    config.pointing_mode = PointingMode::ManualGyro;
     config.gyro_x_axis = x_axis;
     config.gyro_y_axis = y_axis;
     config.gyro_invert_x = gyro_invert_x;
@@ -450,6 +450,42 @@ mod tests {
         assert!(!rec.config.gyro_invert_x);
         assert!(!rec.config.gyro_invert_y);
         assert!(rec.explanation.contains("gyro y"));
+    }
+
+    #[test]
+    fn recommendation_uses_manual_gyro_for_axis_mapping() {
+        let samples = vec![
+            MappingSample {
+                prompt: MappingPrompt::MoveRight,
+                gyro: [0.0, 42.0, 4.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveLeft,
+                gyro: [0.0, -40.0, -3.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveUp,
+                gyro: [0.0, 2.0, -35.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::MoveDown,
+                gyro: [0.0, -1.0, 37.0],
+                at_rest: false,
+            },
+            MappingSample {
+                prompt: MappingPrompt::HoldStill,
+                gyro: [0.2, 0.1, 0.3],
+                at_rest: true,
+            },
+        ];
+
+        let rec = recommend_mapping_with_arm_signs(&samples, &base_config(), 1.0, 1.0);
+
+        assert_eq!(rec.quality, MappingQuality::Good);
+        assert_eq!(rec.config.pointing_mode, PointingMode::ManualGyro);
     }
 
     #[test]

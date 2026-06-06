@@ -191,6 +191,16 @@ fn choose_save_path(
     }
 }
 
+fn merge_client_imu_config_preserving_processor_roll(
+    current_processor_cfg: &config::ImuConfig,
+    incoming_client_cfg: config::ImuConfig,
+) -> config::ImuConfig {
+    let mut merged = incoming_client_cfg;
+    merged.roll_calibration_rad = current_processor_cfg.roll_calibration_rad;
+    merged.roll_calibration_valid = current_processor_cfg.roll_calibration_valid;
+    merged
+}
+
 fn spawn_myo_task(
     device_address: Option<String>,
     event_tx: mpsc::Sender<ble::MyoEvent>,
@@ -922,8 +932,14 @@ async fn handle_control(
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
         ControlMsg::SetImuConfig(c) => {
-            imu_proc.lock().await.set_config(c.clone());
-            live_config.lock().await.imu = c;
+            let merged = {
+                let mut imu_proc = imu_proc.lock().await;
+                let merged =
+                    merge_client_imu_config_preserving_processor_roll(&imu_proc.config(), c);
+                imu_proc.set_config(merged.clone());
+                merged
+            };
+            live_config.lock().await.imu = merged;
             info!("IMU config updated live");
         }
         ControlMsg::SetGestureConfig(c) => {
@@ -1328,6 +1344,56 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(saved.imu.roll_calibration_rad, 0.42);
         assert!(saved.imu.roll_calibration_valid);
+    }
+
+    #[tokio::test]
+    async fn set_imu_config_preserves_processor_owned_roll_fields() {
+        let live_cfg = config::Config::default();
+        let mut processor_imu = live_cfg.imu.clone();
+        processor_imu.roll_calibration_rad = 0.42;
+        processor_imu.roll_calibration_valid = true;
+        processor_imu.sensitivity = 0.18;
+        let mut incoming = config::ImuConfig::default();
+        incoming.roll_calibration_rad = 0.0;
+        incoming.roll_calibration_valid = false;
+        incoming.sensitivity = 0.33;
+        incoming.pointing_mode = config::PointingMode::ManualGyro;
+        let (mouse, imu_proc, gesture_proc, live_config, state, ble_evt_tx, telemetry_tx) =
+            control_test_context(live_cfg, processor_imu);
+        let mut myo_task = None;
+        let mut leap_task = None;
+
+        handle_control(
+            ControlMsg::SetImuConfig(incoming),
+            &mouse,
+            &imu_proc,
+            &gesture_proc,
+            &live_config,
+            &state,
+            &None,
+            &mut myo_task,
+            &ble_evt_tx,
+            &None,
+            &mut leap_task,
+            &None,
+            640,
+            240,
+            &telemetry_tx,
+        )
+        .await;
+
+        let processor_cfg = imu_proc.lock().await.config();
+        let live_cfg = live_config.lock().await.imu.clone();
+        assert_eq!(processor_cfg.roll_calibration_rad, 0.42);
+        assert!(processor_cfg.roll_calibration_valid);
+        assert_eq!(processor_cfg.sensitivity, 0.33);
+        assert!(matches!(
+            processor_cfg.pointing_mode,
+            config::PointingMode::ManualGyro
+        ));
+        assert_eq!(live_cfg.roll_calibration_rad, 0.42);
+        assert!(live_cfg.roll_calibration_valid);
+        assert_eq!(live_cfg.sensitivity, 0.33);
     }
 
     #[tokio::test]
