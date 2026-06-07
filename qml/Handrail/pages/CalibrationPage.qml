@@ -9,6 +9,7 @@ ColumnLayout {
 
     required property var appModel
     property bool narrow: false
+    readonly property bool calibrationComplete: root.appModel.calibration_stage === "Calibration Complete"
 
     spacing: Theme.gap
 
@@ -80,6 +81,7 @@ ColumnLayout {
 
         Button {
             text: "Retake Movement"
+            visible: !root.calibrationComplete
             Layout.fillWidth: true
             implicitHeight: 44
             onClicked: root.appModel.retakeMappingPrompt()
@@ -87,6 +89,7 @@ ColumnLayout {
 
         Button {
             text: "Continue"
+            visible: !root.calibrationComplete
             enabled: root.appModel.mapping_can_continue
             Layout.fillWidth: true
             implicitHeight: 44
@@ -95,6 +98,7 @@ ColumnLayout {
 
         Button {
             text: "Apply Recommended Mapping"
+            visible: !root.calibrationComplete
             enabled: root.appModel.mapping_can_apply
             Layout.fillWidth: true
             implicitHeight: 44
@@ -103,6 +107,7 @@ ColumnLayout {
 
         Button {
             text: "Keep Current Mapping"
+            visible: !root.calibrationComplete
             enabled: root.appModel.mapping_can_keep_current
             Layout.fillWidth: true
             implicitHeight: 44
@@ -110,7 +115,24 @@ ColumnLayout {
         }
 
         Button {
+            text: "Done"
+            visible: root.calibrationComplete
+            Layout.fillWidth: true
+            implicitHeight: 44
+            onClicked: root.appModel.cancelCalibration()
+        }
+
+        Button {
+            text: "Restart"
+            visible: root.calibrationComplete
+            Layout.fillWidth: true
+            implicitHeight: 44
+            onClicked: root.appModel.restartCalibration()
+        }
+
+        Button {
             text: "Cancel Calibration"
+            visible: !root.calibrationComplete
             Layout.fillWidth: true
             implicitHeight: 44
             onClicked: root.appModel.cancelCalibration()

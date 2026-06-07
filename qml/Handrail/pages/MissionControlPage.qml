@@ -444,6 +444,36 @@ ColumnLayout {
                 }
 
                 MetricCard {
+                    label: "Quaternion"
+                    value: root.appModel.quaternion_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Pointer Output"
+                    value: root.appModel.pointer_output_text
+                    accent: root.appModel.roll_captured ? Theme.green : Theme.amber
+                }
+
+                MetricCard {
+                    label: "Bias"
+                    value: root.appModel.bias_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Rest"
+                    value: root.appModel.rest_text
+                    accent: root.appModel.rest_text === "at rest" ? Theme.green : Theme.amber
+                }
+
+                MetricCard {
+                    label: "Arm Signs"
+                    value: root.appModel.arm_sign_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
                     label: "Roll"
                     value: root.appModel.roll_text
                     accent: root.appModel.roll_captured ? Theme.green : Theme.amber
@@ -465,6 +495,18 @@ ColumnLayout {
                     label: "Pre-Filter"
                     value: root.appModel.pre_filter_text
                     accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Last Interaction"
+                    value: root.appModel.last_interaction_text
+                    accent: Theme.green
+                }
+
+                MetricCard {
+                    label: "Raw Channel"
+                    value: root.appModel.raw_channel_text
+                    accent: Theme.amber
                 }
             }
         }

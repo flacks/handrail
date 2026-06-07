@@ -1058,12 +1058,22 @@ mod tests {
             "commitGyroGainX",
             "commitGyroSkewYFromX",
             "resetDefaults",
+            "pointer_output_text",
+            "bias_text",
+            "rest_text",
+            "arm_sign_text",
+            "last_interaction_text",
+            "raw_channel_text",
+            "quaternion_text",
         ] {
             assert!(mission.contains(expected), "missing {expected}");
         }
         assert!(calibration.contains("keepCurrentMapping"));
         assert!(calibration.contains("mapping_can_keep_current"));
         assert!(calibration.contains("Keep Current Mapping"));
+        assert!(calibration.contains("restartCalibration"));
+        assert!(calibration.contains("Done"));
+        assert!(calibration.contains("Restart"));
     }
 
     #[test]

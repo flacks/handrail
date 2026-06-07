@@ -64,6 +64,12 @@ pub mod ffi {
         #[qproperty(QString, roll_text)]
         #[qproperty(QString, roll_confidence_text)]
         #[qproperty(QString, pre_filter_text)]
+        #[qproperty(QString, pointer_output_text)]
+        #[qproperty(QString, bias_text)]
+        #[qproperty(QString, rest_text)]
+        #[qproperty(QString, arm_sign_text)]
+        #[qproperty(QString, last_interaction_text)]
+        #[qproperty(QString, raw_channel_text)]
         #[qproperty(bool, roll_captured)]
         #[qproperty(bool, config_loaded)]
         #[qproperty(bool, myo_enabled)]
@@ -212,6 +218,10 @@ pub mod ffi {
         fn cancel_calibration(self: Pin<&mut HandrailAppModel>);
 
         #[qinvokable]
+        #[cxx_name = "restartCalibration"]
+        fn restart_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
         #[cxx_name = "advanceMappingPrompt"]
         fn advance_mapping_prompt(self: Pin<&mut HandrailAppModel>);
 
@@ -272,6 +282,12 @@ pub struct HandrailAppModelRust {
     roll_text: QString,
     roll_confidence_text: QString,
     pre_filter_text: QString,
+    pointer_output_text: QString,
+    bias_text: QString,
+    rest_text: QString,
+    arm_sign_text: QString,
+    last_interaction_text: QString,
+    raw_channel_text: QString,
     roll_captured: bool,
     config_loaded: bool,
     myo_enabled: bool,
@@ -348,6 +364,12 @@ impl Default for HandrailAppModelRust {
             roll_text: QString::from("--.- deg"),
             roll_confidence_text: QString::from("---%"),
             pre_filter_text: QString::from("--.-, --.-"),
+            pointer_output_text: QString::from("dx --, dy -- · mouse --- · pointer --- · ---"),
+            bias_text: QString::from("--.--, --.--, --.--"),
+            rest_text: QString::from("unknown"),
+            arm_sign_text: QString::from("x --, y --"),
+            last_interaction_text: QString::from(state.last_interaction.as_str()),
+            raw_channel_text: QString::from(state.last_raw_telemetry.as_str()),
             roll_captured: false,
             config_loaded: state.config_loaded,
             myo_enabled: true,
@@ -742,6 +764,16 @@ impl ffi::HandrailAppModel {
         self.as_mut().sync_calibration_properties();
     }
 
+    pub fn restart_calibration(mut self: Pin<&mut Self>) {
+        let restarted = self.as_mut().rust_mut().state.start_calibration();
+        if !restarted {
+            self.as_mut()
+                .set_connection_status(QString::from("waiting for daemon config"));
+            return;
+        }
+        self.as_mut().sync_calibration_properties();
+    }
+
     pub fn advance_mapping_prompt(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().state.advance_mapping_prompt();
         self.as_mut().sync_calibration_properties();
@@ -840,6 +872,12 @@ impl ffi::HandrailAppModel {
             roll_text,
             roll_confidence_text,
             pre_filter_text,
+            pointer_output_text,
+            bias_text,
+            rest_text,
+            arm_sign_text,
+            last_interaction_text,
+            raw_channel_text,
             roll_captured,
             config_loaded,
         ) = {
@@ -878,6 +916,12 @@ impl ffi::HandrailAppModel {
                         .unwrap_or_else(|| "--.-, --.-".to_string())
                         .as_str(),
                 ),
+                QString::from(pointer_output_text(telemetry).as_str()),
+                QString::from(format_vec3(telemetry.map(|i| i.bias_gyro)).as_str()),
+                QString::from(rest_text(telemetry).as_str()),
+                QString::from(arm_sign_text(telemetry).as_str()),
+                QString::from(state.last_interaction.as_str()),
+                QString::from(state.last_raw_telemetry.as_str()),
                 telemetry.is_some_and(|i| i.roll_calibrated),
                 state.config_loaded,
             )
@@ -898,6 +942,13 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_roll_text(roll_text);
         self.as_mut().set_roll_confidence_text(roll_confidence_text);
         self.as_mut().set_pre_filter_text(pre_filter_text);
+        self.as_mut().set_pointer_output_text(pointer_output_text);
+        self.as_mut().set_bias_text(bias_text);
+        self.as_mut().set_rest_text(rest_text);
+        self.as_mut().set_arm_sign_text(arm_sign_text);
+        self.as_mut()
+            .set_last_interaction_text(last_interaction_text);
+        self.as_mut().set_raw_channel_text(raw_channel_text);
         self.as_mut().set_roll_captured(roll_captured);
         self.as_mut().set_config_loaded(config_loaded);
 
@@ -1196,6 +1247,39 @@ fn format_vec4(value: Option<[f32; 4]>) -> String {
     value
         .map(|v| format!("{:.2}, {:.2}, {:.2}, {:.2}", v[0], v[1], v[2], v[3]))
         .unwrap_or_else(|| "--.--, --.--, --.--, --.--".to_string())
+}
+
+fn pointer_output_text(telemetry: Option<&crate::ipc::ImuTelemetry>) -> String {
+    telemetry
+        .map(|imu| {
+            format!(
+                "dx {}, dy {} · mouse {} · pointer {} · {}",
+                imu.dx,
+                imu.dy,
+                if imu.mouse_active { "active" } else { "idle" },
+                if imu.pointer_active { "active" } else { "idle" },
+                if imu.engaged { "engaged" } else { "open" },
+            )
+        })
+        .unwrap_or_else(|| "dx --, dy -- · mouse --- · pointer --- · ---".to_string())
+}
+
+fn rest_text(telemetry: Option<&crate::ipc::ImuTelemetry>) -> String {
+    telemetry
+        .map(|imu| {
+            if imu.at_rest {
+                "at rest".to_string()
+            } else {
+                "moving".to_string()
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn arm_sign_text(telemetry: Option<&crate::ipc::ImuTelemetry>) -> String {
+    telemetry
+        .map(|imu| format!("x {:+.0}, y {:+.0}", imu.arm_sign_x, imu.arm_sign_y))
+        .unwrap_or_else(|| "x --, y --".to_string())
 }
 
 struct LeapPreviewSources {
@@ -1517,6 +1601,7 @@ fn device_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::ImuTelemetry;
     use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPreviewTelemetry};
 
     fn preview(frame: u64) -> LeapPreviewTelemetry {
@@ -1554,6 +1639,48 @@ mod tests {
             confidence: 0.88,
             absent_reason: None,
         }
+    }
+
+    fn imu_frame() -> ImuTelemetry {
+        ImuTelemetry {
+            frame: 7,
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            gyroscope: [10.0, 20.0, 30.0],
+            accelerometer: [0.0, 0.0, 1.0],
+            dx: -4,
+            dy: 8,
+            mouse_active: true,
+            pointer_active: false,
+            engaged: true,
+            bias_gyro: [1.0, -2.0, 3.0],
+            at_rest: false,
+            arm_sign_x: -1.0,
+            arm_sign_y: 1.0,
+            gravity: [0.0, 0.0, 1.0],
+            roll_rad: 0.0,
+            roll_confidence: 0.5,
+            pre_filter_x: 1.0,
+            pre_filter_y: -1.0,
+            roll_calibrated: true,
+        }
+    }
+
+    #[test]
+    fn myo_diagnostic_helpers_surface_pointer_rest_and_arm_state() {
+        let imu = imu_frame();
+
+        assert_eq!(
+            pointer_output_text(Some(&imu)),
+            "dx -4, dy 8 · mouse active · pointer idle · engaged"
+        );
+        assert_eq!(rest_text(Some(&imu)), "moving");
+        assert_eq!(arm_sign_text(Some(&imu)), "x -1, y +1");
+        assert_eq!(
+            pointer_output_text(None),
+            "dx --, dy -- · mouse --- · pointer --- · ---"
+        );
+        assert_eq!(rest_text(None), "unknown");
+        assert_eq!(arm_sign_text(None), "x --, y --");
     }
 
     #[test]
