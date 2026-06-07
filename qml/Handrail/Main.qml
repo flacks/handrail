@@ -56,11 +56,30 @@ ApplicationWindow {
                 }
             }
 
-            MissionControlPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.margins: Math.max(16, Math.min(36, window.width * 0.04))
-                appModel: appModel
-                narrow: window.width < 620
+                sourceComponent: appModel.calibration_active ? calibrationComponent : missionComponent
+            }
+
+            Component {
+                id: missionComponent
+
+                MissionControlPage {
+                    appModel: appModel
+                    narrow: window.width < 620
+                    width: window.width
+                }
+            }
+
+            Component {
+                id: calibrationComponent
+
+                CalibrationPage {
+                    appModel: appModel
+                    narrow: window.width < 620
+                    width: window.width
+                }
             }
 
             Item {

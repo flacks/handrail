@@ -1,4 +1,7 @@
 use crate::config::{CustomPoseBinding, GestureConfig, ImuConfig, OperatingMode, PoseAction};
+use crate::gui::calibration::{
+    CalibrationStage, advance_calibration, mapping_baseline_text, recommendation_review_text,
+};
 use crate::gui::scenario_lab::{
     ImuScenarioSample, MOTION_TRAIL_LEN, ScenarioCard, default_scenarios, typing_nearby_card,
 };
@@ -93,6 +96,7 @@ pub struct GuiState {
     pub new_binding_action: PoseAction,
     pub scenario_samples: VecDeque<ImuScenarioSample>,
     pub scenario_cards: Vec<ScenarioCard>,
+    pub calibration_stage: Option<CalibrationStage>,
 }
 
 impl GuiState {
@@ -119,6 +123,7 @@ impl GuiState {
             new_binding_action: PoseAction::None,
             scenario_samples: VecDeque::with_capacity(MOTION_TRAIL_LEN),
             scenario_cards: default_scenarios(),
+            calibration_stage: None,
         }
     }
 
@@ -136,6 +141,9 @@ impl GuiState {
                     .find(|card| card.title == "Typing nearby")
                 {
                     *card = typing_nearby_card(&self.scenario_samples);
+                }
+                if let Some(stage) = self.calibration_stage.take() {
+                    self.calibration_stage = Some(advance_calibration(stage, &imu));
                 }
                 self.last_imu = Some(imu);
             }
@@ -241,6 +249,48 @@ impl GuiState {
             self.gestures.clone(),
             self.autosave_enabled,
         )
+    }
+
+    pub fn start_calibration(&mut self) {
+        self.calibration_stage = Some(CalibrationStage::Rest { frames: 0 });
+    }
+
+    pub fn cancel_calibration(&mut self) {
+        self.calibration_stage = None;
+    }
+
+    pub fn advance_mapping_prompt(&mut self) {
+        if let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_mut() {
+            lab.advance_prompt(&self.imu);
+        }
+    }
+
+    pub fn retake_mapping_prompt(&mut self) {
+        if let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_mut() {
+            lab.retake_prompt();
+        }
+    }
+
+    pub fn apply_mapping_recommendation(&mut self) -> Vec<Command> {
+        let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_ref() else {
+            return Vec::new();
+        };
+        let Some(recommendation) = lab.recommendation.as_ref() else {
+            return Vec::new();
+        };
+
+        self.imu = recommendation.config.clone();
+        self.calibration_stage = Some(CalibrationStage::Done);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn mapping_review_text(&self) -> String {
+        match self.calibration_stage.as_ref() {
+            Some(CalibrationStage::MappingLab { lab }) => {
+                recommendation_review_text(lab.recommendation.as_ref())
+            }
+            _ => mapping_baseline_text(&self.imu),
+        }
     }
 
     pub fn add_custom_binding(

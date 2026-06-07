@@ -20,6 +20,7 @@ fn main() {
                 .qml_file("qml/Handrail/components/LeapPreview.qml")
                 .qml_file("qml/Handrail/components/MetricCard.qml")
                 .qml_file("qml/Handrail/components/StatusChip.qml")
+                .qml_file("qml/Handrail/pages/CalibrationPage.qml")
                 .qml_file("qml/Handrail/pages/MissionControlPage.qml"),
         )
         .qt_module("Network")
@@ -33,6 +34,7 @@ fn main() {
         println!("cargo:rerun-if-changed=qml/Handrail/components/LeapPreview.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/MetricCard.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/StatusChip.qml");
+        println!("cargo:rerun-if-changed=qml/Handrail/pages/CalibrationPage.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/pages/MissionControlPage.qml");
         println!("cargo:rerun-if-changed=src/gui/qobjects.rs");
         println!("cargo:rerun-if-changed=src/gui/qml_registration.cpp");

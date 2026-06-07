@@ -137,6 +137,13 @@ ColumnLayout {
                     implicitHeight: 44
                     onClicked: root.appModel.saveConfig()
                 }
+
+                Button {
+                    text: "Start Calibration"
+                    Layout.fillWidth: true
+                    implicitHeight: 44
+                    onClicked: root.appModel.startCalibration()
+                }
             }
 
             GridLayout {

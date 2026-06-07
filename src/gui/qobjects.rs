@@ -1,4 +1,7 @@
 use crate::config::OperatingMode;
+use crate::gui::calibration::{
+    CalibrationStage, calibration_wait_reason, prompt_instruction, prompt_title,
+};
 use crate::gui::state::{
     BindingSlot, GuiState, format_pose_action, parse_pose_action, parse_pose_hex,
 };
@@ -66,6 +69,15 @@ pub mod ffi {
         #[qproperty(QString, wave_out_action)]
         #[qproperty(QString, last_pose_hex_text)]
         #[qproperty(QString, custom_bindings_json)]
+        #[qproperty(bool, calibration_active)]
+        #[qproperty(QString, calibration_stage)]
+        #[qproperty(f32, calibration_progress)]
+        #[qproperty(QString, calibration_wait_reason)]
+        #[qproperty(QString, mapping_prompt_title)]
+        #[qproperty(QString, mapping_prompt_instruction)]
+        #[qproperty(QString, mapping_review_text)]
+        #[qproperty(bool, mapping_can_apply)]
+        #[qproperty(bool, mapping_can_continue)]
         type HandrailAppModel = super::HandrailAppModelRust;
 
         #[qinvokable]
@@ -128,6 +140,26 @@ pub mod ffi {
             name: &QString,
             action: &QString,
         );
+
+        #[qinvokable]
+        #[cxx_name = "startCalibration"]
+        fn start_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "cancelCalibration"]
+        fn cancel_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "advanceMappingPrompt"]
+        fn advance_mapping_prompt(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "retakeMappingPrompt"]
+        fn retake_mapping_prompt(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "applyMappingRecommendation"]
+        fn apply_mapping_recommendation(self: Pin<&mut HandrailAppModel>);
     }
 
     impl cxx_qt::Initialize for HandrailAppModel {}
@@ -179,6 +211,15 @@ pub struct HandrailAppModelRust {
     wave_out_action: QString,
     last_pose_hex_text: QString,
     custom_bindings_json: QString,
+    calibration_active: bool,
+    calibration_stage: QString,
+    calibration_progress: f32,
+    calibration_wait_reason: QString,
+    mapping_prompt_title: QString,
+    mapping_prompt_instruction: QString,
+    mapping_review_text: QString,
+    mapping_can_apply: bool,
+    mapping_can_continue: bool,
     leap_preview_source_generation: u64,
     command_tx: Option<mpsc::Sender<Command>>,
     state: GuiState,
@@ -238,6 +279,17 @@ impl Default for HandrailAppModelRust {
             wave_out_action: QString::from(format_pose_action(state.gestures.bindings.wave_out)),
             last_pose_hex_text: QString::from(state.new_binding_hex.as_str()),
             custom_bindings_json: QString::from("[]"),
+            calibration_active: false,
+            calibration_stage: QString::from("Not Started"),
+            calibration_progress: 0.0,
+            calibration_wait_reason: QString::from(calibration_wait_reason(None).as_str()),
+            mapping_prompt_title: QString::from("Baseline"),
+            mapping_prompt_instruction: QString::from(
+                "Start calibration to capture mapping prompts.",
+            ),
+            mapping_review_text: QString::from(state.mapping_review_text().as_str()),
+            mapping_can_apply: false,
+            mapping_can_continue: false,
             leap_preview_source_generation: 0,
             command_tx: None,
             state,
@@ -418,12 +470,44 @@ impl ffi::HandrailAppModel {
         self.send_commands(commands);
     }
 
+    pub fn start_calibration(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.start_calibration();
+        self.as_mut().sync_calibration_properties();
+    }
+
+    pub fn cancel_calibration(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.cancel_calibration();
+        self.as_mut().sync_calibration_properties();
+    }
+
+    pub fn advance_mapping_prompt(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.advance_mapping_prompt();
+        self.as_mut().sync_calibration_properties();
+    }
+
+    pub fn retake_mapping_prompt(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.retake_mapping_prompt();
+        self.as_mut().sync_calibration_properties();
+    }
+
+    pub fn apply_mapping_recommendation(mut self: Pin<&mut Self>) {
+        let commands = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .apply_mapping_recommendation();
+        self.as_mut().sync_myo_pointer_properties();
+        self.as_mut().sync_calibration_properties();
+        self.send_commands(commands);
+    }
+
     fn apply_telemetry(mut self: Pin<&mut Self>, telemetry: Telemetry) {
         self.as_mut().rust_mut().state.apply_telemetry(telemetry);
         self.as_mut().sync_task4_properties();
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
         self.as_mut().sync_gesture_properties();
+        self.as_mut().sync_calibration_properties();
     }
 
     fn sync_task4_properties(mut self: Pin<&mut Self>) {
@@ -631,6 +715,76 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_custom_bindings_json(custom_bindings_json);
     }
 
+    fn sync_calibration_properties(mut self: Pin<&mut Self>) {
+        let (
+            active,
+            stage,
+            progress,
+            wait_reason,
+            prompt_title_text,
+            prompt_instruction_text,
+            review_text,
+            can_apply,
+            can_continue,
+        ) = {
+            let this = self.as_ref();
+            let state = &this.rust().state;
+            let calibration_stage = state.calibration_stage.as_ref();
+            let (prompt_title_text, prompt_instruction_text, can_apply, can_continue) =
+                match calibration_stage {
+                    Some(CalibrationStage::MappingLab { lab }) => (
+                        prompt_title(lab.current_prompt()).to_string(),
+                        prompt_instruction(lab.current_prompt()).to_string(),
+                        lab.can_apply(),
+                        lab.can_continue(),
+                    ),
+                    Some(CalibrationStage::Done) => (
+                        "Complete".to_string(),
+                        "Mapping recommendation has been applied.".to_string(),
+                        false,
+                        false,
+                    ),
+                    _ => (
+                        "Baseline".to_string(),
+                        "Start calibration to capture mapping prompts.".to_string(),
+                        false,
+                        false,
+                    ),
+                };
+
+            (
+                calibration_stage.is_some(),
+                calibration_stage
+                    .map(|stage| stage.label().to_string())
+                    .unwrap_or_else(|| "Not Started".to_string()),
+                calibration_stage
+                    .map(CalibrationStage::progress)
+                    .unwrap_or(0.0),
+                calibration_wait_reason(calibration_stage),
+                prompt_title_text,
+                prompt_instruction_text,
+                state.mapping_review_text(),
+                can_apply,
+                can_continue,
+            )
+        };
+
+        self.as_mut().set_calibration_active(active);
+        self.as_mut()
+            .set_calibration_stage(QString::from(stage.as_str()));
+        self.as_mut().set_calibration_progress(progress);
+        self.as_mut()
+            .set_calibration_wait_reason(QString::from(wait_reason.as_str()));
+        self.as_mut()
+            .set_mapping_prompt_title(QString::from(prompt_title_text.as_str()));
+        self.as_mut()
+            .set_mapping_prompt_instruction(QString::from(prompt_instruction_text.as_str()));
+        self.as_mut()
+            .set_mapping_review_text(QString::from(review_text.as_str()));
+        self.as_mut().set_mapping_can_apply(can_apply);
+        self.as_mut().set_mapping_can_continue(can_continue);
+    }
+
     fn can_commit_pointer_tuning(mut self: Pin<&mut Self>) -> bool {
         if self.as_ref().rust().state.config_loaded {
             return true;
@@ -667,6 +821,7 @@ impl cxx_qt::Initialize for ffi::HandrailAppModel {
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
         self.as_mut().sync_gesture_properties();
+        self.as_mut().sync_calibration_properties();
 
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
