@@ -1,4 +1,4 @@
-use crate::config::OperatingMode;
+use crate::config::{GyroAxis, OperatingMode, PointingMode};
 use crate::gui::calibration::{
     CalibrationStage, calibration_wait_reason, prompt_instruction, prompt_title,
 };
@@ -49,6 +49,14 @@ pub mod ffi {
         #[qproperty(f32, fast_move_responsiveness)]
         #[qproperty(i32, max_step)]
         #[qproperty(QString, pointing_mode)]
+        #[qproperty(QString, gyro_x_axis)]
+        #[qproperty(QString, gyro_y_axis)]
+        #[qproperty(bool, gyro_invert_x)]
+        #[qproperty(bool, gyro_invert_y)]
+        #[qproperty(f32, gyro_gain_x)]
+        #[qproperty(f32, gyro_gain_y)]
+        #[qproperty(f32, gyro_skew_x_from_y)]
+        #[qproperty(f32, gyro_skew_y_from_x)]
         #[qproperty(QString, gyro_text)]
         #[qproperty(QString, accel_text)]
         #[qproperty(QString, quaternion_text)]
@@ -79,6 +87,7 @@ pub mod ffi {
         #[qproperty(QString, mapping_review_text)]
         #[qproperty(bool, mapping_can_apply)]
         #[qproperty(bool, mapping_can_continue)]
+        #[qproperty(bool, mapping_can_keep_current)]
         type HandrailAppModel = super::HandrailAppModelRust;
 
         #[qinvokable]
@@ -122,6 +131,42 @@ pub mod ffi {
         fn update_max_step(self: Pin<&mut HandrailAppModel>, value: f32);
 
         #[qinvokable]
+        #[cxx_name = "setPointingMode"]
+        fn update_pointing_mode(self: Pin<&mut HandrailAppModel>, mode: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "setGyroXAxis"]
+        fn update_gyro_x_axis(self: Pin<&mut HandrailAppModel>, axis: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "setGyroYAxis"]
+        fn update_gyro_y_axis(self: Pin<&mut HandrailAppModel>, axis: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "setGyroInvertX"]
+        fn update_gyro_invert_x(self: Pin<&mut HandrailAppModel>, inverted: bool);
+
+        #[qinvokable]
+        #[cxx_name = "setGyroInvertY"]
+        fn update_gyro_invert_y(self: Pin<&mut HandrailAppModel>, inverted: bool);
+
+        #[qinvokable]
+        #[cxx_name = "commitGyroGainX"]
+        fn update_gyro_gain_x(self: Pin<&mut HandrailAppModel>, value: f32);
+
+        #[qinvokable]
+        #[cxx_name = "commitGyroGainY"]
+        fn update_gyro_gain_y(self: Pin<&mut HandrailAppModel>, value: f32);
+
+        #[qinvokable]
+        #[cxx_name = "commitGyroSkewXFromY"]
+        fn update_gyro_skew_x_from_y(self: Pin<&mut HandrailAppModel>, value: f32);
+
+        #[qinvokable]
+        #[cxx_name = "commitGyroSkewYFromX"]
+        fn update_gyro_skew_y_from_x(self: Pin<&mut HandrailAppModel>, value: f32);
+
+        #[qinvokable]
         #[cxx_name = "setEngagementRequired"]
         fn update_engagement_required(self: Pin<&mut HandrailAppModel>, required: bool);
 
@@ -143,6 +188,18 @@ pub mod ffi {
         );
 
         #[qinvokable]
+        #[cxx_name = "setCustomBindingAction"]
+        fn set_custom_binding_action(
+            self: Pin<&mut HandrailAppModel>,
+            index: i32,
+            action: &QString,
+        );
+
+        #[qinvokable]
+        #[cxx_name = "removeCustomBinding"]
+        fn remove_custom_binding(self: Pin<&mut HandrailAppModel>, index: i32);
+
+        #[qinvokable]
         #[cxx_name = "startCalibration"]
         fn start_calibration(self: Pin<&mut HandrailAppModel>);
 
@@ -161,6 +218,10 @@ pub mod ffi {
         #[qinvokable]
         #[cxx_name = "applyMappingRecommendation"]
         fn apply_mapping_recommendation(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "keepCurrentMapping"]
+        fn keep_current_mapping(self: Pin<&mut HandrailAppModel>);
     }
 
     impl cxx_qt::Initialize for HandrailAppModel {}
@@ -192,6 +253,14 @@ pub struct HandrailAppModelRust {
     fast_move_responsiveness: f32,
     max_step: i32,
     pointing_mode: QString,
+    gyro_x_axis: QString,
+    gyro_y_axis: QString,
+    gyro_invert_x: bool,
+    gyro_invert_y: bool,
+    gyro_gain_x: f32,
+    gyro_gain_y: f32,
+    gyro_skew_x_from_y: f32,
+    gyro_skew_y_from_x: f32,
     gyro_text: QString,
     accel_text: QString,
     quaternion_text: QString,
@@ -222,6 +291,7 @@ pub struct HandrailAppModelRust {
     mapping_review_text: QString,
     mapping_can_apply: bool,
     mapping_can_continue: bool,
+    mapping_can_keep_current: bool,
     leap_preview_source_generation: u64,
     command_tx: Option<mpsc::Sender<Command>>,
     state: GuiState,
@@ -259,6 +329,14 @@ impl Default for HandrailAppModelRust {
             fast_move_responsiveness: state.imu.one_euro_beta,
             max_step: state.imu.max_delta,
             pointing_mode: QString::from(state.imu.pointing_mode.as_str()),
+            gyro_x_axis: QString::from(state.imu.gyro_x_axis.as_str()),
+            gyro_y_axis: QString::from(state.imu.gyro_y_axis.as_str()),
+            gyro_invert_x: state.imu.gyro_invert_x,
+            gyro_invert_y: state.imu.gyro_invert_y,
+            gyro_gain_x: state.imu.gyro_gain_x,
+            gyro_gain_y: state.imu.gyro_gain_y,
+            gyro_skew_x_from_y: state.imu.gyro_skew_x_from_y,
+            gyro_skew_y_from_x: state.imu.gyro_skew_y_from_x,
             gyro_text: QString::from("--.-, --.-, --.-"),
             accel_text: QString::from("--.--, --.--, --.--"),
             quaternion_text: QString::from("--.--, --.--, --.--, --.--"),
@@ -293,6 +371,7 @@ impl Default for HandrailAppModelRust {
             mapping_review_text: QString::from(state.mapping_review_text().as_str()),
             mapping_can_apply: false,
             mapping_can_continue: false,
+            mapping_can_keep_current: false,
             leap_preview_source_generation: 0,
             command_tx: None,
             state,
@@ -417,6 +496,111 @@ impl ffi::HandrailAppModel {
         self.send_commands(commands);
     }
 
+    pub fn update_pointing_mode(mut self: Pin<&mut Self>, mode: &QString) {
+        let Some(mode) = PointingMode::parse(&mode.to_string()) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid pointing mode"));
+            return;
+        };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_pointing_mode(mode);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_x_axis(mut self: Pin<&mut Self>, axis: &QString) {
+        let Some(axis) = GyroAxis::parse(&axis.to_string()) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid gyro X axis"));
+            return;
+        };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_x_axis(axis);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_y_axis(mut self: Pin<&mut Self>, axis: &QString) {
+        let Some(axis) = GyroAxis::parse(&axis.to_string()) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid gyro Y axis"));
+            return;
+        };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_y_axis(axis);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_invert_x(mut self: Pin<&mut Self>, inverted: bool) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_invert_x(inverted);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_invert_y(mut self: Pin<&mut Self>, inverted: bool) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_invert_y(inverted);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_gain_x(mut self: Pin<&mut Self>, value: f32) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_gain_x(value);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_gain_y(mut self: Pin<&mut Self>, value: f32) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_gain_y(value);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_skew_x_from_y(mut self: Pin<&mut Self>, value: f32) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_skew_x_from_y(value);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_gyro_skew_y_from_x(mut self: Pin<&mut Self>, value: f32) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_gyro_skew_y_from_x(value);
+        self.as_mut().sync_myo_pointer_properties();
+        self.send_commands(commands);
+    }
+
     pub fn update_engagement_required(mut self: Pin<&mut Self>, required: bool) {
         if !self.as_mut().can_commit_config_change() {
             return;
@@ -495,6 +679,39 @@ impl ffi::HandrailAppModel {
         self.send_commands(commands);
     }
 
+    pub fn set_custom_binding_action(mut self: Pin<&mut Self>, index: i32, action: &QString) {
+        let Ok(index) = usize::try_from(index) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid custom binding index"));
+            return;
+        };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_binding_action(
+            BindingSlot::Custom(index),
+            parse_pose_action(&action.to_string()),
+        );
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn remove_custom_binding(mut self: Pin<&mut Self>, index: i32) {
+        let Ok(index) = usize::try_from(index) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid custom binding index"));
+            return;
+        };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.remove_custom_binding(index);
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
     pub fn start_calibration(mut self: Pin<&mut Self>) {
         let started = self.as_mut().rust_mut().state.start_calibration();
         if !started {
@@ -533,6 +750,11 @@ impl ffi::HandrailAppModel {
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_calibration_properties();
         self.send_commands(commands);
+    }
+
+    pub fn keep_current_mapping(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().state.keep_current_mapping();
+        self.as_mut().sync_calibration_properties();
     }
 
     fn apply_telemetry(mut self: Pin<&mut Self>, telemetry: Telemetry) {
@@ -663,6 +885,39 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_pre_filter_text(pre_filter_text);
         self.as_mut().set_roll_captured(roll_captured);
         self.as_mut().set_config_loaded(config_loaded);
+
+        let (
+            gyro_x_axis,
+            gyro_y_axis,
+            gyro_invert_x,
+            gyro_invert_y,
+            gyro_gain_x,
+            gyro_gain_y,
+            gyro_skew_x_from_y,
+            gyro_skew_y_from_x,
+        ) = {
+            let this = self.as_ref();
+            let imu = &this.rust().state.imu;
+            (
+                QString::from(imu.gyro_x_axis.as_str()),
+                QString::from(imu.gyro_y_axis.as_str()),
+                imu.gyro_invert_x,
+                imu.gyro_invert_y,
+                imu.gyro_gain_x,
+                imu.gyro_gain_y,
+                imu.gyro_skew_x_from_y,
+                imu.gyro_skew_y_from_x,
+            )
+        };
+
+        self.as_mut().set_gyro_x_axis(gyro_x_axis);
+        self.as_mut().set_gyro_y_axis(gyro_y_axis);
+        self.as_mut().set_gyro_invert_x(gyro_invert_x);
+        self.as_mut().set_gyro_invert_y(gyro_invert_y);
+        self.as_mut().set_gyro_gain_x(gyro_gain_x);
+        self.as_mut().set_gyro_gain_y(gyro_gain_y);
+        self.as_mut().set_gyro_skew_x_from_y(gyro_skew_x_from_y);
+        self.as_mut().set_gyro_skew_y_from_x(gyro_skew_y_from_x);
     }
 
     fn sync_leap_properties(mut self: Pin<&mut Self>) {
@@ -770,31 +1025,40 @@ impl ffi::HandrailAppModel {
             review_text,
             can_apply,
             can_continue,
+            can_keep_current,
         ) = {
             let this = self.as_ref();
             let state = &this.rust().state;
             let calibration_stage = state.calibration_stage.as_ref();
-            let (prompt_title_text, prompt_instruction_text, can_apply, can_continue) =
-                match calibration_stage {
-                    Some(CalibrationStage::MappingLab { lab }) => (
-                        prompt_title(lab.current_prompt()).to_string(),
-                        prompt_instruction(lab.current_prompt()).to_string(),
-                        state.config_loaded && lab.can_apply(),
-                        state.config_loaded && lab.can_continue(),
-                    ),
-                    Some(CalibrationStage::Done) => (
-                        "Complete".to_string(),
-                        "Mapping recommendation has been applied.".to_string(),
-                        false,
-                        false,
-                    ),
-                    _ => (
-                        "Baseline".to_string(),
-                        "Start calibration to capture mapping prompts.".to_string(),
-                        false,
-                        false,
-                    ),
-                };
+            let (
+                prompt_title_text,
+                prompt_instruction_text,
+                can_apply,
+                can_continue,
+                can_keep_current,
+            ) = match calibration_stage {
+                Some(CalibrationStage::MappingLab { lab }) => (
+                    prompt_title(lab.current_prompt()).to_string(),
+                    prompt_instruction(lab.current_prompt()).to_string(),
+                    state.config_loaded && lab.can_apply(),
+                    state.config_loaded && lab.can_continue(),
+                    state.config_loaded && lab.can_keep_current(),
+                ),
+                Some(CalibrationStage::Done) => (
+                    "Complete".to_string(),
+                    "Mapping workflow complete.".to_string(),
+                    false,
+                    false,
+                    false,
+                ),
+                _ => (
+                    "Baseline".to_string(),
+                    "Start calibration to capture mapping prompts.".to_string(),
+                    false,
+                    false,
+                    false,
+                ),
+            };
 
             (
                 calibration_stage.is_some(),
@@ -810,6 +1074,7 @@ impl ffi::HandrailAppModel {
                 state.mapping_review_text(),
                 can_apply,
                 can_continue,
+                can_keep_current,
             )
         };
 
@@ -827,6 +1092,7 @@ impl ffi::HandrailAppModel {
             .set_mapping_review_text(QString::from(review_text.as_str()));
         self.as_mut().set_mapping_can_apply(can_apply);
         self.as_mut().set_mapping_can_continue(can_continue);
+        self.as_mut().set_mapping_can_keep_current(can_keep_current);
     }
 
     fn can_commit_config_change(mut self: Pin<&mut Self>) -> bool {

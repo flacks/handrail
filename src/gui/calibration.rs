@@ -74,6 +74,13 @@ impl MappingLabState {
     }
 
     pub fn can_apply(&self) -> bool {
+        matches!(
+            self.recommendation.as_ref(),
+            Some(recommendation) if recommendation.quality == MappingQuality::Good
+        )
+    }
+
+    pub fn can_keep_current(&self) -> bool {
         self.recommendation.is_some()
     }
 

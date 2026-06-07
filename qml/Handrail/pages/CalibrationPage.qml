@@ -74,7 +74,7 @@ ColumnLayout {
 
     GridLayout {
         Layout.fillWidth: true
-        columns: root.narrow ? 1 : 4
+        columns: root.narrow ? 1 : 5
         columnSpacing: 12
         rowSpacing: 12
 
@@ -99,6 +99,14 @@ ColumnLayout {
             Layout.fillWidth: true
             implicitHeight: 44
             onClicked: root.appModel.applyMappingRecommendation()
+        }
+
+        Button {
+            text: "Keep Current Mapping"
+            enabled: root.appModel.mapping_can_keep_current
+            Layout.fillWidth: true
+            implicitHeight: 44
+            onClicked: root.appModel.keepCurrentMapping()
         }
 
         Button {

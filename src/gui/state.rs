@@ -1,4 +1,6 @@
-use crate::config::{CustomPoseBinding, GestureConfig, ImuConfig, OperatingMode, PoseAction};
+use crate::config::{
+    CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode, PoseAction,
+};
 use crate::gui::calibration::{
     CalibrationStage, advance_calibration, mapping_baseline_text, recommendation_review_text,
 };
@@ -303,6 +305,78 @@ impl GuiState {
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
+    pub fn set_pointing_mode(&mut self, mode: PointingMode) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.pointing_mode = mode;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_x_axis(&mut self, axis: GyroAxis) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_x_axis = axis;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_y_axis(&mut self, axis: GyroAxis) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_y_axis = axis;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_invert_x(&mut self, inverted: bool) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_invert_x = inverted;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_invert_y(&mut self, inverted: bool) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_invert_y = inverted;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_gain_x(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_gain_x = value.clamp(0.25, 4.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_gain_y(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_gain_y = value.clamp(0.25, 4.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_skew_x_from_y(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_skew_x_from_y = value.clamp(-1.0, 1.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_gyro_skew_y_from_x(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.imu.gyro_skew_y_from_x = value.clamp(-1.0, 1.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
     pub fn reset_defaults(&mut self) -> Vec<Command> {
         if !self.config_writes_ready() {
             return Vec::new();
@@ -353,10 +427,24 @@ impl GuiState {
         let Some(recommendation) = lab.recommendation.as_ref() else {
             return Vec::new();
         };
+        if !lab.can_apply() {
+            return Vec::new();
+        }
 
         self.imu = recommendation.config.clone();
         self.calibration_stage = Some(CalibrationStage::Done);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn keep_current_mapping(&mut self) -> bool {
+        let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_ref() else {
+            return false;
+        };
+        if lab.recommendation.is_none() {
+            return false;
+        }
+        self.calibration_stage = Some(CalibrationStage::Done);
+        true
     }
 
     pub fn mapping_review_text(&self) -> String {
@@ -404,6 +492,17 @@ impl GuiState {
             self.new_binding_name.clone(),
             self.new_binding_action,
         )
+    }
+
+    pub fn remove_custom_binding(&mut self, index: usize) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        if index >= self.gestures.bindings.custom.len() {
+            return Vec::new();
+        }
+        self.gestures.bindings.custom.remove(index);
+        self.gesture_commands()
     }
 
     pub fn set_binding_action(&mut self, slot: BindingSlot, action: PoseAction) -> Vec<Command> {
@@ -711,6 +810,58 @@ mod tests {
     }
 
     #[test]
+    fn custom_pose_binding_can_change_action_and_remove_existing_binding() {
+        let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
+        state.add_custom_binding(0x1024, "Thumb pinch".into(), PoseAction::LeftClick);
+
+        let change = state.set_binding_action(BindingSlot::Custom(0), PoseAction::RightClick);
+        let Command::SetGestureConfig(changed) = &change[0] else {
+            panic!("expected gesture command");
+        };
+        assert!(matches!(
+            changed.bindings.custom[0].action,
+            PoseAction::RightClick
+        ));
+
+        let remove = state.remove_custom_binding(0);
+        let Command::SetGestureConfig(removed) = &remove[0] else {
+            panic!("expected gesture command");
+        };
+        assert!(removed.bindings.custom.is_empty());
+        assert!(matches!(remove[1], Command::SaveConfig { path: None }));
+    }
+
+    #[test]
+    fn manual_mapping_controls_update_imu_and_autosave() {
+        use crate::config::{GyroAxis, PointingMode};
+
+        let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
+
+        let mode = state.set_pointing_mode(PointingMode::ManualGyro);
+        let axis = state.set_gyro_x_axis(GyroAxis::X);
+        let invert = state.set_gyro_invert_y(true);
+        let gain = state.set_gyro_gain_x(1.75);
+        let skew = state.set_gyro_skew_y_from_x(-0.35);
+
+        assert_eq!(command_names(&mode), vec!["set_imu", "save"]);
+        assert_eq!(command_names(&axis), vec!["set_imu", "save"]);
+        assert_eq!(command_names(&invert), vec!["set_imu", "save"]);
+        assert_eq!(command_names(&gain), vec!["set_imu", "save"]);
+        assert_eq!(command_names(&skew), vec!["set_imu", "save"]);
+
+        let Command::SetImuConfig(sent) = &skew[0] else {
+            panic!("expected imu config command");
+        };
+        assert_eq!(sent.pointing_mode, PointingMode::ManualGyro);
+        assert_eq!(sent.gyro_x_axis, GyroAxis::X);
+        assert!(sent.gyro_invert_y);
+        assert_eq!(sent.gyro_gain_x, 1.75);
+        assert_eq!(sent.gyro_skew_y_from_x, -0.35);
+    }
+
+    #[test]
     fn myo_pointer_tuning_preserves_other_imu_fields_and_autosaves() {
         let mut state = GuiState::new();
         hydrate_default_config(&mut state);
@@ -773,6 +924,8 @@ mod tests {
 
     #[test]
     fn config_write_methods_emit_nothing_before_config_snapshot() {
+        use crate::config::{GyroAxis, PointingMode};
+
         let mut state = GuiState::new();
 
         assert!(state.set_source(DeviceKind::Myo, false).is_empty());
@@ -782,6 +935,15 @@ mod tests {
         assert!(state.set_one_euro_min_cutoff(0.8).is_empty());
         assert!(state.set_one_euro_beta(0.2).is_empty());
         assert!(state.set_max_delta(42.0).is_empty());
+        assert!(state.set_pointing_mode(PointingMode::ManualGyro).is_empty());
+        assert!(state.set_gyro_x_axis(GyroAxis::X).is_empty());
+        assert!(state.set_gyro_y_axis(GyroAxis::Z).is_empty());
+        assert!(state.set_gyro_invert_x(true).is_empty());
+        assert!(state.set_gyro_invert_y(true).is_empty());
+        assert!(state.set_gyro_gain_x(1.5).is_empty());
+        assert!(state.set_gyro_gain_y(1.5).is_empty());
+        assert!(state.set_gyro_skew_x_from_y(0.2).is_empty());
+        assert!(state.set_gyro_skew_y_from_x(0.2).is_empty());
         assert!(state.reset_defaults().is_empty());
         assert!(state.set_engagement_required(false).is_empty());
         assert!(state.set_safety_double_tap_disable(true).is_empty());
@@ -790,6 +952,7 @@ mod tests {
                 .add_custom_binding(0x1024, String::new(), PoseAction::LeftClick)
                 .is_empty()
         );
+        assert!(state.remove_custom_binding(0).is_empty());
         assert!(
             state
                 .set_binding_action(BindingSlot::Fist, PoseAction::RightClick)
@@ -835,6 +998,71 @@ mod tests {
             state.calibration_stage,
             Some(CalibrationStage::MappingLab { .. })
         ));
+    }
+
+    #[test]
+    fn weak_mapping_recommendation_does_not_apply() {
+        use crate::config::GyroAxis;
+        use crate::gui::calibration::MappingLabState;
+        use crate::myo_mapping::{MappingQuality, MappingRecommendation};
+
+        let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
+        let original_imu = state.imu.clone();
+        let mut recommended = original_imu.clone();
+        recommended.sensitivity = 0.42;
+        state.calibration_stage = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: 0,
+                samples: Vec::new(),
+                recommendation: Some(MappingRecommendation {
+                    config: recommended,
+                    quality: MappingQuality::WeakMovement,
+                    explanation: "movement too weak".into(),
+                    dominant_x_axis: GyroAxis::Y,
+                    dominant_y_axis: GyroAxis::Z,
+                }),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
+            },
+        });
+
+        let commands = state.apply_mapping_recommendation();
+
+        assert!(commands.is_empty());
+        assert_eq!(state.imu.sensitivity, original_imu.sensitivity);
+        assert!(matches!(
+            state.calibration_stage,
+            Some(CalibrationStage::MappingLab { .. })
+        ));
+    }
+
+    #[test]
+    fn qml_surfaces_custom_binding_and_manual_mapping_controls() {
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let mission = include_str!("../../qml/Handrail/pages/MissionControlPage.qml");
+        let calibration = include_str!("../../qml/Handrail/pages/CalibrationPage.qml");
+
+        for expected in [
+            "setCustomBindingAction",
+            "removeCustomBinding",
+            "Custom Pose Bindings",
+        ] {
+            assert!(gestures.contains(expected), "missing {expected}");
+        }
+        for expected in [
+            "setPointingMode",
+            "setGyroXAxis",
+            "setGyroYAxis",
+            "setGyroInvertX",
+            "commitGyroGainX",
+            "commitGyroSkewYFromX",
+        ] {
+            assert!(mission.contains(expected), "missing {expected}");
+        }
+        assert!(calibration.contains("keepCurrentMapping"));
+        assert!(calibration.contains("mapping_can_keep_current"));
+        assert!(calibration.contains("Keep Current Mapping"));
     }
 
     #[test]

@@ -14,6 +14,14 @@ Frame {
         return index < 0 ? 0 : index
     }
 
+    readonly property var customBindings: {
+        try {
+            return JSON.parse(root.appModel.custom_bindings_json)
+        } catch (error) {
+            return []
+        }
+    }
+
     readonly property var actions: [
         "none",
         "left_click",
@@ -148,6 +156,71 @@ Frame {
         }
 
         Label {
+            text: "Custom Pose Bindings"
+            color: Theme.muted
+            font.pixelSize: 12
+            font.letterSpacing: 1.2
+            Layout.fillWidth: true
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            enabled: root.appModel.config_loaded
+            opacity: enabled ? 1.0 : 0.45
+
+            Repeater {
+                model: root.customBindings
+
+                delegate: GridLayout {
+                    required property int index
+                    required property var modelData
+
+                    Layout.fillWidth: true
+                    columns: root.narrow ? 1 : 4
+                    columnSpacing: 10
+                    rowSpacing: 8
+
+                    Label {
+                        text: modelData.raw_hex
+                        color: Theme.cyan
+                        font.family: "monospace"
+                        Layout.fillWidth: true
+                    }
+
+                    Label {
+                        text: modelData.name
+                        color: Theme.text
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+
+                    ComboBox {
+                        model: root.actions
+                        currentIndex: root.actionIndex(modelData.action)
+                        Layout.fillWidth: true
+                        onActivated: root.appModel.setCustomBindingAction(index, root.actions[currentIndex])
+                    }
+
+                    Button {
+                        text: "Remove"
+                        implicitHeight: 40
+                        Layout.fillWidth: true
+                        onClicked: root.appModel.removeCustomBinding(index)
+                    }
+                }
+            }
+
+            Label {
+                visible: root.customBindings.length === 0
+                text: "No custom pose bindings yet. Add the last observed pose or enter a firmware hex code."
+                color: Theme.muted
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+        }
+
+        Label {
             text: "ADD CUSTOM POSE"
             color: Theme.muted
             font.pixelSize: 12
@@ -197,15 +270,6 @@ Frame {
                     nameField.text = ""
                 }
             }
-        }
-
-        Label {
-            text: root.appModel.custom_bindings_json
-            color: Theme.muted
-            font.family: "monospace"
-            font.pixelSize: 12
-            wrapMode: Text.WrapAnywhere
-            Layout.fillWidth: true
         }
     }
 }

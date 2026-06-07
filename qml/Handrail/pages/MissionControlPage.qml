@@ -10,6 +10,28 @@ ColumnLayout {
     required property var appModel
     property bool narrow: false
 
+    function optionIndex(options, value) {
+        for (let i = 0; i < options.length; i++) {
+            if (options[i].value === value) {
+                return i
+            }
+        }
+        return 0
+    }
+
+    readonly property var pointingModes: [
+        { label: "Canvas Gyro", value: "canvas_gyro" },
+        { label: "Canvas Gyro Auto-Level", value: "canvas_gyro_auto_level" },
+        { label: "Air Pointer", value: "air_pointer" },
+        { label: "Manual Gyro", value: "manual_gyro" }
+    ]
+
+    readonly property var gyroAxes: [
+        { label: "Gyro X", value: "x" },
+        { label: "Gyro Y", value: "y" },
+        { label: "Gyro Z", value: "z" }
+    ]
+
     spacing: Theme.gap
 
     GridLayout {
@@ -231,6 +253,113 @@ ColumnLayout {
                 rowSpacing: 12
                 enabled: root.appModel.config_loaded
                 opacity: enabled ? 1.0 : 0.45
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Label {
+                        text: "Pointing Mode"
+                        color: Theme.muted
+                        font.pixelSize: 12
+                    }
+
+                    ComboBox {
+                        Layout.fillWidth: true
+                        model: root.pointingModes
+                        textRole: "label"
+                        currentIndex: root.optionIndex(root.pointingModes, root.appModel.pointing_mode)
+                        onActivated: root.appModel.setPointingMode(root.pointingModes[currentIndex].value)
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Label {
+                        text: "Gyro X Axis"
+                        color: Theme.muted
+                        font.pixelSize: 12
+                    }
+
+                    ComboBox {
+                        Layout.fillWidth: true
+                        model: root.gyroAxes
+                        textRole: "label"
+                        currentIndex: root.optionIndex(root.gyroAxes, root.appModel.gyro_x_axis)
+                        onActivated: root.appModel.setGyroXAxis(root.gyroAxes[currentIndex].value)
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Label {
+                        text: "Gyro Y Axis"
+                        color: Theme.muted
+                        font.pixelSize: 12
+                    }
+
+                    ComboBox {
+                        Layout.fillWidth: true
+                        model: root.gyroAxes
+                        textRole: "label"
+                        currentIndex: root.optionIndex(root.gyroAxes, root.appModel.gyro_y_axis)
+                        onActivated: root.appModel.setGyroYAxis(root.gyroAxes[currentIndex].value)
+                    }
+                }
+
+                CheckBox {
+                    text: "Invert X"
+                    checked: root.appModel.gyro_invert_x
+                    Layout.fillWidth: true
+                    onClicked: root.appModel.setGyroInvertX(checked)
+                }
+
+                CheckBox {
+                    text: "Invert Y"
+                    checked: root.appModel.gyro_invert_y
+                    Layout.fillWidth: true
+                    onClicked: root.appModel.setGyroInvertY(checked)
+                }
+
+                FineSlider {
+                    label: "Gain X"
+                    value: root.appModel.gyro_gain_x
+                    from: 0.25
+                    to: 4.0
+                    stepSize: 0.05
+                    onCommitted: value => root.appModel.commitGyroGainX(value)
+                }
+
+                FineSlider {
+                    label: "Gain Y"
+                    value: root.appModel.gyro_gain_y
+                    from: 0.25
+                    to: 4.0
+                    stepSize: 0.05
+                    onCommitted: value => root.appModel.commitGyroGainY(value)
+                }
+
+                FineSlider {
+                    label: "Skew X From Y"
+                    value: root.appModel.gyro_skew_x_from_y
+                    from: -1.0
+                    to: 1.0
+                    stepSize: 0.05
+                    onCommitted: value => root.appModel.commitGyroSkewXFromY(value)
+                }
+
+                FineSlider {
+                    label: "Skew Y From X"
+                    value: root.appModel.gyro_skew_y_from_x
+                    from: -1.0
+                    to: 1.0
+                    stepSize: 0.05
+                    onCommitted: value => root.appModel.commitGyroSkewYFromX(value)
+                }
 
                 FineSlider {
                     label: "Speed"
