@@ -143,4 +143,154 @@ ColumnLayout {
             }
         }
     }
+
+    Frame {
+        Layout.fillWidth: true
+        padding: 16
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.panel
+            border.color: Theme.panelRaised
+            border.width: 1
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 14
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Label {
+                    text: "MYO POINTER LAB"
+                    color: Theme.text
+                    font.pixelSize: 18
+                    font.bold: true
+                    font.letterSpacing: 1.1
+                    Layout.fillWidth: true
+                }
+
+                StatusChip {
+                    text: root.appModel.pointing_mode
+                    accent: root.appModel.roll_captured ? Theme.green : Theme.amber
+                }
+            }
+
+            Label {
+                visible: !root.appModel.config_loaded
+                text: "Waiting for daemon config before enabling pointer tuning."
+                color: Theme.amber
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: root.narrow ? 1 : 2
+                columnSpacing: 12
+                rowSpacing: 12
+                enabled: root.appModel.config_loaded
+                opacity: enabled ? 1.0 : 0.45
+
+                FineSlider {
+                    label: "Speed"
+                    value: root.appModel.sensitivity
+                    from: 0.02
+                    to: 0.60
+                    stepSize: 0.01
+                    onCommitted: value => root.appModel.commitSensitivity(value)
+                }
+
+                FineSlider {
+                    label: "Deadzone"
+                    value: root.appModel.deadzone
+                    from: 0
+                    to: 80
+                    stepSize: 1
+                    onCommitted: value => root.appModel.commitDeadzone(value)
+                }
+
+                FineSlider {
+                    label: "Sharpness"
+                    value: root.appModel.sharpness
+                    from: 1.0
+                    to: 2.2
+                    stepSize: 0.01
+                    onCommitted: value => root.appModel.commitSharpness(value)
+                }
+
+                FineSlider {
+                    label: "Smoothness"
+                    value: root.appModel.smoothness
+                    from: 0.05
+                    to: 3.0
+                    stepSize: 0.05
+                    onCommitted: value => root.appModel.commitSmoothness(value)
+                }
+
+                FineSlider {
+                    label: "Fast-Move Responsiveness"
+                    value: root.appModel.fast_move_responsiveness
+                    from: 0
+                    to: 0.40
+                    stepSize: 0.01
+                    onCommitted: value => root.appModel.commitFastMoveResponsiveness(value)
+                }
+
+                FineSlider {
+                    label: "Max Step"
+                    value: root.appModel.max_step
+                    from: 10
+                    to: 180
+                    stepSize: 1
+                    onCommitted: value => root.appModel.commitMaxStep(value)
+                }
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: root.narrow ? 1 : 3
+                columnSpacing: 12
+                rowSpacing: 12
+
+                MetricCard {
+                    label: "Gyro"
+                    value: root.appModel.gyro_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Accel"
+                    value: root.appModel.accel_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Roll"
+                    value: root.appModel.roll_text
+                    accent: root.appModel.roll_captured ? Theme.green : Theme.amber
+                }
+
+                MetricCard {
+                    label: "Roll Confidence"
+                    value: root.appModel.roll_confidence_text
+                    accent: root.appModel.roll_captured ? Theme.green : Theme.amber
+                }
+
+                MetricCard {
+                    label: "Gravity"
+                    value: root.appModel.gravity_text
+                    accent: Theme.cyan
+                }
+
+                MetricCard {
+                    label: "Pre-Filter"
+                    value: root.appModel.pre_filter_text
+                    accent: Theme.cyan
+                }
+            }
+        }
+    }
 }

@@ -85,6 +85,7 @@ pub struct GuiState {
     pub last_raw_telemetry: String,
     pub last_leap_preview: Option<LeapPreviewTelemetry>,
     pub last_leap_primitives: Option<LeapPrimitiveTelemetry>,
+    pub config_loaded: bool,
     pub autosave_enabled: bool,
     pub new_binding_hex: String,
     pub new_binding_name: String,
@@ -109,6 +110,7 @@ impl GuiState {
             last_raw_telemetry: "-".into(),
             last_leap_preview: None,
             last_leap_primitives: None,
+            config_loaded: false,
             autosave_enabled: true,
             new_binding_hex: "0x0400".into(),
             new_binding_name: String::new(),
@@ -174,6 +176,7 @@ impl GuiState {
             Telemetry::ConfigSnapshot(snapshot) => {
                 self.imu = snapshot.imu;
                 self.gestures = snapshot.gestures;
+                self.config_loaded = true;
             }
             Telemetry::RawTelemetry(raw) => self.apply_raw_telemetry(raw),
         }
@@ -196,6 +199,36 @@ impl GuiState {
 
     pub fn set_source(&mut self, source: DeviceKind, enabled: bool) -> Vec<Command> {
         source_toggle_commands(source, enabled, self.autosave_enabled)
+    }
+
+    pub fn set_sensitivity(&mut self, value: f32) -> Vec<Command> {
+        self.imu.sensitivity = value.clamp(0.02, 0.60);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_deadzone(&mut self, value: f32) -> Vec<Command> {
+        self.imu.deadzone_deg_s = value.clamp(0.0, 80.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_curve_exponent(&mut self, value: f32) -> Vec<Command> {
+        self.imu.curve_exponent = value.clamp(1.0, 2.2);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_one_euro_min_cutoff(&mut self, value: f32) -> Vec<Command> {
+        self.imu.one_euro_min_cutoff = value.clamp(0.05, 3.0);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_one_euro_beta(&mut self, value: f32) -> Vec<Command> {
+        self.imu.one_euro_beta = value.clamp(0.0, 0.40);
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
+    }
+
+    pub fn set_max_delta(&mut self, value: f32) -> Vec<Command> {
+        self.imu.max_delta = value.clamp(10.0, 180.0).round() as i32;
+        imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn reset_defaults(&mut self) -> Vec<Command> {
@@ -432,5 +465,49 @@ mod tests {
         };
         assert!(sent.require_unlock);
         assert!(!sent.engagement_required);
+    }
+
+    #[test]
+    fn myo_pointer_tuning_preserves_other_imu_fields_and_autosaves() {
+        let mut state = GuiState::new();
+        state.imu.roll_calibration_valid = true;
+        state.imu.roll_calibration_rad = 1.25;
+
+        let commands = state.set_sensitivity(0.33);
+
+        let Command::SetImuConfig(sent) = &commands[0] else {
+            panic!("expected imu config command");
+        };
+        assert_eq!(sent.sensitivity, 0.33);
+        assert!(sent.roll_calibration_valid);
+        assert_eq!(sent.roll_calibration_rad, 1.25);
+        assert!(matches!(commands[1], Command::SaveConfig { path: None }));
+    }
+
+    #[test]
+    fn max_step_rounds_to_integer_without_zero_reset() {
+        let mut state = GuiState::new();
+
+        let commands = state.set_max_delta(42.7);
+
+        let Command::SetImuConfig(sent) = &commands[0] else {
+            panic!("expected imu config command");
+        };
+        assert_eq!(sent.max_delta, 43);
+    }
+
+    #[test]
+    fn config_snapshot_marks_pointer_tuning_ready() {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        let mut state = GuiState::new();
+        assert!(!state.config_loaded);
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+
+        assert!(state.config_loaded);
     }
 }
