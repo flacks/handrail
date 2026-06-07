@@ -238,6 +238,14 @@ impl GuiState {
         self.gesture_commands()
     }
 
+    pub fn set_pose_hold_ms(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
+        self.gestures.pose_hold_ms = value.clamp(50.0, 2000.0).round() as u64;
+        self.gesture_commands()
+    }
+
     pub fn set_mode(&mut self, mode: OperatingMode) -> Vec<Command> {
         self.mode = mode;
         mode_commands(mode)
@@ -797,6 +805,22 @@ mod tests {
     }
 
     #[test]
+    fn pose_hold_mutation_sends_gesture_config_and_autosave() {
+        let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
+        state.gestures.require_unlock = true;
+
+        let commands = state.set_pose_hold_ms(240.0);
+
+        let Command::SetGestureConfig(sent) = &commands[0] else {
+            panic!("expected first command to set gesture config");
+        };
+        assert_eq!(sent.pose_hold_ms, 240);
+        assert!(sent.require_unlock);
+        assert!(matches!(commands[1], Command::SaveConfig { path: None }));
+    }
+
+    #[test]
     fn custom_pose_binding_defaults_empty_name_from_hex() {
         let mut state = GuiState::new();
         hydrate_default_config(&mut state);
@@ -1053,6 +1077,9 @@ mod tests {
             "removeCustomBinding",
             "Custom Pose Bindings",
             "Use Last Pose",
+            "Pose Hold",
+            "pose_hold_ms",
+            "commitPoseHoldMs",
         ] {
             assert!(gestures.contains(expected), "missing {expected}");
         }
@@ -1071,6 +1098,7 @@ mod tests {
             "last_interaction_text",
             "raw_channel_text",
             "quaternion_text",
+            "Recenter / Capture Roll",
         ] {
             assert!(mission.contains(expected), "missing {expected}");
         }

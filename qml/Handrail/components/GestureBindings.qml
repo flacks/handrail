@@ -108,6 +108,16 @@ Frame {
                 Layout.fillWidth: true
                 onClicked: root.appModel.setSafetyDoubleTapDisable(checked)
             }
+
+            FineSlider {
+                label: "Pose Hold"
+                value: root.appModel.pose_hold_ms
+                from: 50
+                to: 2000
+                stepSize: 10
+                Layout.columnSpan: root.narrow ? 1 : 2
+                onCommitted: value => root.appModel.commitPoseHoldMs(value)
+            }
         }
 
         GridLayout {

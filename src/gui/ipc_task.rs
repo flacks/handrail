@@ -24,6 +24,8 @@ pub async fn run_ipc_loop(
     mut command_rx: mpsc::Receiver<Command>,
     telemetry_tx: mpsc::Sender<Telemetry>,
 ) {
+    let mut pending_commands = VecDeque::new();
+
     loop {
         if command_rx.is_closed() {
             return;
@@ -31,7 +33,13 @@ pub async fn run_ipc_loop(
 
         match UnixStream::connect(&socket_path).await {
             Ok(stream) => {
-                run_connected_ipc(stream, &mut command_rx, &telemetry_tx).await;
+                run_connected_ipc(
+                    stream,
+                    &mut command_rx,
+                    &telemetry_tx,
+                    &mut pending_commands,
+                )
+                .await;
             }
             Err(_) => {}
         }
@@ -63,6 +71,7 @@ async fn run_connected_ipc(
     stream: UnixStream,
     command_rx: &mut mpsc::Receiver<Command>,
     telemetry_tx: &mpsc::Sender<Telemetry>,
+    pending_commands: &mut VecDeque<Command>,
 ) {
     let (read_half, write_half) = stream.into_split();
     let mut reader = read_half.compat();
@@ -75,18 +84,17 @@ async fn run_connected_ipc(
     }
 
     let mut snapshot_loaded = false;
-    let mut pending_commands = VecDeque::new();
 
     loop {
         while snapshot_loaded {
-            let Some(command) = pending_commands.pop_front() else {
+            let Some(message) = pending_commands.front().map(ipc::build_command) else {
                 break;
             };
-            let message = ipc::build_command(&command);
             if ipc::write_message(&mut writer, message).await.is_err() {
                 notify_ipc_disconnected(telemetry_tx).await;
                 return;
             }
+            pending_commands.pop_front();
         }
 
         tokio::select! {
@@ -110,15 +118,7 @@ async fn run_connected_ipc(
             command = command_rx.recv() => {
                 match command {
                     Some(command) => {
-                        if snapshot_loaded {
-                            let message = ipc::build_command(&command);
-                            if ipc::write_message(&mut writer, message).await.is_err() {
-                                notify_ipc_disconnected(telemetry_tx).await;
-                                return;
-                            }
-                        } else {
-                            pending_commands.push_back(command);
-                        }
+                        pending_commands.push_back(command);
                     }
                     None => return,
                 }
@@ -256,6 +256,74 @@ mod tests {
                 .await
                 .expect("queued command after snapshot")
                 .expect("read queued command");
+        assert!(matches!(second, Command::SaveConfig { path: None }));
+
+        loop_task.abort();
+        drop(command_tx);
+        drop(listener);
+        let _ = std::fs::remove_file(socket_path);
+    }
+
+    #[tokio::test]
+    async fn ipc_loop_preserves_queued_commands_when_connection_drops_before_snapshot() {
+        let socket_path = unique_socket_path();
+        let listener = UnixListener::bind(&socket_path).expect("bind test socket");
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (telemetry_tx, _telemetry_rx) = mpsc::channel(4);
+
+        let loop_task = tokio::spawn(run_ipc_loop(socket_path.clone(), command_rx, telemetry_tx));
+        let (stream, _) = listener
+            .accept()
+            .await
+            .expect("accept first IPC connection");
+        let mut reader = stream.compat();
+
+        let first = ipc::read_command(&mut reader)
+            .await
+            .expect("read first snapshot command");
+        assert!(matches!(first, Command::RequestSnapshot));
+
+        command_tx
+            .send(Command::SaveConfig { path: None })
+            .await
+            .expect("queue command before snapshot");
+        let command_tx_for_backpressure = command_tx.clone();
+        let second_send =
+            tokio::spawn(async move { command_tx_for_backpressure.send(Command::Recenter).await });
+        tokio::time::timeout(Duration::from_millis(200), second_send)
+            .await
+            .expect("command receiver consumed first pending command")
+            .expect("second send task joined")
+            .expect("queue backpressure marker command");
+
+        drop(reader);
+
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("reconnect after first pre-snapshot disconnect")
+            .expect("accept second IPC connection");
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = read_half.compat();
+        let mut writer = write_half.compat_write();
+
+        let first = ipc::read_command(&mut reader)
+            .await
+            .expect("read second snapshot command");
+        assert!(matches!(first, Command::RequestSnapshot));
+
+        let snapshot = ipc::build_telemetry(&Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+        ipc::write_message(&mut writer, snapshot)
+            .await
+            .expect("write second config snapshot");
+
+        let second =
+            tokio::time::timeout(Duration::from_millis(200), ipc::read_command(&mut reader))
+                .await
+                .expect("preserved command after reconnect snapshot")
+                .expect("read preserved command");
         assert!(matches!(second, Command::SaveConfig { path: None }));
 
         loop_task.abort();

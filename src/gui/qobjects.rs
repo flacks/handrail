@@ -77,6 +77,7 @@ pub mod ffi {
         #[qproperty(bool, connected)]
         #[qproperty(bool, engagement_required)]
         #[qproperty(bool, safety_double_tap_disable)]
+        #[qproperty(i32, pose_hold_ms)]
         #[qproperty(QString, fist_action)]
         #[qproperty(QString, fingers_spread_action)]
         #[qproperty(QString, wave_in_action)]
@@ -183,6 +184,10 @@ pub mod ffi {
         #[qinvokable]
         #[cxx_name = "setSafetyDoubleTapDisable"]
         fn update_safety_double_tap_disable(self: Pin<&mut HandrailAppModel>, enabled: bool);
+
+        #[qinvokable]
+        #[cxx_name = "commitPoseHoldMs"]
+        fn update_pose_hold_ms(self: Pin<&mut HandrailAppModel>, value: f32);
 
         #[qinvokable]
         #[cxx_name = "setBuiltInBinding"]
@@ -295,6 +300,7 @@ pub struct HandrailAppModelRust {
     connected: bool,
     engagement_required: bool,
     safety_double_tap_disable: bool,
+    pose_hold_ms: i32,
     fist_action: QString,
     fingers_spread_action: QString,
     wave_in_action: QString,
@@ -377,6 +383,7 @@ impl Default for HandrailAppModelRust {
             connected: false,
             engagement_required: state.gestures.engagement_required,
             safety_double_tap_disable: state.gestures.safety_double_tap_disable,
+            pose_hold_ms: state.gestures.pose_hold_ms as i32,
             fist_action: QString::from(format_pose_action(state.gestures.bindings.fist)),
             fingers_spread_action: QString::from(format_pose_action(
                 state.gestures.bindings.fingers_spread,
@@ -662,6 +669,16 @@ impl ffi::HandrailAppModel {
             .rust_mut()
             .state
             .set_safety_double_tap_disable(enabled);
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_pose_hold_ms(mut self: Pin<&mut Self>, value: f32) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.set_pose_hold_ms(value);
         self.as_mut().sync_gesture_properties();
         self.send_commands(commands);
     }
@@ -1030,6 +1047,7 @@ impl ffi::HandrailAppModel {
         let (
             engagement_required,
             safety_double_tap_disable,
+            pose_hold_ms,
             fist_action,
             fingers_spread_action,
             wave_in_action,
@@ -1044,6 +1062,7 @@ impl ffi::HandrailAppModel {
             (
                 state.gestures.engagement_required,
                 state.gestures.safety_double_tap_disable,
+                state.gestures.pose_hold_ms as i32,
                 QString::from(format_pose_action(bindings.fist)),
                 QString::from(format_pose_action(bindings.fingers_spread)),
                 QString::from(format_pose_action(bindings.wave_in)),
@@ -1062,6 +1081,7 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_engagement_required(engagement_required);
         self.as_mut()
             .set_safety_double_tap_disable(safety_double_tap_disable);
+        self.as_mut().set_pose_hold_ms(pose_hold_ms);
         self.as_mut().set_fist_action(fist_action);
         self.as_mut()
             .set_fingers_spread_action(fingers_spread_action);
@@ -1617,6 +1637,7 @@ fn device_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GestureConfig;
     use crate::ipc::ImuTelemetry;
     use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPreviewTelemetry};
 
@@ -1697,6 +1718,16 @@ mod tests {
         );
         assert_eq!(rest_text(None), "unknown");
         assert_eq!(arm_sign_text(None), "x --, y --");
+    }
+
+    #[test]
+    fn default_model_exposes_pose_hold_ms() {
+        let model = HandrailAppModelRust::default();
+
+        assert_eq!(
+            model.pose_hold_ms,
+            GestureConfig::default().pose_hold_ms as i32
+        );
     }
 
     #[test]

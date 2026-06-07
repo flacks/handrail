@@ -156,7 +156,7 @@ ColumnLayout {
                 }
 
                 Button {
-                    text: "Recenter"
+                    text: "Recenter / Capture Roll"
                     Layout.fillWidth: true
                     implicitHeight: 44
                     onClicked: root.appModel.recenter()
