@@ -243,23 +243,36 @@ impl GuiState {
         )
     }
 
-    pub fn add_custom_binding(&mut self) -> Vec<Command> {
-        let Some(raw_hex) = parse_hex_u16(&self.new_binding_hex) else {
-            return Vec::new();
-        };
-        let name = if self.new_binding_name.is_empty() {
+    pub fn add_custom_binding(
+        &mut self,
+        raw_hex: u16,
+        name: String,
+        action: PoseAction,
+    ) -> Vec<Command> {
+        let name = if name.is_empty() {
             format!("pose_{:#06x}", raw_hex)
         } else {
-            self.new_binding_name.clone()
+            name
         };
         self.gestures.bindings.custom.push(CustomPoseBinding {
             raw_hex,
             name,
-            action: self.new_binding_action,
+            action,
         });
         self.new_binding_hex.clear();
         self.new_binding_name.clear();
         self.gesture_commands()
+    }
+
+    pub fn add_new_custom_binding(&mut self) -> Vec<Command> {
+        let Some(raw_hex) = parse_hex_u16(&self.new_binding_hex) else {
+            return Vec::new();
+        };
+        self.add_custom_binding(
+            raw_hex,
+            self.new_binding_name.clone(),
+            self.new_binding_action,
+        )
     }
 
     pub fn set_binding_action(&mut self, slot: BindingSlot, action: PoseAction) -> Vec<Command> {
@@ -340,6 +353,39 @@ fn parse_hex_u16(value: &str) -> Option<u16> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     u16::from_str_radix(hex, 16).ok()
+}
+
+pub fn parse_pose_hex(value: &str) -> Option<u16> {
+    parse_hex_u16(value)
+}
+
+pub fn parse_pose_action(value: &str) -> PoseAction {
+    match value {
+        "none" => PoseAction::None,
+        "left_click" => PoseAction::LeftClick,
+        "right_click" => PoseAction::RightClick,
+        "middle_click" => PoseAction::MiddleClick,
+        "left_button_hold" => PoseAction::LeftButtonHold,
+        "scroll_up" => PoseAction::ScrollUp,
+        "scroll_down" => PoseAction::ScrollDown,
+        "recenter" => PoseAction::Recenter,
+        "engage_pointer" => PoseAction::EngagePointer,
+        _ => PoseAction::None,
+    }
+}
+
+pub fn format_pose_action(action: PoseAction) -> &'static str {
+    match action {
+        PoseAction::None => "none",
+        PoseAction::LeftClick => "left_click",
+        PoseAction::RightClick => "right_click",
+        PoseAction::MiddleClick => "middle_click",
+        PoseAction::LeftButtonHold => "left_button_hold",
+        PoseAction::ScrollUp => "scroll_up",
+        PoseAction::ScrollDown => "scroll_down",
+        PoseAction::Recenter => "recenter",
+        PoseAction::EngagePointer => "engage_pointer",
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +514,23 @@ mod tests {
         };
         assert!(sent.require_unlock);
         assert!(!sent.engagement_required);
+    }
+
+    #[test]
+    fn custom_pose_binding_defaults_empty_name_from_hex() {
+        let mut state = GuiState::new();
+
+        let commands = state.add_custom_binding(0x1024, String::new(), PoseAction::LeftClick);
+
+        let Command::SetGestureConfig(sent) = &commands[0] else {
+            panic!("expected gesture command");
+        };
+        assert_eq!(sent.bindings.custom[0].raw_hex, 0x1024);
+        assert_eq!(sent.bindings.custom[0].name, "pose_0x1024");
+        assert!(matches!(
+            sent.bindings.custom[0].action,
+            PoseAction::LeftClick
+        ));
     }
 
     #[test]

@@ -16,6 +16,7 @@ fn main() {
                 .qml_file("qml/Handrail/Main.qml")
                 .qml_file(QmlFile::from("qml/Handrail/Theme.qml").singleton(true))
                 .qml_file("qml/Handrail/components/FineSlider.qml")
+                .qml_file("qml/Handrail/components/GestureBindings.qml")
                 .qml_file("qml/Handrail/components/LeapPreview.qml")
                 .qml_file("qml/Handrail/components/MetricCard.qml")
                 .qml_file("qml/Handrail/components/StatusChip.qml")
@@ -28,6 +29,7 @@ fn main() {
         println!("cargo:rerun-if-changed=qml/Handrail/Main.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/Theme.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/FineSlider.qml");
+        println!("cargo:rerun-if-changed=qml/Handrail/components/GestureBindings.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/LeapPreview.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/MetricCard.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/StatusChip.qml");

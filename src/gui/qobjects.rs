@@ -1,5 +1,7 @@
 use crate::config::OperatingMode;
-use crate::gui::state::GuiState;
+use crate::gui::state::{
+    BindingSlot, GuiState, format_pose_action, parse_pose_action, parse_pose_hex,
+};
 use crate::ipc::{Command, Telemetry};
 use crate::spatial::{DeviceKind, DeviceState, LeapPreviewTelemetry, LeapPrimitiveTelemetry};
 use core::pin::Pin;
@@ -56,6 +58,14 @@ pub mod ffi {
         #[qproperty(bool, myo_enabled)]
         #[qproperty(bool, leap_enabled)]
         #[qproperty(bool, connected)]
+        #[qproperty(bool, engagement_required)]
+        #[qproperty(bool, safety_double_tap_disable)]
+        #[qproperty(QString, fist_action)]
+        #[qproperty(QString, fingers_spread_action)]
+        #[qproperty(QString, wave_in_action)]
+        #[qproperty(QString, wave_out_action)]
+        #[qproperty(QString, last_pose_hex_text)]
+        #[qproperty(QString, custom_bindings_json)]
         type HandrailAppModel = super::HandrailAppModelRust;
 
         #[qinvokable]
@@ -97,6 +107,27 @@ pub mod ffi {
         #[qinvokable]
         #[cxx_name = "commitMaxStep"]
         fn update_max_step(self: Pin<&mut HandrailAppModel>, value: f32);
+
+        #[qinvokable]
+        #[cxx_name = "setEngagementRequired"]
+        fn update_engagement_required(self: Pin<&mut HandrailAppModel>, required: bool);
+
+        #[qinvokable]
+        #[cxx_name = "setSafetyDoubleTapDisable"]
+        fn update_safety_double_tap_disable(self: Pin<&mut HandrailAppModel>, enabled: bool);
+
+        #[qinvokable]
+        #[cxx_name = "setBuiltInBinding"]
+        fn set_built_in_binding(self: Pin<&mut HandrailAppModel>, slot: &QString, action: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "addCustomBinding"]
+        fn add_custom_binding(
+            self: Pin<&mut HandrailAppModel>,
+            raw_hex: &QString,
+            name: &QString,
+            action: &QString,
+        );
     }
 
     impl cxx_qt::Initialize for HandrailAppModel {}
@@ -140,6 +171,14 @@ pub struct HandrailAppModelRust {
     myo_enabled: bool,
     leap_enabled: bool,
     connected: bool,
+    engagement_required: bool,
+    safety_double_tap_disable: bool,
+    fist_action: QString,
+    fingers_spread_action: QString,
+    wave_in_action: QString,
+    wave_out_action: QString,
+    last_pose_hex_text: QString,
+    custom_bindings_json: QString,
     leap_preview_source_generation: u64,
     command_tx: Option<mpsc::Sender<Command>>,
     state: GuiState,
@@ -189,6 +228,16 @@ impl Default for HandrailAppModelRust {
             myo_enabled: true,
             leap_enabled: false,
             connected: false,
+            engagement_required: state.gestures.engagement_required,
+            safety_double_tap_disable: state.gestures.safety_double_tap_disable,
+            fist_action: QString::from(format_pose_action(state.gestures.bindings.fist)),
+            fingers_spread_action: QString::from(format_pose_action(
+                state.gestures.bindings.fingers_spread,
+            )),
+            wave_in_action: QString::from(format_pose_action(state.gestures.bindings.wave_in)),
+            wave_out_action: QString::from(format_pose_action(state.gestures.bindings.wave_out)),
+            last_pose_hex_text: QString::from(state.new_binding_hex.as_str()),
+            custom_bindings_json: QString::from("[]"),
             leap_preview_source_generation: 0,
             command_tx: None,
             state,
@@ -306,11 +355,75 @@ impl ffi::HandrailAppModel {
         self.send_commands(commands);
     }
 
+    pub fn update_engagement_required(mut self: Pin<&mut Self>, required: bool) {
+        let commands = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .set_engagement_required(required);
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn update_safety_double_tap_disable(mut self: Pin<&mut Self>, enabled: bool) {
+        let commands = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .set_safety_double_tap_disable(enabled);
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn set_built_in_binding(mut self: Pin<&mut Self>, slot: &QString, action: &QString) {
+        let slot = match slot.to_string().as_str() {
+            "fist" => BindingSlot::Fist,
+            "fingers_spread" => BindingSlot::FingersSpread,
+            "wave_in" => BindingSlot::WaveIn,
+            "wave_out" => BindingSlot::WaveOut,
+            _ => {
+                self.as_mut()
+                    .set_connection_status(QString::from("invalid gesture slot"));
+                return;
+            }
+        };
+
+        let commands = self
+            .as_mut()
+            .rust_mut()
+            .state
+            .set_binding_action(slot, parse_pose_action(&action.to_string()));
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
+    pub fn add_custom_binding(
+        mut self: Pin<&mut Self>,
+        raw_hex: &QString,
+        name: &QString,
+        action: &QString,
+    ) {
+        let Some(raw_hex) = parse_pose_hex(&raw_hex.to_string()) else {
+            self.as_mut()
+                .set_connection_status(QString::from("invalid custom pose hex"));
+            return;
+        };
+
+        let commands = self.as_mut().rust_mut().state.add_custom_binding(
+            raw_hex,
+            name.to_string(),
+            parse_pose_action(&action.to_string()),
+        );
+        self.as_mut().sync_gesture_properties();
+        self.send_commands(commands);
+    }
+
     fn apply_telemetry(mut self: Pin<&mut Self>, telemetry: Telemetry) {
         self.as_mut().rust_mut().state.apply_telemetry(telemetry);
         self.as_mut().sync_task4_properties();
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
+        self.as_mut().sync_gesture_properties();
     }
 
     fn sync_task4_properties(mut self: Pin<&mut Self>) {
@@ -473,6 +586,51 @@ impl ffi::HandrailAppModel {
             .set_leap_detector_summary(QString::from(diagnostics.summary.as_str()));
     }
 
+    fn sync_gesture_properties(mut self: Pin<&mut Self>) {
+        let (
+            engagement_required,
+            safety_double_tap_disable,
+            fist_action,
+            fingers_spread_action,
+            wave_in_action,
+            wave_out_action,
+            last_pose_hex_text,
+            custom_bindings_json,
+        ) = {
+            let this = self.as_ref();
+            let state = &this.rust().state;
+            let bindings = &state.gestures.bindings;
+
+            (
+                state.gestures.engagement_required,
+                state.gestures.safety_double_tap_disable,
+                QString::from(format_pose_action(bindings.fist)),
+                QString::from(format_pose_action(bindings.fingers_spread)),
+                QString::from(format_pose_action(bindings.wave_in)),
+                QString::from(format_pose_action(bindings.wave_out)),
+                QString::from(
+                    state
+                        .last_pose_hex
+                        .map(|raw| format!("{:#06x}", raw))
+                        .unwrap_or_else(|| state.new_binding_hex.clone())
+                        .as_str(),
+                ),
+                QString::from(custom_bindings_json(state).as_str()),
+            )
+        };
+
+        self.as_mut().set_engagement_required(engagement_required);
+        self.as_mut()
+            .set_safety_double_tap_disable(safety_double_tap_disable);
+        self.as_mut().set_fist_action(fist_action);
+        self.as_mut()
+            .set_fingers_spread_action(fingers_spread_action);
+        self.as_mut().set_wave_in_action(wave_in_action);
+        self.as_mut().set_wave_out_action(wave_out_action);
+        self.as_mut().set_last_pose_hex_text(last_pose_hex_text);
+        self.as_mut().set_custom_bindings_json(custom_bindings_json);
+    }
+
     fn can_commit_pointer_tuning(mut self: Pin<&mut Self>) -> bool {
         if self.as_ref().rust().state.config_loaded {
             return true;
@@ -508,6 +666,7 @@ impl cxx_qt::Initialize for ffi::HandrailAppModel {
         self.as_mut().sync_task4_properties();
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
+        self.as_mut().sync_gesture_properties();
 
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
@@ -724,6 +883,40 @@ fn percent_text(value: Option<f32>) -> String {
     value
         .map(|value| format!("{:.0}%", value * 100.0))
         .unwrap_or_else(|| "---%".to_string())
+}
+
+fn custom_bindings_json(state: &GuiState) -> String {
+    let mut out = String::from("[");
+    for (index, binding) in state.gestures.bindings.custom.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"raw_hex\":\"");
+        out.push_str(format!("{:#06x}", binding.raw_hex).as_str());
+        out.push_str("\",\"name\":\"");
+        out.push_str(escape_json_string(binding.name.as_str()).as_str());
+        out.push_str("\",\"action\":\"");
+        out.push_str(format_pose_action(binding.action));
+        out.push_str("\"}");
+    }
+    out.push(']');
+    out
+}
+
+fn escape_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(format!("\\u{:04x}", ch as u32).as_str()),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 fn rgba_to_bmp_data_url(pixels: &[u8], width: u32, height: u32, frame: u64, eye: u32) -> String {

@@ -50,6 +50,11 @@ ColumnLayout {
         detectorSummary: root.appModel.leap_detector_summary
     }
 
+    GestureBindings {
+        appModel: root.appModel
+        narrow: root.narrow
+    }
+
     Frame {
         Layout.fillWidth: true
         padding: 16
