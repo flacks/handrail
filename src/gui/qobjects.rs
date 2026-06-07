@@ -330,10 +330,10 @@ impl Default for HandrailAppModelRust {
         Self {
             connection_status: QString::from("booting"),
             active_mode: QString::from(OperatingMode::Disabled.as_str()),
-            myo_state: QString::from("unknown"),
-            leap_state: QString::from("unknown"),
-            myo_message: QString::from("waiting for daemon"),
-            leap_message: QString::from("waiting for daemon"),
+            myo_state: QString::from("waiting"),
+            leap_state: QString::from("waiting"),
+            myo_message: QString::from("waiting for daemon device status"),
+            leap_message: QString::from("waiting for daemon device status"),
             leap_preview_source_left: QString::from(""),
             leap_preview_source_right: QString::from(""),
             leap_frame_text: QString::from(
@@ -1627,8 +1627,8 @@ fn device_summary(
             enabled: !matches!(device.state, DeviceState::Disabled),
         },
         None => DeviceSummary {
-            state: QString::from("unknown"),
-            message: QString::from("waiting for daemon"),
+            state: QString::from("waiting"),
+            message: QString::from("waiting for daemon device status"),
             enabled: default_enabled,
         },
     }
@@ -1728,6 +1728,36 @@ mod tests {
             model.pose_hold_ms,
             GestureConfig::default().pose_hold_ms as i32
         );
+    }
+
+    #[test]
+    fn missing_device_summary_reports_waiting_status() {
+        let model = HandrailAppModelRust::default();
+        let enabled = device_summary(None, true);
+        let disabled = device_summary(None, false);
+
+        assert_eq!(model.myo_state.to_string(), "waiting");
+        assert_eq!(model.leap_state.to_string(), "waiting");
+        assert_eq!(
+            model.myo_message.to_string(),
+            "waiting for daemon device status"
+        );
+        assert_eq!(
+            model.leap_message.to_string(),
+            "waiting for daemon device status"
+        );
+        assert_eq!(enabled.state.to_string(), "waiting");
+        assert_eq!(
+            enabled.message.to_string(),
+            "waiting for daemon device status"
+        );
+        assert!(enabled.enabled);
+        assert_eq!(disabled.state.to_string(), "waiting");
+        assert_eq!(
+            disabled.message.to_string(),
+            "waiting for daemon device status"
+        );
+        assert!(!disabled.enabled);
     }
 
     #[test]

@@ -33,7 +33,7 @@ Frame {
         }
 
         Label {
-            text: root.text.toUpperCase()
+            text: Theme.titleCase(root.text)
             color: Theme.text
             font.pixelSize: 11
             font.letterSpacing: 1.2

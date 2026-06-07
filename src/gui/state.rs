@@ -1122,6 +1122,53 @@ mod tests {
     }
 
     #[test]
+    fn qml_surfaces_compact_lab_polish_and_safe_source_controls() {
+        let main = include_str!("../../qml/Handrail/Main.qml");
+        let theme = include_str!("../../qml/Handrail/Theme.qml");
+        let metric = include_str!("../../qml/Handrail/components/MetricCard.qml");
+        let status_chip = include_str!("../../qml/Handrail/components/StatusChip.qml");
+        let scenario_card = include_str!("../../qml/Handrail/components/ScenarioCard.qml");
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let mission = include_str!("../../qml/Handrail/pages/MissionControlPage.qml");
+        let scenario = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        assert!(main.contains("title: \"Handrail Lab\""));
+        assert!(!main.contains("Handrail Futurist Lab"));
+        assert!(main.contains("wheelBoost"));
+        assert!(main.contains("Spatial Input Telemetry And Calibration Shell"));
+        assert!(!main.contains("implicitHeight: 180"));
+
+        assert!(theme.contains("function titleCase"));
+        assert!(metric.contains("leftPadding: 36"));
+        assert!(status_chip.contains("Theme.titleCase"));
+        assert!(!status_chip.contains("toUpperCase()"));
+        assert!(!scenario_card.contains("toUpperCase()"));
+
+        for expected in [
+            "Gesture Bindings",
+            "Custom Pose Bindings",
+            "Add Custom Pose",
+        ] {
+            assert!(gestures.contains(expected), "missing {expected}");
+        }
+        assert!(!gestures.contains("GESTURE BINDINGS"));
+        assert!(!gestures.contains("ADD CUSTOM POSE"));
+
+        assert!(mission.contains("readonly property bool hasAppModel"));
+        assert!(mission.contains("readonly property string myoSourceText"));
+        assert!(mission.contains("readonly property string leapSourceText"));
+        assert!(mission.contains("function toggleSource"));
+        assert!(mission.contains("Myo Pointer Lab"));
+        assert!(!mission.contains("MYO POINTER LAB"));
+
+        assert!(scenario.contains("Scenario Lab"));
+        assert!(!scenario.contains("SCENARIO LAB"));
+        assert!(leap.contains("Leap Infrared Preview"));
+        assert!(!leap.contains("LEAP INFRARED PREVIEW"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 

@@ -64,7 +64,7 @@ Frame {
                 spacing: 4
 
                 Label {
-                    text: "SCENARIO LAB"
+                    text: "Scenario Lab"
                     color: Theme.text
                     font.pixelSize: root.narrow ? 18 : 20
                     font.bold: true
@@ -74,7 +74,7 @@ Frame {
                 }
 
                 Label {
-                    text: "Responsive cockpit checks for hand, pointer, and mode behavior. Cards update from live telemetry."
+                    text: "Responsive Cockpit Checks For Hand, Pointer, And Mode Behavior. Cards Update From Live Telemetry."
                     color: Theme.muted
                     font.pixelSize: 13
                     wrapMode: Text.WordWrap
@@ -111,7 +111,7 @@ Frame {
 
         Label {
             visible: root.scenarioCards.length === 0
-            text: "No scenario telemetry available yet."
+            text: "No Scenario Telemetry Available Yet."
             color: Theme.amber
             wrapMode: Text.WordWrap
             Layout.fillWidth: true

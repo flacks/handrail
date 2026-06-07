@@ -20,45 +20,32 @@ ApplicationWindow {
     }
 
     ScrollView {
+        id: scrollView
+
         anchors.fill: parent
         contentWidth: availableWidth
+        property real wheelBoost: 88
+
+        WheelHandler {
+            target: null
+            onWheel: event => {
+                const flickable = scrollView.contentItem
+                const maxY = Math.max(0, flickable.contentHeight - flickable.height)
+                if (maxY <= 0) {
+                    return
+                }
+                flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY - event.angleDelta.y / 120 * scrollView.wheelBoost))
+                event.accepted = true
+            }
+        }
 
         ColumnLayout {
-            width: Math.max(360, window.width)
+            width: Math.max(360, scrollView.availableWidth)
             spacing: Theme.gap
-
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: 180
-                color: Theme.canvas
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: Math.max(20, Math.min(44, window.width * 0.05))
-                    spacing: 10
-
-                    Label {
-                        text: "Handrail Futurist Lab"
-                        color: Theme.text
-                        font.pixelSize: window.width < 620 ? 30 : 42
-                        font.bold: true
-                        wrapMode: Text.WordWrap
-                        Layout.fillWidth: true
-                    }
-
-                    Label {
-                        text: "Spatial input telemetry and calibration shell"
-                        color: Theme.muted
-                        font.pixelSize: 16
-                        wrapMode: Text.WordWrap
-                        Layout.fillWidth: true
-                    }
-                }
-            }
 
             Loader {
                 Layout.fillWidth: true
-                Layout.margins: Math.max(16, Math.min(36, window.width * 0.04))
+                Layout.margins: Math.max(12, Math.min(24, window.width * 0.025))
                 sourceComponent: appModel.calibration_active ? calibrationComponent : missionComponent
             }
 
@@ -84,7 +71,20 @@ ApplicationWindow {
 
             Item {
                 Layout.fillHeight: true
-                Layout.minimumHeight: 24
+                Layout.minimumHeight: 8
+            }
+
+            Label {
+                text: "Handrail Lab // Spatial Input Telemetry And Calibration Shell"
+                color: Theme.muted
+                opacity: 0.72
+                font.pixelSize: 11
+                font.letterSpacing: 1.2
+                horizontalAlignment: Text.AlignRight
+                Layout.fillWidth: true
+                Layout.leftMargin: Math.max(12, Math.min(24, window.width * 0.025))
+                Layout.rightMargin: Math.max(12, Math.min(24, window.width * 0.025))
+                Layout.bottomMargin: 16
             }
         }
     }

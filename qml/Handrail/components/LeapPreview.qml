@@ -8,14 +8,14 @@ Frame {
 
     property string leftSource: ""
     property string rightSource: ""
-    property string frameText: "waiting"
-    property string presenceText: "unknown"
+    property string frameText: "Waiting"
+    property string presenceText: "Unknown"
     property string centroidText: "--,--"
-    property string absenceReason: "no Leap primitive detector frame yet"
+    property string absenceReason: "No Leap Primitive Detector Frame Yet"
     property string signalText: "------"
     property string coverageText: "---%"
     property string thresholdText: "---"
-    property string detectorSummary: "no Leap primitive detector frame yet"
+    property string detectorSummary: "No Leap Primitive Detector Frame Yet"
 
     Layout.fillWidth: true
     padding: 16
@@ -36,7 +36,7 @@ Frame {
             spacing: 10
 
             Label {
-                text: "LEAP INFRARED PREVIEW"
+                text: "Leap Infrared Preview"
                 color: Theme.text
                 font.pixelSize: 18
                 font.bold: true
@@ -103,14 +103,14 @@ Frame {
         }
 
         Label {
-            text: root.detectorSummary
+            text: Theme.titleCase(root.detectorSummary)
             color: Theme.text
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
 
         Label {
-            text: root.absenceReason
+            text: Theme.titleCase(root.absenceReason)
             color: Theme.muted
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
@@ -144,7 +144,7 @@ Frame {
 
         Label {
             anchors.centerIn: parent
-            text: parent.imageSource === "" ? "waiting for raw Leap preview" : parent.title
+            text: parent.imageSource === "" ? "Waiting For Raw Leap Preview" : Theme.titleCase(parent.title)
             color: parent.imageSource === "" ? Theme.muted : Theme.cyan
             font.pixelSize: 12
             font.letterSpacing: 1.0

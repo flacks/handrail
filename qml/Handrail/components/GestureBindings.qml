@@ -14,6 +14,10 @@ Frame {
         return index < 0 ? 0 : index
     }
 
+    function actionLabel(value) {
+        return Theme.titleCase(value)
+    }
+
     readonly property var customBindings: {
         try {
             return JSON.parse(root.appModel.custom_bindings_json)
@@ -35,7 +39,10 @@ Frame {
     ]
 
     Layout.fillWidth: true
-    padding: 16
+    topPadding: 16
+    rightPadding: 16
+    bottomPadding: 16
+    leftPadding: 36
 
     background: Rectangle {
         radius: Theme.radius
@@ -63,7 +70,7 @@ Frame {
             spacing: 10
 
             Label {
-                text: "GESTURE BINDINGS"
+                text: "Gesture Bindings"
                 color: Theme.text
                 font.pixelSize: 18
                 font.bold: true
@@ -81,7 +88,7 @@ Frame {
 
         Label {
             visible: !root.appModel.config_loaded
-            text: "Waiting for daemon config before enabling gesture writes."
+            text: "Waiting For Daemon Config Before Enabling Gesture Writes."
             color: Theme.amber
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
@@ -143,7 +150,7 @@ Frame {
                     spacing: 6
 
                     Label {
-                        text: modelData.label.toUpperCase()
+                        text: Theme.titleCase(modelData.label)
                         color: Theme.muted
                         font.pixelSize: 12
                         font.letterSpacing: 1.2
@@ -152,7 +159,12 @@ Frame {
                     ComboBox {
                         Layout.fillWidth: true
                         model: root.actions
+                        displayText: root.actionLabel(currentText)
                         currentIndex: root.actionIndex(modelData.value)
+                        delegate: ItemDelegate {
+                            width: parent ? parent.width : 0
+                            text: root.actionLabel(modelData)
+                        }
                         onActivated: root.appModel.setBuiltInBinding(modelData.slot, root.actions[currentIndex])
                     }
                 }
@@ -207,8 +219,13 @@ Frame {
 
                     ComboBox {
                         model: root.actions
+                        displayText: root.actionLabel(currentText)
                         currentIndex: root.actionIndex(modelData.action)
                         Layout.fillWidth: true
+                        delegate: ItemDelegate {
+                            width: parent ? parent.width : 0
+                            text: root.actionLabel(modelData)
+                        }
                         onActivated: root.appModel.setCustomBindingAction(index, root.actions[currentIndex])
                     }
 
@@ -223,7 +240,7 @@ Frame {
 
             Label {
                 visible: root.customBindings.length === 0
-                text: "No custom pose bindings yet. Add the last observed pose or enter a firmware hex code."
+                text: "No Custom Pose Bindings Yet. Add The Last Observed Pose Or Enter A Firmware Hex Code."
                 color: Theme.muted
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
@@ -231,7 +248,7 @@ Frame {
         }
 
         Label {
-            text: "ADD CUSTOM POSE"
+            text: "Add Custom Pose"
             color: Theme.muted
             font.pixelSize: 12
             font.letterSpacing: 1.2
@@ -265,7 +282,7 @@ Frame {
 
             TextField {
                 id: nameField
-                placeholderText: "optional name"
+                placeholderText: "Optional Name"
                 color: Theme.text
                 selectByMouse: true
                 Layout.fillWidth: true
@@ -274,8 +291,13 @@ Frame {
             ComboBox {
                 id: customActionField
                 model: root.actions
+                displayText: root.actionLabel(currentText)
                 currentIndex: root.actionIndex("left_click")
                 Layout.fillWidth: true
+                delegate: ItemDelegate {
+                    width: parent ? parent.width : 0
+                    text: root.actionLabel(modelData)
+                }
             }
 
             Button {

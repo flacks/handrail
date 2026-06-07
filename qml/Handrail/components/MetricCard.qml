@@ -12,7 +12,10 @@ Frame {
 
     Layout.fillWidth: true
     implicitHeight: Math.max(88, content.implicitHeight + 28)
-    padding: 14
+    topPadding: 14
+    rightPadding: 16
+    bottomPadding: 14
+    leftPadding: 36
 
     background: Rectangle {
         radius: Theme.radius
@@ -37,7 +40,7 @@ Frame {
         spacing: 8
 
         Label {
-            text: root.label.toUpperCase()
+            text: Theme.titleCase(root.label)
             color: Theme.muted
             font.pixelSize: 12
             font.letterSpacing: 1.4

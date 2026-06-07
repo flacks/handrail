@@ -9,6 +9,17 @@ ColumnLayout {
 
     required property var appModel
     property bool narrow: false
+    readonly property bool hasAppModel: root.appModel !== undefined && root.appModel !== null
+    readonly property bool myoSourceEnabled: root.hasAppModel && root.appModel.myo_enabled
+    readonly property bool leapSourceEnabled: root.hasAppModel && root.appModel.leap_enabled
+    readonly property string myoSourceText: root.myoSourceEnabled ? "Myo Off" : "Myo On"
+    readonly property string leapSourceText: root.leapSourceEnabled ? "Leap Off" : "Leap On"
+
+    function toggleSource(source, enabled) {
+        if (root.hasAppModel) {
+            root.appModel.setSourceEnabled(source, enabled)
+        }
+    }
 
     function optionIndex(options, value) {
         for (let i = 0; i < options.length; i++) {
@@ -107,7 +118,7 @@ ColumnLayout {
                 }
 
                 Label {
-                    text: root.appModel.battery_text === "--" ? "Myo battery --" : "Myo battery " + root.appModel.battery_text
+                    text: root.appModel.battery_text === "--" ? "Myo Battery --" : "Myo Battery " + root.appModel.battery_text
                     color: Theme.muted
                     font.pixelSize: 13
                     Layout.fillWidth: true
@@ -138,21 +149,21 @@ ColumnLayout {
                 }
 
                 Button {
-                    text: root.appModel.myo_enabled ? "Myo Off" : "Myo On"
-                    enabled: root.appModel.config_loaded
+                    text: root.myoSourceText
+                    enabled: root.hasAppModel && root.appModel.config_loaded
                     opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
-                    onClicked: root.appModel.setSourceEnabled("myo", !root.appModel.myo_enabled)
+                    onClicked: root.toggleSource("myo", !root.myoSourceEnabled)
                 }
 
                 Button {
-                    text: root.appModel.leap_enabled ? "Leap Off" : "Leap On"
-                    enabled: root.appModel.config_loaded
+                    text: root.leapSourceText
+                    enabled: root.hasAppModel && root.appModel.config_loaded
                     opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
-                    onClicked: root.appModel.setSourceEnabled("leap", !root.appModel.leap_enabled)
+                    onClicked: root.toggleSource("leap", !root.leapSourceEnabled)
                 }
 
                 Button {
@@ -197,14 +208,14 @@ ColumnLayout {
                 rowSpacing: 12
 
                 Label {
-                    text: "Myo: " + root.appModel.myo_message
+                    text: Theme.titleCase("Myo: " + root.appModel.myo_message)
                     color: Theme.muted
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
 
                 Label {
-                    text: "Leap: " + root.appModel.leap_message
+                    text: Theme.titleCase("Leap: " + root.appModel.leap_message)
                     color: Theme.muted
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
@@ -233,7 +244,7 @@ ColumnLayout {
                 spacing: 10
 
                 Label {
-                    text: "MYO POINTER LAB"
+                    text: "Myo Pointer Lab"
                     color: Theme.text
                     font.pixelSize: 18
                     font.bold: true
@@ -249,7 +260,7 @@ ColumnLayout {
 
             Label {
                 visible: !root.appModel.config_loaded
-                text: "Waiting for daemon config before enabling pointer tuning."
+                text: "Waiting For Daemon Config Before Enabling Pointer Tuning."
                 color: Theme.amber
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

@@ -15,4 +15,25 @@ QtObject {
     readonly property color panelGlass: "#10232c"
     readonly property int gap: 16
     readonly property int radius: 18
+
+    function titleCase(value) {
+        const acronyms = {
+            "ipc": "IPC",
+            "myo": "Myo",
+            "leap": "Leap",
+            "imu": "IMU",
+            "v4l2": "V4L2"
+        }
+        return String(value || "")
+            .replace(/_/g, " ")
+            .split(/\s+/)
+            .map(word => {
+                const lower = word.toLowerCase()
+                if (acronyms[lower] !== undefined) {
+                    return acronyms[lower]
+                }
+                return lower.length === 0 ? "" : lower[0].toUpperCase() + lower.slice(1)
+            })
+            .join(" ")
+    }
 }

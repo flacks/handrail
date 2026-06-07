@@ -114,7 +114,7 @@ Frame {
             }
 
             Label {
-                text: root.status.toUpperCase() + " / " + root.detail
+                text: Theme.titleCase(root.status) + " / " + Theme.titleCase(root.detail)
                 color: Theme.text
                 opacity: 0.86
                 font.pixelSize: 12
