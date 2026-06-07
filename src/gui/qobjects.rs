@@ -107,6 +107,10 @@ pub mod ffi {
         fn save_config(self: Pin<&mut HandrailAppModel>);
 
         #[qinvokable]
+        #[cxx_name = "resetDefaults"]
+        fn reset_defaults(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
         #[cxx_name = "commitSensitivity"]
         fn update_sensitivity(self: Pin<&mut HandrailAppModel>, value: f32);
 
@@ -429,6 +433,17 @@ impl ffi::HandrailAppModel {
             return;
         }
         let commands = self.as_ref().rust().state.save_config_commands();
+        self.send_commands(commands);
+    }
+
+    pub fn reset_defaults(mut self: Pin<&mut Self>) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
+        let commands = self.as_mut().rust_mut().state.reset_defaults();
+        self.as_mut().sync_myo_pointer_properties();
+        self.as_mut().sync_gesture_properties();
         self.send_commands(commands);
     }
 

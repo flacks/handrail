@@ -93,9 +93,13 @@ impl MappingLabState {
     }
 
     pub fn record(&mut self, imu: &ImuTelemetry) {
+        if self.recommendation.is_some() {
+            return;
+        }
+
         let gyro = bias_corrected_gyro(imu);
         if self.current_prompt() != MappingPrompt::HoldStill
-            && gyro_magnitude(gyro) < MIN_MAPPING_CAPTURE_MAGNITUDE
+            && (!imu.engaged || imu.at_rest || gyro_magnitude(gyro) < MIN_MAPPING_CAPTURE_MAGNITUDE)
         {
             return;
         }
@@ -353,6 +357,51 @@ mod tests {
 
         assert_eq!(lab.samples.len(), 1);
         assert_eq!(lab.samples[0].gyro, [9.0, 23.0, -8.0]);
+    }
+
+    #[test]
+    fn movement_prompt_ignores_at_rest_frames() {
+        let mut lab = MappingLabState::new();
+        let imu = ImuTelemetry {
+            at_rest: true,
+            ..test_imu()
+        };
+
+        lab.record(&imu);
+
+        assert!(lab.samples.is_empty());
+    }
+
+    #[test]
+    fn movement_prompt_ignores_non_engaged_frames() {
+        let mut lab = MappingLabState::new();
+        let imu = ImuTelemetry {
+            engaged: false,
+            ..test_imu()
+        };
+
+        lab.record(&imu);
+
+        assert!(lab.samples.is_empty());
+    }
+
+    #[test]
+    fn mapping_lab_stops_recording_after_recommendation_exists() {
+        let mut lab = MappingLabState::new();
+        let mut config = ImuConfig::default();
+        config.gyro_gain_x = 1.25;
+        lab.recommendation = Some(MappingRecommendation {
+            config,
+            quality: MappingQuality::Good,
+            explanation: "ready".into(),
+            dominant_x_axis: GyroAxis::Y,
+            dominant_y_axis: GyroAxis::Z,
+        });
+
+        lab.record(&test_imu());
+
+        assert!(lab.samples.is_empty());
+        assert!(lab.recommendation.is_some());
     }
 
     #[test]

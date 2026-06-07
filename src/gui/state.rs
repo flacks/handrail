@@ -1057,6 +1057,7 @@ mod tests {
             "setGyroInvertX",
             "commitGyroGainX",
             "commitGyroSkewYFromX",
+            "resetDefaults",
         ] {
             assert!(mission.contains(expected), "missing {expected}");
         }

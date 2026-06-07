@@ -172,6 +172,15 @@ ColumnLayout {
                 }
 
                 Button {
+                    text: "Reset Defaults"
+                    enabled: root.appModel.config_loaded
+                    opacity: enabled ? 1.0 : 0.45
+                    Layout.fillWidth: true
+                    implicitHeight: 44
+                    onClicked: root.appModel.resetDefaults()
+                }
+
+                Button {
                     text: "Start Calibration"
                     enabled: root.appModel.config_loaded
                     opacity: enabled ? 1.0 : 0.45
