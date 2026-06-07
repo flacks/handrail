@@ -16,7 +16,7 @@ ApplicationWindow {
     color: Theme.canvas
 
     HandrailAppModel {
-        id: appModel
+        id: handrailModel
     }
 
     ScrollView {
@@ -24,7 +24,9 @@ ApplicationWindow {
 
         anchors.fill: parent
         contentWidth: availableWidth
-        property real wheelBoost: 88
+        property real wheelBoost: 220
+        property real wheelStepBoost: wheelBoost
+        property real wheelPixelBoost: 4
 
         WheelHandler {
             target: null
@@ -34,7 +36,12 @@ ApplicationWindow {
                 if (maxY <= 0) {
                     return
                 }
-                flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY - event.angleDelta.y / 120 * scrollView.wheelBoost))
+                const pixelDelta = event.pixelDelta.y
+                const wheelDelta = pixelDelta !== 0 ? pixelDelta * scrollView.wheelPixelBoost : event.angleDelta.y / 120 * scrollView.wheelStepBoost
+                if (wheelDelta === 0) {
+                    return
+                }
+                flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY - wheelDelta))
                 event.accepted = true
             }
         }
@@ -46,14 +53,14 @@ ApplicationWindow {
             Loader {
                 Layout.fillWidth: true
                 Layout.margins: Math.max(12, Math.min(24, window.width * 0.025))
-                sourceComponent: appModel.calibration_active ? calibrationComponent : missionComponent
+                sourceComponent: handrailModel.calibration_active ? calibrationComponent : missionComponent
             }
 
             Component {
                 id: missionComponent
 
                 MissionControlPage {
-                    appModel: appModel
+                    appModel: handrailModel
                     narrow: window.width < 620
                     width: window.width
                 }
@@ -63,7 +70,7 @@ ApplicationWindow {
                 id: calibrationComponent
 
                 CalibrationPage {
-                    appModel: appModel
+                    appModel: handrailModel
                     narrow: window.width < 620
                     width: window.width
                 }

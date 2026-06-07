@@ -1169,6 +1169,25 @@ mod tests {
     }
 
     #[test]
+    fn qml_surfaces_runtime_uat_regressions() {
+        let main = include_str!("../../qml/Handrail/Main.qml");
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+
+        assert!(main.contains("id: handrailModel"));
+        assert!(main.contains("handrailModel.calibration_active"));
+        assert!(main.contains("appModel: handrailModel"));
+        assert!(!main.contains("appModel: appModel"));
+
+        assert!(main.contains("wheelPixelBoost"));
+        assert!(main.contains("event.pixelDelta.y"));
+        assert!(main.contains("wheelStepBoost"));
+
+        assert!(gestures.contains("id: separatorBlock"));
+        assert!(gestures.contains("Layout.topMargin: 10"));
+        assert!(gestures.contains("Layout.bottomMargin: 10"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 

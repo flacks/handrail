@@ -171,10 +171,21 @@ Frame {
             }
         }
 
-        Rectangle {
+        Item {
+            id: separatorBlock
+
             Layout.fillWidth: true
-            height: 1
-            color: Theme.panelRaised
+            Layout.topMargin: 10
+            Layout.bottomMargin: 10
+            implicitHeight: 1
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: 1
+                color: Theme.panelRaised
+            }
         }
 
         Label {
