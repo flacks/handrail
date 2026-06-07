@@ -1,7 +1,7 @@
 use crate::config::OperatingMode;
 use crate::gui::state::GuiState;
 use crate::ipc::{Command, Telemetry};
-use crate::spatial::{DeviceKind, DeviceState};
+use crate::spatial::{DeviceKind, DeviceState, LeapPreviewTelemetry, LeapPrimitiveTelemetry};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -25,6 +25,17 @@ pub mod ffi {
         #[qproperty(QString, leap_state)]
         #[qproperty(QString, myo_message)]
         #[qproperty(QString, leap_message)]
+        #[qproperty(QString, leap_preview_source_left)]
+        #[qproperty(QString, leap_preview_source_right)]
+        #[qproperty(QString, leap_frame_text)]
+        #[qproperty(QString, leap_presence_text)]
+        #[qproperty(QString, leap_centroid_text)]
+        #[qproperty(QString, leap_confidence_text)]
+        #[qproperty(QString, leap_absence_reason)]
+        #[qproperty(QString, leap_signal_text)]
+        #[qproperty(QString, leap_coverage_text)]
+        #[qproperty(QString, leap_threshold_text)]
+        #[qproperty(QString, leap_detector_summary)]
         #[qproperty(QString, battery_text)]
         #[qproperty(f32, sensitivity)]
         #[qproperty(f32, deadzone)]
@@ -98,6 +109,17 @@ pub struct HandrailAppModelRust {
     leap_state: QString,
     myo_message: QString,
     leap_message: QString,
+    leap_preview_source_left: QString,
+    leap_preview_source_right: QString,
+    leap_frame_text: QString,
+    leap_presence_text: QString,
+    leap_centroid_text: QString,
+    leap_confidence_text: QString,
+    leap_absence_reason: QString,
+    leap_signal_text: QString,
+    leap_coverage_text: QString,
+    leap_threshold_text: QString,
+    leap_detector_summary: QString,
     battery_text: QString,
     sensitivity: f32,
     deadzone: f32,
@@ -118,6 +140,7 @@ pub struct HandrailAppModelRust {
     myo_enabled: bool,
     leap_enabled: bool,
     connected: bool,
+    leap_preview_source_generation: u64,
     command_tx: Option<mpsc::Sender<Command>>,
     state: GuiState,
 }
@@ -133,6 +156,19 @@ impl Default for HandrailAppModelRust {
             leap_state: QString::from("unknown"),
             myo_message: QString::from("waiting for daemon"),
             leap_message: QString::from("waiting for daemon"),
+            leap_preview_source_left: QString::from(""),
+            leap_preview_source_right: QString::from(""),
+            leap_frame_text: QString::from(
+                "FRAME ------  SRC ----x----  PREVIEW ---x---  THRESH ---",
+            ),
+            leap_presence_text: QString::from("unknown"),
+            leap_centroid_text: QString::from("--,--"),
+            leap_confidence_text: QString::from("---%"),
+            leap_absence_reason: QString::from("no Leap primitive detector frame yet"),
+            leap_signal_text: QString::from("------"),
+            leap_coverage_text: QString::from("---%"),
+            leap_threshold_text: QString::from("---"),
+            leap_detector_summary: QString::from("no Leap primitive detector frame yet"),
             battery_text: QString::from("--"),
             sensitivity: state.imu.sensitivity,
             deadzone: state.imu.deadzone_deg_s,
@@ -153,9 +189,20 @@ impl Default for HandrailAppModelRust {
             myo_enabled: true,
             leap_enabled: false,
             connected: false,
+            leap_preview_source_generation: 0,
             command_tx: None,
             state,
         }
+    }
+}
+
+impl HandrailAppModelRust {
+    fn refresh_leap_preview_sources(&mut self) -> Option<LeapPreviewSources> {
+        leap_preview_sources_for_generation(
+            self.state.last_leap_preview.as_ref(),
+            self.state.leap_preview_generation,
+            &mut self.leap_preview_source_generation,
+        )
     }
 }
 
@@ -263,6 +310,7 @@ impl ffi::HandrailAppModel {
         self.as_mut().rust_mut().state.apply_telemetry(telemetry);
         self.as_mut().sync_task4_properties();
         self.as_mut().sync_myo_pointer_properties();
+        self.as_mut().sync_leap_properties();
     }
 
     fn sync_task4_properties(mut self: Pin<&mut Self>) {
@@ -385,6 +433,46 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_config_loaded(config_loaded);
     }
 
+    fn sync_leap_properties(mut self: Pin<&mut Self>) {
+        let (preview_sources, frame_text, diagnostics) = {
+            let mut rust = self.as_mut().rust_mut();
+            let preview_sources = rust.refresh_leap_preview_sources();
+            let state = &rust.state;
+            let preview = state.last_leap_preview.as_ref();
+            let primitive = state.last_leap_primitives.as_ref();
+
+            (
+                preview_sources,
+                QString::from(leap_frame_text(preview).as_str()),
+                leap_diagnostic_texts(primitive),
+            )
+        };
+
+        if let Some(sources) = preview_sources {
+            self.as_mut()
+                .set_leap_preview_source_left(QString::from(sources.left.as_str()));
+            self.as_mut()
+                .set_leap_preview_source_right(QString::from(sources.right.as_str()));
+        }
+        self.as_mut().set_leap_frame_text(frame_text);
+        self.as_mut()
+            .set_leap_presence_text(QString::from(diagnostics.presence.as_str()));
+        self.as_mut()
+            .set_leap_centroid_text(QString::from(diagnostics.centroid.as_str()));
+        self.as_mut()
+            .set_leap_confidence_text(QString::from(diagnostics.confidence.as_str()));
+        self.as_mut()
+            .set_leap_absence_reason(QString::from(diagnostics.absence_reason.as_str()));
+        self.as_mut()
+            .set_leap_signal_text(QString::from(diagnostics.signal.as_str()));
+        self.as_mut()
+            .set_leap_coverage_text(QString::from(diagnostics.coverage.as_str()));
+        self.as_mut()
+            .set_leap_threshold_text(QString::from(diagnostics.threshold.as_str()));
+        self.as_mut()
+            .set_leap_detector_summary(QString::from(diagnostics.summary.as_str()));
+    }
+
     fn can_commit_pointer_tuning(mut self: Pin<&mut Self>) -> bool {
         if self.as_ref().rust().state.config_loaded {
             return true;
@@ -419,6 +507,7 @@ impl cxx_qt::Initialize for ffi::HandrailAppModel {
         self.as_mut().rust_mut().command_tx = Some(command_tx);
         self.as_mut().sync_task4_properties();
         self.as_mut().sync_myo_pointer_properties();
+        self.as_mut().sync_leap_properties();
 
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
@@ -469,6 +558,264 @@ fn format_vec4(value: Option<[f32; 4]>) -> String {
         .unwrap_or_else(|| "--.--, --.--, --.--, --.--".to_string())
 }
 
+struct LeapPreviewSources {
+    left: String,
+    right: String,
+}
+
+fn leap_preview_sources_for_generation(
+    preview: Option<&LeapPreviewTelemetry>,
+    generation: u64,
+    last_generation: &mut u64,
+) -> Option<LeapPreviewSources> {
+    let Some(preview) = preview else {
+        if *last_generation == 0 {
+            return None;
+        }
+
+        *last_generation = 0;
+        return Some(LeapPreviewSources {
+            left: String::new(),
+            right: String::new(),
+        });
+    };
+
+    if generation != 0 && generation == *last_generation {
+        return None;
+    }
+
+    *last_generation = generation;
+    Some(LeapPreviewSources {
+        left: leap_preview_source(preview, true),
+        right: leap_preview_source(preview, false),
+    })
+}
+
+struct LeapDiagnosticTexts {
+    presence: String,
+    centroid: String,
+    confidence: String,
+    absence_reason: String,
+    signal: String,
+    coverage: String,
+    threshold: String,
+    summary: String,
+}
+
+fn leap_diagnostic_texts(primitive: Option<&LeapPrimitiveTelemetry>) -> LeapDiagnosticTexts {
+    LeapDiagnosticTexts {
+        presence: leap_presence_text(primitive),
+        centroid: leap_centroid_text(primitive),
+        confidence: percent_text(primitive.map(|primitive| primitive.confidence)),
+        absence_reason: leap_absence_reason(primitive),
+        signal: primitive
+            .map(|primitive| primitive.signal_pixels.to_string())
+            .unwrap_or_else(|| "------".to_string()),
+        coverage: percent_text(primitive.map(|primitive| primitive.coverage)),
+        threshold: primitive
+            .map(|primitive| primitive.threshold.to_string())
+            .unwrap_or_else(|| "---".to_string()),
+        summary: leap_detector_summary(primitive),
+    }
+}
+
+fn leap_preview_source(preview: &LeapPreviewTelemetry, left: bool) -> String {
+    let pixels = if left {
+        &preview.left_rgba
+    } else {
+        &preview.right_rgba
+    };
+    rgba_to_bmp_data_url(
+        pixels,
+        preview.preview_width,
+        preview.preview_height,
+        preview.frame,
+        if left { 1 } else { 2 },
+    )
+}
+
+fn leap_frame_text(preview: Option<&LeapPreviewTelemetry>) -> String {
+    preview
+        .map(|preview| {
+            format!(
+                "FRAME {:>6}  SRC {:>4}x{:<4}  PREVIEW {:>3}x{:<3}  THRESH {:>3}",
+                preview.frame,
+                preview.source_width,
+                preview.source_height,
+                preview.preview_width,
+                preview.preview_height,
+                preview.threshold,
+            )
+        })
+        .unwrap_or_else(|| "FRAME ------  SRC ----x----  PREVIEW ---x---  THRESH ---".to_string())
+}
+
+fn leap_presence_text(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    primitive
+        .map(|primitive| {
+            if primitive.presence {
+                "present".to_string()
+            } else {
+                "absent".to_string()
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn leap_centroid_text(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    primitive
+        .filter(|primitive| primitive.presence)
+        .map(|primitive| format!("{:.2},{:.2}", primitive.centroid_x, primitive.centroid_y))
+        .unwrap_or_else(|| "--,--".to_string())
+}
+
+fn leap_absence_reason(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    match primitive {
+        Some(primitive) if primitive.presence => "hand present".to_string(),
+        Some(primitive) => primitive
+            .absent_reason
+            .map(|reason| reason.as_str().to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        None => "no Leap primitive detector frame yet".to_string(),
+    }
+}
+
+fn leap_detector_summary(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+    let Some(primitive) = primitive else {
+        return "no Leap primitive detector frame yet".to_string();
+    };
+
+    if primitive.presence {
+        let bounds = primitive
+            .bounding_box
+            .map(|bounds| {
+                format!(
+                    "bbox {}:{}-{}:{}",
+                    bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y
+                )
+            })
+            .unwrap_or_else(|| "bbox --:---:--".to_string());
+
+        format!(
+            "frame {:>6}, present, signal {:>6}, {}, mean {:>5.1}, max {:>3}",
+            primitive.frame,
+            primitive.signal_pixels,
+            bounds,
+            primitive.mean_luma,
+            primitive.max_luma
+        )
+    } else {
+        let reason = primitive
+            .absent_reason
+            .map(|reason| reason.as_str())
+            .unwrap_or("unknown");
+        format!(
+            "frame {:>6}, absent: {}, signal {:>6}, mean {:>5.1}, max {:>3}",
+            primitive.frame,
+            reason,
+            primitive.signal_pixels,
+            primitive.mean_luma,
+            primitive.max_luma
+        )
+    }
+}
+
+fn percent_text(value: Option<f32>) -> String {
+    value
+        .map(|value| format!("{:.0}%", value * 100.0))
+        .unwrap_or_else(|| "---%".to_string())
+}
+
+fn rgba_to_bmp_data_url(pixels: &[u8], width: u32, height: u32, frame: u64, eye: u32) -> String {
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return String::new();
+    };
+    let Some(expected_len) = pixel_count.checked_mul(4) else {
+        return String::new();
+    };
+    if width == 0 || height == 0 || pixels.len() != expected_len {
+        return String::new();
+    }
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return String::new();
+    }
+
+    let pixel_bytes = expected_len;
+    let Some(file_size) = 54usize.checked_add(pixel_bytes) else {
+        return String::new();
+    };
+    let Ok(file_size_u32) = u32::try_from(file_size) else {
+        return String::new();
+    };
+    let Ok(pixel_bytes_u32) = u32::try_from(pixel_bytes) else {
+        return String::new();
+    };
+
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    push_u32(&mut bmp, file_size_u32);
+    let stamp = (frame as u32).wrapping_mul(16_777_619) ^ eye;
+    push_u16(&mut bmp, stamp as u16);
+    push_u16(&mut bmp, (stamp >> 16) as u16);
+    push_u32(&mut bmp, 54);
+
+    push_u32(&mut bmp, 40);
+    push_i32(&mut bmp, width as i32);
+    push_i32(&mut bmp, -(height as i32));
+    push_u16(&mut bmp, 1);
+    push_u16(&mut bmp, 32);
+    push_u32(&mut bmp, 0);
+    push_u32(&mut bmp, pixel_bytes_u32);
+    push_i32(&mut bmp, 2835);
+    push_i32(&mut bmp, 2835);
+    push_u32(&mut bmp, 0);
+    push_u32(&mut bmp, 0);
+
+    for rgba in pixels.chunks_exact(4) {
+        bmp.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+    }
+
+    format!("data:image/bmp;base64,{}", base64_encode(&bmp))
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+
+        encoded.push(TABLE[(b0 >> 2) as usize] as char);
+        encoded.push(TABLE[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(TABLE[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(TABLE[(b2 & 0b0011_1111) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+
+    encoded
+}
+
 struct DeviceSummary {
     state: QString,
     message: QString,
@@ -490,5 +837,113 @@ fn device_summary(
             message: QString::from("waiting for daemon"),
             enabled: default_enabled,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPreviewTelemetry};
+
+    fn preview(frame: u64) -> LeapPreviewTelemetry {
+        LeapPreviewTelemetry {
+            frame,
+            source_width: 640,
+            source_height: 240,
+            preview_width: 1,
+            preview_height: 1,
+            left_rgba: vec![5, 6, 7, 255],
+            right_rgba: vec![8, 9, 10, 255],
+            threshold: 55,
+        }
+    }
+
+    fn primitive_present() -> LeapPrimitiveTelemetry {
+        LeapPrimitiveTelemetry {
+            frame: 9,
+            width: 640,
+            height: 240,
+            mean_luma: 42.5,
+            max_luma: 210,
+            threshold: 55,
+            signal_pixels: 1234,
+            coverage: 0.125,
+            presence: true,
+            centroid_x: 0.25,
+            centroid_y: 0.75,
+            bounding_box: Some(LeapBoundingBox {
+                min_x: 1,
+                min_y: 2,
+                max_x: 3,
+                max_y: 4,
+            }),
+            confidence: 0.88,
+            absent_reason: None,
+        }
+    }
+
+    #[test]
+    fn leap_preview_source_is_bounded_image_url_that_changes_per_frame() {
+        let first = leap_preview_source(&preview(6), true);
+        let second = leap_preview_source(&preview(7), true);
+
+        assert!(first.starts_with("data:image/bmp;base64,"));
+        assert_ne!(first, second);
+        assert!(first.len() < 128);
+    }
+
+    #[test]
+    fn leap_detector_diagnostics_surface_legacy_primitive_fields() {
+        let diagnostics = leap_diagnostic_texts(Some(&primitive_present()));
+
+        assert_eq!(diagnostics.signal.as_str(), "1234");
+        assert_eq!(diagnostics.coverage.as_str(), "12%");
+        assert_eq!(diagnostics.threshold.as_str(), "55");
+        assert_eq!(diagnostics.centroid.as_str(), "0.25,0.75");
+        assert_eq!(diagnostics.confidence.as_str(), "88%");
+        assert!(diagnostics.summary.contains("frame      9"));
+        assert!(diagnostics.summary.contains("present"));
+        assert!(diagnostics.summary.contains("signal   1234"));
+        assert!(diagnostics.summary.contains("bbox 1:2-3:4"));
+        assert!(diagnostics.summary.contains("mean  42.5"));
+        assert!(diagnostics.summary.contains("max 210"));
+    }
+
+    #[test]
+    fn leap_detector_diagnostics_surface_absence_reason() {
+        let mut primitive = primitive_present();
+        primitive.presence = false;
+        primitive.centroid_x = -1.0;
+        primitive.centroid_y = -1.0;
+        primitive.bounding_box = None;
+        primitive.absent_reason = Some(LeapAbsentReason::TooFewSignalPixels);
+
+        let diagnostics = leap_diagnostic_texts(Some(&primitive));
+
+        assert_eq!(diagnostics.centroid.as_str(), "--,--");
+        assert_eq!(diagnostics.absence_reason.as_str(), "too_few_signal_pixels");
+        assert!(
+            diagnostics
+                .summary
+                .contains("absent: too_few_signal_pixels")
+        );
+        assert!(diagnostics.summary.contains("mean  42.5"));
+        assert!(diagnostics.summary.contains("max 210"));
+    }
+
+    #[test]
+    fn leap_preview_sources_refresh_once_per_preview_generation() {
+        let mut last_generation = 0;
+
+        let first = leap_preview_sources_for_generation(Some(&preview(6)), 1, &mut last_generation)
+            .expect("first preview should refresh sources");
+        let repeated =
+            leap_preview_sources_for_generation(Some(&preview(6)), 1, &mut last_generation);
+        let next = leap_preview_sources_for_generation(Some(&preview(7)), 2, &mut last_generation)
+            .expect("new preview generation should refresh sources");
+
+        assert!(repeated.is_none());
+        assert_ne!(first.left, next.left);
+        assert_eq!(last_generation, 2);
     }
 }

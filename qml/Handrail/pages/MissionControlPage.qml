@@ -37,6 +37,19 @@ ColumnLayout {
         }
     }
 
+    LeapPreview {
+        leftSource: root.appModel.leap_preview_source_left
+        rightSource: root.appModel.leap_preview_source_right
+        frameText: root.appModel.leap_frame_text
+        presenceText: root.appModel.leap_presence_text + " " + root.appModel.leap_confidence_text
+        centroidText: root.appModel.leap_centroid_text
+        absenceReason: root.appModel.leap_absence_reason
+        signalText: root.appModel.leap_signal_text
+        coverageText: root.appModel.leap_coverage_text
+        thresholdText: root.appModel.leap_threshold_text
+        detectorSummary: root.appModel.leap_detector_summary
+    }
+
     Frame {
         Layout.fillWidth: true
         padding: 16

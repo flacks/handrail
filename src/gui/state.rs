@@ -84,6 +84,7 @@ pub struct GuiState {
     pub last_interaction: String,
     pub last_raw_telemetry: String,
     pub last_leap_preview: Option<LeapPreviewTelemetry>,
+    pub leap_preview_generation: u64,
     pub last_leap_primitives: Option<LeapPrimitiveTelemetry>,
     pub config_loaded: bool,
     pub autosave_enabled: bool,
@@ -109,6 +110,7 @@ impl GuiState {
             last_interaction: "-".into(),
             last_raw_telemetry: "-".into(),
             last_leap_preview: None,
+            leap_preview_generation: 0,
             last_leap_primitives: None,
             config_loaded: false,
             autosave_enabled: true,
@@ -317,6 +319,7 @@ impl GuiState {
                     "Leap preview frame {} {}x{} threshold={}",
                     preview.frame, preview.preview_width, preview.preview_height, preview.threshold,
                 );
+                self.leap_preview_generation = self.leap_preview_generation.wrapping_add(1);
                 self.last_leap_preview = Some(preview);
             }
             RawTelemetry::Myo { label } => self.last_raw_telemetry = label,
@@ -509,5 +512,62 @@ mod tests {
         }));
 
         assert!(state.config_loaded);
+    }
+
+    #[test]
+    fn leap_preview_hydrates_latest_frame_metadata() {
+        use crate::spatial::{LeapPreviewTelemetry, RawTelemetry};
+
+        let mut state = GuiState::new();
+        state.apply_telemetry(Telemetry::RawTelemetry(RawTelemetry::LeapPreview(
+            LeapPreviewTelemetry {
+                frame: 6,
+                source_width: 640,
+                source_height: 240,
+                preview_width: 3,
+                preview_height: 1,
+                left_rgba: vec![5, 5, 5, 255, 6, 6, 6, 255, 7, 7, 7, 255],
+                right_rgba: vec![8, 8, 8, 255, 9, 9, 9, 255, 10, 10, 10, 255],
+                threshold: 55,
+            },
+        )));
+
+        let preview = state.last_leap_preview.as_ref().expect("preview stored");
+        assert_eq!(preview.frame, 6);
+        assert_eq!(preview.threshold, 55);
+        assert_eq!(
+            state.last_raw_telemetry,
+            "Leap preview frame 6 3x1 threshold=55"
+        );
+    }
+
+    #[test]
+    fn leap_preview_generation_changes_only_for_preview_frames() {
+        use crate::ipc::StatusTelemetry;
+        use crate::spatial::{LeapPreviewTelemetry, RawTelemetry};
+
+        let mut state = GuiState::new();
+        assert_eq!(state.leap_preview_generation, 0);
+
+        state.apply_telemetry(Telemetry::RawTelemetry(RawTelemetry::LeapPreview(
+            LeapPreviewTelemetry {
+                frame: 6,
+                source_width: 640,
+                source_height: 240,
+                preview_width: 1,
+                preview_height: 1,
+                left_rgba: vec![5, 5, 5, 255],
+                right_rgba: vec![8, 8, 8, 255],
+                threshold: 55,
+            },
+        )));
+        assert_eq!(state.leap_preview_generation, 1);
+
+        state.apply_telemetry(Telemetry::Status(StatusTelemetry {
+            connected: true,
+            address: None,
+            message: "heartbeat".into(),
+        }));
+        assert_eq!(state.leap_preview_generation, 1);
     }
 }
