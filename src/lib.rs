@@ -1,7 +1,7 @@
 //! Library facade for handrail.
 //!
 //! Exposes the modules shared between the daemon (`src/main.rs`) and the
-//! optional iced GUI / ratatui TUI binaries. Anything that's pure daemon
+//! optional Qt/QML GUI / ratatui TUI binaries. Anything that's pure daemon
 //! plumbing — BLE connection, uinput device, gesture state machine — lives
 //! behind the daemon's own internal module tree, while config, IPC, and the
 //! generated Cap'n Proto schema are public so the clients can build commands

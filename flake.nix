@@ -104,22 +104,6 @@
             exec ${pkgs.qt6.qtbase}/bin/qmake "$@"
           '';
 
-          # The Task 2 entry point is still the legacy Iced/winit GUI. Keep
-          # the runtime libraries it dlopens until the Qt entry point replaces it.
-          guiRuntimeLibs = with pkgs; [
-            wayland
-            libxkbcommon
-            libGL
-            vulkan-loader
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            fontconfig
-          ];
-
-          guiLibPath = pkgs.lib.makeLibraryPath guiRuntimeLibs;
-
           libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
           bindgenExtraClangArgs = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
 
@@ -166,17 +150,11 @@
             }
           );
 
-          handrail-gui =
-            pkgs.runCommand "handrail-gui"
-              {
-                nativeBuildInputs = [ pkgs.makeWrapper ];
-              }
-              ''
-                mkdir -p $out/bin
-                makeWrapper ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui \
-                  --prefix LD_LIBRARY_PATH : ${guiLibPath}
-                ln -s ${handrail}/bin/handrail $out/bin/handrail
-              '';
+          handrail-gui = pkgs.runCommand "handrail-gui" { } ''
+            mkdir -p $out/bin
+            ln -s ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui
+            ln -s ${handrail}/bin/handrail $out/bin/handrail
+          '';
 
           handrail-with-gui = craneLib.buildPackage (
             commonArgs
@@ -184,7 +162,7 @@
               cargoArtifacts = cargoArtifactsGui;
               cargoExtraArgs = "--features gui --bin handrail-gui";
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
-              buildInputs = commonArgs.buildInputs ++ qtBuildInputs ++ guiRuntimeLibs;
+              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
               QMAKE = qtCxxQtQmake;
               preBuild = ''
                 export QMAKE=${qtCxxQtQmake}
@@ -284,7 +262,7 @@
           # ── dev shell ────────────────────────────────────────────────────
           devShells.default = pkgs.mkShell {
             nativeBuildInputs = nativeBuildInputs ++ qtNativeBuildInputs ++ [ config.treefmt.build.wrapper ];
-            buildInputs = buildInputs ++ qtBuildInputs ++ guiRuntimeLibs;
+            buildInputs = buildInputs ++ qtBuildInputs;
 
             packages = [
               rustToolchain
@@ -310,7 +288,6 @@
             LIBCLANG_PATH = libclangPath;
             BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
             QMAKE = qtCxxQtQmake;
-            LD_LIBRARY_PATH = guiLibPath;
 
             shellHook = ''
               # Install git-hooks into .git/hooks once per checkout. Idempotent.
@@ -392,10 +369,9 @@
         nixosModules.handrail = import ./nixos/module.nix;
 
         # ── Hydra CI ─────────────────────────────────────────────────────
-        # Linux x86_64 only — bluer pulls in BlueZ and the GUI runtime libs
-        # (winit / wgpu) are validated only on this target. Each entry is
-        # what Hydra builds and reports on. Constrained the values to a
-        # single system to match.
+        # Linux x86_64 only — bluer pulls in BlueZ and Qt GUI packaging is
+        # validated only on this target. Each entry is what Hydra builds and
+        # reports on. Constrained the values to a single system to match.
         hydraJobs = {
           daemon.x86_64-linux = self.packages.x86_64-linux.daemon;
           gui.x86_64-linux = self.packages.x86_64-linux.gui;

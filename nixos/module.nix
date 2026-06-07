@@ -72,7 +72,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Install the iced calibration GUI (`handrail-gui`) into the user's
+        Install the Qt/QML calibration GUI (`handrail-gui`) into the user's
         environment. Off by default to keep the closure small.
       '';
     };

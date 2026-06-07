@@ -26,9 +26,8 @@ required-features = ["tui"]
 
 [features]
 default = []
-# Build the GUI. During the Qt migration this feature temporarily includes both
-# the legacy Iced UI and the new Qt/QML stack; the final cleanup removes Iced.
-gui = ["iced", "iced/image", "dep:cxx", "dep:cxx-qt", "dep:cxx-qt-lib"]
+# Build the Qt/QML GUI.
+gui = ["dep:cxx", "dep:cxx-qt", "dep:cxx-qt-lib"]
 # Build the ratatui terminal UI.
 tui = ["ratatui", "crossterm"]
 
@@ -71,9 +70,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Error handling
 anyhow = "1"
 thiserror = "1"
-
-# Legacy GUI, removed after Qt/QML parity.
-iced = { version = "0.14", features = ["tokio", "canvas"], optional = true }
 
 # Qt/QML GUI via CXX-Qt.
 cxx = { version = "1.0.95", optional = true }
