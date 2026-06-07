@@ -326,6 +326,9 @@ impl ffi::HandrailAppModel {
                 .set_connection_status(QString::from("invalid source command"));
             return;
         };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
 
         let commands = self.as_mut().rust_mut().state.set_source(source, enabled);
         match source {
@@ -339,12 +342,16 @@ impl ffi::HandrailAppModel {
         self.send_commands(vec![Command::Recenter]);
     }
 
-    pub fn save_config(self: Pin<&mut Self>) {
-        self.send_commands(vec![Command::SaveConfig { path: None }]);
+    pub fn save_config(mut self: Pin<&mut Self>) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+        let commands = self.as_ref().rust().state.save_config_commands();
+        self.send_commands(commands);
     }
 
     pub fn update_sensitivity(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -354,7 +361,7 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_deadzone(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -364,7 +371,7 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_sharpness(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -374,7 +381,7 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_smoothness(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -388,7 +395,7 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_fast_move_responsiveness(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -398,7 +405,7 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_max_step(mut self: Pin<&mut Self>, value: f32) {
-        if !self.as_mut().can_commit_pointer_tuning() {
+        if !self.as_mut().can_commit_config_change() {
             return;
         }
 
@@ -408,6 +415,10 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_engagement_required(mut self: Pin<&mut Self>, required: bool) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
         let commands = self
             .as_mut()
             .rust_mut()
@@ -418,6 +429,10 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn update_safety_double_tap_disable(mut self: Pin<&mut Self>, enabled: bool) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
         let commands = self
             .as_mut()
             .rust_mut()
@@ -439,6 +454,9 @@ impl ffi::HandrailAppModel {
                 return;
             }
         };
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
 
         let commands = self
             .as_mut()
@@ -455,6 +473,10 @@ impl ffi::HandrailAppModel {
         name: &QString,
         action: &QString,
     ) {
+        if !self.as_mut().can_commit_config_change() {
+            return;
+        }
+
         let Some(raw_hex) = parse_pose_hex(&raw_hex.to_string()) else {
             self.as_mut()
                 .set_connection_status(QString::from("invalid custom pose hex"));
@@ -471,7 +493,12 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn start_calibration(mut self: Pin<&mut Self>) {
-        self.as_mut().rust_mut().state.start_calibration();
+        let started = self.as_mut().rust_mut().state.start_calibration();
+        if !started {
+            self.as_mut()
+                .set_connection_status(QString::from("waiting for daemon config"));
+            return;
+        }
         self.as_mut().sync_calibration_properties();
     }
 
@@ -491,6 +518,10 @@ impl ffi::HandrailAppModel {
     }
 
     pub fn apply_mapping_recommendation(mut self: Pin<&mut Self>) {
+        if !self.as_mut().can_commit_config_change() {
+            self.as_mut().sync_calibration_properties();
+            return;
+        }
         let commands = self
             .as_mut()
             .rust_mut()
@@ -735,8 +766,8 @@ impl ffi::HandrailAppModel {
                     Some(CalibrationStage::MappingLab { lab }) => (
                         prompt_title(lab.current_prompt()).to_string(),
                         prompt_instruction(lab.current_prompt()).to_string(),
-                        lab.can_apply(),
-                        lab.can_continue(),
+                        state.config_loaded && lab.can_apply(),
+                        state.config_loaded && lab.can_continue(),
                     ),
                     Some(CalibrationStage::Done) => (
                         "Complete".to_string(),
@@ -785,8 +816,8 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_mapping_can_continue(can_continue);
     }
 
-    fn can_commit_pointer_tuning(mut self: Pin<&mut Self>) -> bool {
-        if self.as_ref().rust().state.config_loaded {
+    fn can_commit_config_change(mut self: Pin<&mut Self>) -> bool {
+        if self.as_ref().rust().state.config_writes_ready() {
             return true;
         }
 

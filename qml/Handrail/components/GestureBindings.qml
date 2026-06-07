@@ -71,11 +71,21 @@ Frame {
             }
         }
 
+        Label {
+            visible: !root.appModel.config_loaded
+            text: "Waiting for daemon config before enabling gesture writes."
+            color: Theme.amber
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+
         GridLayout {
             Layout.fillWidth: true
             columns: root.narrow ? 1 : 2
             columnSpacing: 12
             rowSpacing: 8
+            enabled: root.appModel.config_loaded
+            opacity: enabled ? 1.0 : 0.45
 
             CheckBox {
                 text: "Engagement Required"
@@ -97,6 +107,8 @@ Frame {
             columns: root.narrow ? 1 : 2
             columnSpacing: 12
             rowSpacing: 12
+            enabled: root.appModel.config_loaded
+            opacity: enabled ? 1.0 : 0.45
 
             Repeater {
                 model: [
@@ -148,6 +160,8 @@ Frame {
             columns: root.narrow ? 1 : 4
             columnSpacing: 10
             rowSpacing: 10
+            enabled: root.appModel.config_loaded
+            opacity: enabled ? 1.0 : 0.45
 
             TextField {
                 id: rawHexField

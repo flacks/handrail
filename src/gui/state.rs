@@ -193,11 +193,17 @@ impl GuiState {
     }
 
     pub fn set_engagement_required(&mut self, enabled: bool) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.gestures.engagement_required = enabled;
         self.gesture_commands()
     }
 
     pub fn set_safety_double_tap_disable(&mut self, enabled: bool) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.gestures.safety_double_tap_disable = enabled;
         self.gesture_commands()
     }
@@ -208,40 +214,76 @@ impl GuiState {
     }
 
     pub fn set_source(&mut self, source: DeviceKind, enabled: bool) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         source_toggle_commands(source, enabled, self.autosave_enabled)
     }
 
+    pub fn save_config_commands(&self) -> Vec<Command> {
+        if self.config_loaded {
+            vec![save_config_command()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn config_writes_ready(&self) -> bool {
+        self.config_loaded
+    }
+
     pub fn set_sensitivity(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.sensitivity = value.clamp(0.02, 0.60);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn set_deadzone(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.deadzone_deg_s = value.clamp(0.0, 80.0);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn set_curve_exponent(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.curve_exponent = value.clamp(1.0, 2.2);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn set_one_euro_min_cutoff(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.one_euro_min_cutoff = value.clamp(0.05, 3.0);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn set_one_euro_beta(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.one_euro_beta = value.clamp(0.0, 0.40);
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn set_max_delta(&mut self, value: f32) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu.max_delta = value.clamp(10.0, 180.0).round() as i32;
         imu_config_commands(self.imu.clone(), self.autosave_enabled)
     }
 
     pub fn reset_defaults(&mut self) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         self.imu = ImuConfig::default();
         self.gestures = GestureConfig::default();
         reset_defaults_commands(
@@ -251,8 +293,12 @@ impl GuiState {
         )
     }
 
-    pub fn start_calibration(&mut self) {
+    pub fn start_calibration(&mut self) -> bool {
+        if !self.config_loaded {
+            return false;
+        }
         self.calibration_stage = Some(CalibrationStage::Rest { frames: 0 });
+        true
     }
 
     pub fn cancel_calibration(&mut self) {
@@ -260,6 +306,9 @@ impl GuiState {
     }
 
     pub fn advance_mapping_prompt(&mut self) {
+        if !self.config_loaded {
+            return;
+        }
         if let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_mut() {
             lab.advance_prompt(&self.imu);
         }
@@ -272,6 +321,9 @@ impl GuiState {
     }
 
     pub fn apply_mapping_recommendation(&mut self) -> Vec<Command> {
+        if !self.config_loaded {
+            return Vec::new();
+        }
         let Some(CalibrationStage::MappingLab { lab }) = self.calibration_stage.as_ref() else {
             return Vec::new();
         };
@@ -299,6 +351,9 @@ impl GuiState {
         name: String,
         action: PoseAction,
     ) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         let name = if name.is_empty() {
             format!("pose_{:#06x}", raw_hex)
         } else {
@@ -315,6 +370,9 @@ impl GuiState {
     }
 
     pub fn add_new_custom_binding(&mut self) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         let Some(raw_hex) = parse_hex_u16(&self.new_binding_hex) else {
             return Vec::new();
         };
@@ -326,6 +384,9 @@ impl GuiState {
     }
 
     pub fn set_binding_action(&mut self, slot: BindingSlot, action: PoseAction) -> Vec<Command> {
+        if !self.config_writes_ready() {
+            return Vec::new();
+        }
         match slot {
             BindingSlot::Fist => self.gestures.bindings.fist = action,
             BindingSlot::FingersSpread => self.gestures.bindings.fingers_spread = action,
@@ -458,6 +519,15 @@ mod tests {
             .collect()
     }
 
+    fn hydrate_default_config(state: &mut GuiState) {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+    }
+
     #[test]
     fn imu_updates_autosave_after_live_config_update() {
         let commands = imu_config_commands(ImuConfig::default(), true);
@@ -494,6 +564,7 @@ mod tests {
         let mut state = GuiState::new();
 
         let mode = state.set_mode(OperatingMode::Mouse);
+        hydrate_default_config(&mut state);
         let source = state.set_source(DeviceKind::Myo, false);
 
         assert!(matches!(mode[0], Command::SetMode(OperatingMode::Mouse)));
@@ -555,6 +626,7 @@ mod tests {
     #[test]
     fn gesture_mutation_preserves_legacy_require_unlock_value() {
         let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
         state.gestures.require_unlock = true;
 
         let commands = state.set_engagement_required(false);
@@ -569,6 +641,7 @@ mod tests {
     #[test]
     fn custom_pose_binding_defaults_empty_name_from_hex() {
         let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
 
         let commands = state.add_custom_binding(0x1024, String::new(), PoseAction::LeftClick);
 
@@ -586,6 +659,7 @@ mod tests {
     #[test]
     fn myo_pointer_tuning_preserves_other_imu_fields_and_autosaves() {
         let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
         state.imu.roll_calibration_valid = true;
         state.imu.roll_calibration_rad = 1.25;
 
@@ -603,6 +677,7 @@ mod tests {
     #[test]
     fn max_step_rounds_to_integer_without_zero_reset() {
         let mut state = GuiState::new();
+        hydrate_default_config(&mut state);
 
         let commands = state.set_max_delta(42.7);
 
@@ -625,6 +700,124 @@ mod tests {
         }));
 
         assert!(state.config_loaded);
+    }
+
+    #[test]
+    fn config_writes_wait_for_config_snapshot() {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        let mut state = GuiState::new();
+        assert!(!state.config_writes_ready());
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+
+        assert!(state.config_writes_ready());
+    }
+
+    #[test]
+    fn config_write_methods_emit_nothing_before_config_snapshot() {
+        let mut state = GuiState::new();
+
+        assert!(state.set_source(DeviceKind::Myo, false).is_empty());
+        assert!(state.set_sensitivity(0.33).is_empty());
+        assert!(state.set_deadzone(20.0).is_empty());
+        assert!(state.set_curve_exponent(1.4).is_empty());
+        assert!(state.set_one_euro_min_cutoff(0.8).is_empty());
+        assert!(state.set_one_euro_beta(0.2).is_empty());
+        assert!(state.set_max_delta(42.0).is_empty());
+        assert!(state.reset_defaults().is_empty());
+        assert!(state.set_engagement_required(false).is_empty());
+        assert!(state.set_safety_double_tap_disable(true).is_empty());
+        assert!(
+            state
+                .add_custom_binding(0x1024, String::new(), PoseAction::LeftClick)
+                .is_empty()
+        );
+        assert!(
+            state
+                .set_binding_action(BindingSlot::Fist, PoseAction::RightClick)
+                .is_empty()
+        );
+
+        assert_eq!(state.gestures.bindings.custom.len(), 0);
+        assert!(matches!(
+            state.gestures.bindings.fist,
+            PoseAction::LeftButtonHold
+        ));
+    }
+
+    #[test]
+    fn mapping_recommendation_waits_for_config_snapshot() {
+        use crate::config::GyroAxis;
+        use crate::gui::calibration::MappingLabState;
+        use crate::myo_mapping::{MappingQuality, MappingRecommendation};
+
+        let mut state = GuiState::new();
+        let mut recommended = ImuConfig::default();
+        recommended.sensitivity = 0.42;
+        state.calibration_stage = Some(CalibrationStage::MappingLab {
+            lab: MappingLabState {
+                prompt_index: 0,
+                samples: Vec::new(),
+                recommendation: Some(MappingRecommendation {
+                    config: recommended,
+                    quality: MappingQuality::Good,
+                    explanation: "ok".into(),
+                    dominant_x_axis: GyroAxis::Y,
+                    dominant_y_axis: GyroAxis::Z,
+                }),
+                arm_sign_x: 1.0,
+                arm_sign_y: 1.0,
+            },
+        });
+
+        let commands = state.apply_mapping_recommendation();
+
+        assert!(commands.is_empty());
+        assert!(matches!(
+            state.calibration_stage,
+            Some(CalibrationStage::MappingLab { .. })
+        ));
+    }
+
+    #[test]
+    fn start_calibration_waits_for_config_snapshot() {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        let mut state = GuiState::new();
+
+        assert!(!state.start_calibration());
+        assert!(state.calibration_stage.is_none());
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+
+        assert!(state.start_calibration());
+        assert!(matches!(
+            state.calibration_stage,
+            Some(CalibrationStage::Rest { frames: 0 })
+        ));
+    }
+
+    #[test]
+    fn save_config_waits_for_config_snapshot() {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        let mut state = GuiState::new();
+
+        assert!(state.save_config_commands().is_empty());
+
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+
+        assert_eq!(command_names(&state.save_config_commands()), vec!["save"]);
     }
 
     #[test]

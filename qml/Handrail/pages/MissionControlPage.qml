@@ -112,6 +112,8 @@ ColumnLayout {
 
                 Button {
                     text: root.appModel.myo_enabled ? "Myo Off" : "Myo On"
+                    enabled: root.appModel.config_loaded
+                    opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
                     onClicked: root.appModel.setSourceEnabled("myo", !root.appModel.myo_enabled)
@@ -119,6 +121,8 @@ ColumnLayout {
 
                 Button {
                     text: root.appModel.leap_enabled ? "Leap Off" : "Leap On"
+                    enabled: root.appModel.config_loaded
+                    opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
                     onClicked: root.appModel.setSourceEnabled("leap", !root.appModel.leap_enabled)
@@ -133,6 +137,8 @@ ColumnLayout {
 
                 Button {
                     text: "Save"
+                    enabled: root.appModel.config_loaded
+                    opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
                     onClicked: root.appModel.saveConfig()
@@ -140,6 +146,8 @@ ColumnLayout {
 
                 Button {
                     text: "Start Calibration"
+                    enabled: root.appModel.config_loaded
+                    opacity: enabled ? 1.0 : 0.45
                     Layout.fillWidth: true
                     implicitHeight: 44
                     onClicked: root.appModel.startCalibration()
