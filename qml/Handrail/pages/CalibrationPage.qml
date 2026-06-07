@@ -10,6 +10,7 @@ ColumnLayout {
     required property var appModel
     property bool narrow: false
     readonly property bool calibrationComplete: root.appModel.calibration_stage === "Calibration Complete"
+    readonly property bool mappingActive: root.appModel.calibration_stage === "Mapping Lab"
 
     spacing: Theme.gap
 
@@ -75,13 +76,56 @@ ColumnLayout {
 
     GridLayout {
         Layout.fillWidth: true
+        columns: root.narrow ? 1 : 3
+        columnSpacing: 12
+        rowSpacing: 12
+
+        MetricCard {
+            label: "Gyro"
+            value: root.appModel.gyro_text
+            accent: Theme.cyan
+        }
+
+        MetricCard {
+            label: "Accel"
+            value: root.appModel.accel_text
+            accent: Theme.cyan
+        }
+
+        MetricCard {
+            label: "Bias"
+            value: root.appModel.bias_text
+            accent: Theme.cyan
+        }
+
+        MetricCard {
+            label: "Rest"
+            value: root.appModel.rest_text
+            accent: root.appModel.rest_text === "at rest" ? Theme.green : Theme.amber
+        }
+
+        MetricCard {
+            label: "Last Pose"
+            value: root.appModel.last_pose_hex_text
+            accent: Theme.amber
+        }
+
+        MetricCard {
+            label: "Raw Channel"
+            value: root.appModel.raw_channel_text
+            accent: Theme.amber
+        }
+    }
+
+    GridLayout {
+        Layout.fillWidth: true
         columns: root.narrow ? 1 : 5
         columnSpacing: 12
         rowSpacing: 12
 
         Button {
             text: "Retake Movement"
-            visible: !root.calibrationComplete
+            visible: root.mappingActive && !root.calibrationComplete
             Layout.fillWidth: true
             implicitHeight: 44
             onClicked: root.appModel.retakeMappingPrompt()
@@ -89,7 +133,7 @@ ColumnLayout {
 
         Button {
             text: "Continue"
-            visible: !root.calibrationComplete
+            visible: root.mappingActive && !root.calibrationComplete
             enabled: root.appModel.mapping_can_continue
             Layout.fillWidth: true
             implicitHeight: 44
@@ -98,7 +142,7 @@ ColumnLayout {
 
         Button {
             text: "Apply Recommended Mapping"
-            visible: !root.calibrationComplete
+            visible: root.mappingActive && !root.calibrationComplete
             enabled: root.appModel.mapping_can_apply
             Layout.fillWidth: true
             implicitHeight: 44
@@ -107,7 +151,7 @@ ColumnLayout {
 
         Button {
             text: "Keep Current Mapping"
-            visible: !root.calibrationComplete
+            visible: root.mappingActive && !root.calibrationComplete
             enabled: root.appModel.mapping_can_keep_current
             Layout.fillWidth: true
             implicitHeight: 44

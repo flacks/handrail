@@ -230,7 +230,7 @@ Frame {
 
         GridLayout {
             Layout.fillWidth: true
-            columns: root.narrow ? 1 : 4
+            columns: root.narrow ? 1 : 5
             columnSpacing: 10
             rowSpacing: 10
             enabled: root.appModel.config_loaded
@@ -244,6 +244,13 @@ Frame {
                 font.family: "monospace"
                 selectByMouse: true
                 Layout.fillWidth: true
+            }
+
+            Button {
+                text: "Use Last Pose"
+                implicitHeight: 44
+                Layout.fillWidth: true
+                onClicked: rawHexField.text = root.appModel.last_pose_hex_text
             }
 
             TextField {

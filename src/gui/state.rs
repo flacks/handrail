@@ -15,6 +15,8 @@ use crate::spatial::{
 };
 use std::collections::VecDeque;
 
+pub const GUI_IPC_DISCONNECTED_MESSAGE: &str = "daemon ipc disconnected";
+
 fn save_config_command() -> Command {
     Command::SaveConfig { path: None }
 }
@@ -166,6 +168,9 @@ impl GuiState {
                 address,
                 message,
             }) => {
+                if message == GUI_IPC_DISCONNECTED_MESSAGE {
+                    self.config_loaded = false;
+                }
                 self.status = match (connected, address) {
                     (true, Some(addr)) => format!("Myo {addr} ({message})"),
                     (false, _) => format!("disconnected ({message})"),
@@ -1047,6 +1052,7 @@ mod tests {
             "setCustomBindingAction",
             "removeCustomBinding",
             "Custom Pose Bindings",
+            "Use Last Pose",
         ] {
             assert!(gestures.contains(expected), "missing {expected}");
         }
@@ -1074,6 +1080,38 @@ mod tests {
         assert!(calibration.contains("restartCalibration"));
         assert!(calibration.contains("Done"));
         assert!(calibration.contains("Restart"));
+        assert!(calibration.contains("mappingActive"));
+        for expected in [
+            "gyro_text",
+            "accel_text",
+            "bias_text",
+            "rest_text",
+            "last_pose_hex_text",
+            "raw_channel_text",
+        ] {
+            assert!(calibration.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn ipc_disconnect_clears_config_write_hydration() {
+        use crate::ipc::ConfigSnapshotTelemetry;
+
+        let mut state = GuiState::new();
+        state.apply_telemetry(Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
+            imu: ImuConfig::default(),
+            gestures: GestureConfig::default(),
+        }));
+
+        assert!(state.config_writes_ready());
+
+        state.apply_telemetry(Telemetry::Status(StatusTelemetry {
+            connected: false,
+            address: None,
+            message: GUI_IPC_DISCONNECTED_MESSAGE.to_string(),
+        }));
+
+        assert!(!state.config_writes_ready());
     }
 
     #[test]

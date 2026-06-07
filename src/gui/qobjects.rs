@@ -1178,14 +1178,30 @@ impl ffi::HandrailAppModel {
             return;
         };
 
-        for command in commands {
-            if command_tx.try_send(command).is_err() {
-                self.as_mut()
-                    .set_connection_status(QString::from("ipc command queue full"));
-                return;
-            }
+        if !try_send_command_batch(&command_tx, commands) {
+            self.as_mut()
+                .set_connection_status(QString::from("ipc command queue full"));
         }
     }
+}
+
+fn try_send_command_batch(command_tx: &mpsc::Sender<Command>, commands: Vec<Command>) -> bool {
+    if commands.is_empty() {
+        return true;
+    }
+
+    let Ok(mut permits) = command_tx.try_reserve_many(commands.len()) else {
+        return false;
+    };
+
+    for command in commands {
+        let Some(permit) = permits.next() else {
+            return false;
+        };
+        permit.send(command);
+    }
+
+    true
 }
 
 impl cxx_qt::Initialize for ffi::HandrailAppModel {
@@ -1746,5 +1762,25 @@ mod tests {
         assert!(repeated.is_none());
         assert_ne!(first.left, next.left);
         assert_eq!(last_generation, 2);
+    }
+
+    #[test]
+    fn command_batch_enqueue_is_all_or_nothing_when_channel_has_partial_capacity() {
+        let (command_tx, mut command_rx) = mpsc::channel(2);
+        command_tx
+            .try_send(Command::Recenter)
+            .expect("fill one command slot");
+
+        let sent = try_send_command_batch(
+            &command_tx,
+            vec![
+                Command::SetMode(OperatingMode::Mouse),
+                Command::SaveConfig { path: None },
+            ],
+        );
+
+        assert!(!sent);
+        assert!(matches!(command_rx.try_recv(), Ok(Command::Recenter)));
+        assert!(command_rx.try_recv().is_err());
     }
 }
