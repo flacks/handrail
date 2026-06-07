@@ -358,6 +358,23 @@ mod tests {
     }
 
     #[test]
+    fn mode_and_source_controls_generate_daemon_commands() {
+        let mut state = GuiState::new();
+
+        let mode = state.set_mode(OperatingMode::Mouse);
+        let source = state.set_source(DeviceKind::Myo, false);
+
+        assert!(matches!(mode[0], Command::SetMode(OperatingMode::Mouse)));
+        assert!(matches!(
+            source[0],
+            Command::SetSourceTarget {
+                source: DeviceKind::Myo,
+                target: SourceTarget::Disabled,
+            }
+        ));
+    }
+
+    #[test]
     fn reset_defaults_autosaves_after_both_configs() {
         let commands =
             reset_defaults_commands(ImuConfig::default(), GestureConfig::default(), true);

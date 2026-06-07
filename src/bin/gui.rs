@@ -3,15 +3,28 @@ use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQmlEngine, QString, QU
 use std::pin::Pin;
 use std::process;
 
+unsafe extern "C" {
+    fn handrail_register_qml_types();
+}
+
 pub mod gui {
     pub use handrail::gui::*;
 }
 
 fn main() {
     let mut app = QGuiApplication::new();
+    unsafe { handrail_register_qml_types() };
+
     let mut engine = QQmlApplicationEngine::new();
 
     if let Some(mut engine) = engine.as_mut() {
+        {
+            let mut qml_engine: Pin<&mut QQmlEngine> = engine.as_mut().upcast_pin();
+            qml_engine
+                .as_mut()
+                .set_output_warnings_to_standard_error(true);
+        }
+
         engine
             .as_mut()
             .add_import_path(&QString::from("qrc:/qt/qml"));

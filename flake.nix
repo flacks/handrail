@@ -130,6 +130,7 @@
             filter =
               path: type:
               (lib.hasSuffix ".capnp" path)
+              || (lib.hasSuffix ".cpp" path)
               || (lib.hasSuffix ".qml" path)
               || (lib.hasSuffix ".qrc" path)
               || (craneLib.filterCargoSources path type);

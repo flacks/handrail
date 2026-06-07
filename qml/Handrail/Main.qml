@@ -1,9 +1,8 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQml
 import com.handrail.app
-import "components"
+import "pages"
 
 ApplicationWindow {
     id: window
@@ -16,11 +15,8 @@ ApplicationWindow {
     title: "Handrail Lab"
     color: Theme.canvas
 
-    QtObject {
+    HandrailAppModel {
         id: appModel
-        property string connection_status: "booting"
-        property string active_mode: "disabled"
-        property bool connected: false
     }
 
     ScrollView {
@@ -60,30 +56,11 @@ ApplicationWindow {
                 }
             }
 
-            GridLayout {
+            MissionControlPage {
                 Layout.fillWidth: true
                 Layout.margins: Math.max(16, Math.min(36, window.width * 0.04))
-                columns: window.width < 620 ? 1 : 3
-                columnSpacing: Theme.gap
-                rowSpacing: Theme.gap
-
-                MetricCard {
-                    label: "IPC"
-                    value: appModel.connection_status
-                    accent: Theme.cyan
-                }
-
-                MetricCard {
-                    label: "Mode"
-                    value: appModel.active_mode
-                    accent: Theme.green
-                }
-
-                MetricCard {
-                    label: "Daemon"
-                    value: appModel.connected ? "online" : "offline"
-                    accent: appModel.connected ? Theme.green : Theme.amber
-                }
+                appModel: appModel
+                narrow: window.width < 620
             }
 
             Item {
