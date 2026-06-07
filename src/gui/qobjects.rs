@@ -69,6 +69,7 @@ pub mod ffi {
         #[qproperty(QString, wave_out_action)]
         #[qproperty(QString, last_pose_hex_text)]
         #[qproperty(QString, custom_bindings_json)]
+        #[qproperty(QString, scenario_cards_json)]
         #[qproperty(bool, calibration_active)]
         #[qproperty(QString, calibration_stage)]
         #[qproperty(f32, calibration_progress)]
@@ -211,6 +212,7 @@ pub struct HandrailAppModelRust {
     wave_out_action: QString,
     last_pose_hex_text: QString,
     custom_bindings_json: QString,
+    scenario_cards_json: QString,
     calibration_active: bool,
     calibration_stage: QString,
     calibration_progress: f32,
@@ -279,6 +281,7 @@ impl Default for HandrailAppModelRust {
             wave_out_action: QString::from(format_pose_action(state.gestures.bindings.wave_out)),
             last_pose_hex_text: QString::from(state.new_binding_hex.as_str()),
             custom_bindings_json: QString::from("[]"),
+            scenario_cards_json: QString::from(state.scenario_cards_json().as_str()),
             calibration_active: false,
             calibration_stage: QString::from("Not Started"),
             calibration_progress: 0.0,
@@ -538,6 +541,7 @@ impl ffi::HandrailAppModel {
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
         self.as_mut().sync_gesture_properties();
+        self.as_mut().sync_scenario_properties();
         self.as_mut().sync_calibration_properties();
     }
 
@@ -746,6 +750,15 @@ impl ffi::HandrailAppModel {
         self.as_mut().set_custom_bindings_json(custom_bindings_json);
     }
 
+    fn sync_scenario_properties(mut self: Pin<&mut Self>) {
+        let scenario_cards_json = {
+            let this = self.as_ref();
+            QString::from(this.rust().state.scenario_cards_json().as_str())
+        };
+
+        self.as_mut().set_scenario_cards_json(scenario_cards_json);
+    }
+
     fn sync_calibration_properties(mut self: Pin<&mut Self>) {
         let (
             active,
@@ -852,6 +865,7 @@ impl cxx_qt::Initialize for ffi::HandrailAppModel {
         self.as_mut().sync_myo_pointer_properties();
         self.as_mut().sync_leap_properties();
         self.as_mut().sync_gesture_properties();
+        self.as_mut().sync_scenario_properties();
         self.as_mut().sync_calibration_properties();
 
         let qt_thread = self.qt_thread();

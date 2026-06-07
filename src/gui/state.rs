@@ -3,7 +3,8 @@ use crate::gui::calibration::{
     CalibrationStage, advance_calibration, mapping_baseline_text, recommendation_review_text,
 };
 use crate::gui::scenario_lab::{
-    ImuScenarioSample, MOTION_TRAIL_LEN, ScenarioCard, default_scenarios, typing_nearby_card,
+    ImuScenarioSample, MOTION_TRAIL_LEN, ScenarioCard, ScenarioStatus, default_scenarios,
+    typing_nearby_card,
 };
 use crate::ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
 use crate::spatial::{
@@ -190,6 +191,28 @@ impl GuiState {
             }
             Telemetry::RawTelemetry(raw) => self.apply_raw_telemetry(raw),
         }
+    }
+
+    pub fn scenario_cards_json(&self) -> String {
+        let mut out = String::from("[");
+        for (index, card) in self.scenario_cards.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"title\":\"");
+            out.push_str(escape_json_string(card.title).as_str());
+            out.push_str("\",\"description\":\"");
+            out.push_str(escape_json_string(card.description).as_str());
+            out.push_str("\",\"status\":\"");
+            out.push_str(scenario_status_text(card.status));
+            out.push_str("\",\"score\":\"");
+            out.push_str(format_scenario_score(card.score).as_str());
+            out.push_str("\",\"detail\":\"");
+            out.push_str(escape_json_string(card.detail.as_str()).as_str());
+            out.push_str("\"}");
+        }
+        out.push(']');
+        out
     }
 
     pub fn set_engagement_required(&mut self, enabled: bool) -> Vec<Command> {
@@ -449,6 +472,37 @@ impl GuiState {
             RawTelemetry::Myo { label } => self.last_raw_telemetry = label,
         }
     }
+}
+
+fn scenario_status_text(status: ScenarioStatus) -> &'static str {
+    match status {
+        ScenarioStatus::NotMeasured => "not measured",
+        ScenarioStatus::Pass => "pass",
+        ScenarioStatus::Watch => "watch",
+        ScenarioStatus::Fail => "fail",
+    }
+}
+
+fn format_scenario_score(score: Option<f32>) -> String {
+    score
+        .map(|score| format!("{:.0}%", score.clamp(0.0, 1.0) * 100.0))
+        .unwrap_or_else(|| "--%".to_string())
+}
+
+fn escape_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(format!("\\u{:04x}", ch as u32).as_str()),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 impl Default for GuiState {
@@ -818,6 +872,41 @@ mod tests {
         }));
 
         assert_eq!(command_names(&state.save_config_commands()), vec!["save"]);
+    }
+
+    #[test]
+    fn scenario_cards_json_escapes_strings_and_formats_scores() {
+        use crate::gui::scenario_lab::{ScenarioCard, ScenarioStatus};
+
+        let mut state = GuiState::new();
+        state.scenario_cards = vec![
+            ScenarioCard {
+                title: "Quote \" lane",
+                description: "Backslash \\ corridor",
+                status: ScenarioStatus::Pass,
+                score: Some(1.0),
+                detail: "stable \"ok\"".into(),
+            },
+            ScenarioCard {
+                title: "Half score",
+                description: "needs tuning",
+                status: ScenarioStatus::Watch,
+                score: Some(0.5),
+                detail: "watch drift".into(),
+            },
+            ScenarioCard {
+                title: "Missing score",
+                description: "unmeasured",
+                status: ScenarioStatus::NotMeasured,
+                score: None,
+                detail: "not ready".into(),
+            },
+        ];
+
+        assert_eq!(
+            state.scenario_cards_json(),
+            r#"[{"title":"Quote \" lane","description":"Backslash \\ corridor","status":"pass","score":"100%","detail":"stable \"ok\""},{"title":"Half score","description":"needs tuning","status":"watch","score":"50%","detail":"watch drift"},{"title":"Missing score","description":"unmeasured","status":"not measured","score":"--%","detail":"not ready"}]"#
+        );
     }
 
     #[test]

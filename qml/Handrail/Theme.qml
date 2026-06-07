@@ -11,6 +11,8 @@ QtObject {
     readonly property color cyan: "#2de7ff"
     readonly property color green: "#5cff9d"
     readonly property color amber: "#ffbf47"
+    readonly property color red: "#ff5f7e"
+    readonly property color panelGlass: "#10232c"
     readonly property int gap: 16
     readonly property int radius: 18
 }

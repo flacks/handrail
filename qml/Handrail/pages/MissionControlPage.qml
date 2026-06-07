@@ -55,6 +55,11 @@ ColumnLayout {
         narrow: root.narrow
     }
 
+    ScenarioLabPage {
+        appModel: root.appModel
+        narrow: root.narrow
+    }
+
     Frame {
         Layout.fillWidth: true
         padding: 16
