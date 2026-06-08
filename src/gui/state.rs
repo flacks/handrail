@@ -1260,6 +1260,13 @@ mod tests {
     }
 
     #[test]
+    fn metric_card_uses_fixed_width_value() {
+        let card = include_str!("../../qml/Handrail/components/MetricCard.qml");
+        assert!(card.contains("Layout.preferredWidth") || card.contains("implicitWidth"));
+        assert!(card.contains("monospace"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 

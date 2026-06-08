@@ -51,10 +51,24 @@ Frame {
             text: root.value
             color: Theme.text
             font.family: "monospace"
-            font.pixelSize: 24
+            font.pixelSize: 20
             font.bold: true
             elide: Text.ElideRight
             Layout.fillWidth: true
+            Layout.preferredWidth: 280
+            Layout.maximumWidth: 280
+
+            ToolTip {
+                visible: parent.truncated && mouseArea.containsMouse
+                text: root.value
+                delay: 400
+            }
+
+            MouseArea {
+                id: mouseArea
+                anchors.fill: parent
+                hoverEnabled: true
+            }
         }
     }
 }
