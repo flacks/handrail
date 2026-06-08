@@ -1135,7 +1135,7 @@ mod tests {
 
         assert!(main.contains("title: \"Handrail Lab\""));
         assert!(!main.contains("Handrail Futurist Lab"));
-        assert!(main.contains("wheelBoost"));
+        assert!(main.contains("id: flickable"));
         assert!(main.contains("Spatial Input Telemetry And Calibration Shell"));
         assert!(!main.contains("implicitHeight: 180"));
 
@@ -1178,9 +1178,10 @@ mod tests {
         assert!(main.contains("appModel: handrailModel"));
         assert!(!main.contains("appModel: appModel"));
 
-        assert!(main.contains("wheelPixelBoost"));
+        assert!(main.contains("pixelMultiplier"));
         assert!(main.contains("event.pixelDelta.y"));
-        assert!(main.contains("wheelStepBoost"));
+        assert!(main.contains("angleStepPixels"));
+        assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
 
         assert!(gestures.contains("id: separatorBlock"));
         assert!(gestures.contains("Layout.topMargin: 10"));
@@ -1209,6 +1210,17 @@ mod tests {
     fn theme_exposes_separator_margin_constant() {
         let theme = include_str!("../../qml/Handrail/Theme.qml");
         assert!(theme.contains("separatorMargin"));
+    }
+
+    #[test]
+    fn scroll_behavior_uses_input_aware_multipliers() {
+        let main = include_str!("../../qml/Handrail/Main.qml");
+        assert!(main.contains("angleStepPixels"));
+        assert!(main.contains("pixelMultiplier"));
+        assert!(main.contains("minimumPixelStep"));
+        assert!(main.contains("maximumFlickVelocity"));
+        assert!(main.contains("flickDeceleration"));
+        assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
     }
 
     #[test]
