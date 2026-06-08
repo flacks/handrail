@@ -281,10 +281,12 @@ Add to `src/gui/state.rs` in the `tests` module:
 #[test]
 fn scroll_behavior_uses_input_aware_multipliers() {
     let main = include_str!("../../qml/Handrail/Main.qml");
-    assert!(main.contains("angleLineHeight"));
+    assert!(main.contains("angleStepPixels"));
     assert!(main.contains("pixelMultiplier"));
+    assert!(main.contains("minimumPixelStep"));
     assert!(main.contains("maximumFlickVelocity"));
     assert!(main.contains("flickDeceleration"));
+    assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
 }
 ```
 
@@ -304,13 +306,14 @@ Flickable {
     anchors.fill: parent
     contentWidth: Math.max(360, width)
     contentHeight: contentColumn.implicitHeight + 80
-    boundsBehavior: Flickable.OvershootBounds
-    maximumFlickVelocity: 4800
-    flickDeceleration: 1800
+    boundsBehavior: Flickable.StopAtBounds
+    maximumFlickVelocity: 9600
+    flickDeceleration: 2400
     pixelAligned: true
 
-    property real angleLineHeight: 48
-    property real pixelMultiplier: 1.8
+    property real angleStepPixels: 300
+    property real pixelMultiplier: 3.2
+    property real minimumPixelStep: 28
 
     WheelHandler {
         target: null
@@ -323,8 +326,11 @@ Flickable {
             let delta = 0
             if (event.pixelDelta.y !== 0) {
                 delta = event.pixelDelta.y * flickable.pixelMultiplier
+                if (Math.abs(delta) < flickable.minimumPixelStep) {
+                    delta = flickable.minimumPixelStep * Math.sign(delta)
+                }
             } else if (event.angleDelta.y !== 0) {
-                delta = (event.angleDelta.y / 120) * flickable.angleLineHeight
+                delta = (event.angleDelta.y / 120) * flickable.angleStepPixels
             }
             if (delta === 0) {
                 return
@@ -1044,32 +1050,38 @@ rtk git commit -m "fix: constrain MetricCard value width and add tooltip for ove
 **Files:**
 
 - Modify: `src/leap.rs:25-38` (LeapCapture struct and impl)
-- Modify: `src/leap.rs:329-351` (capture_once kept for fallback)
+- Modify: `src/leap.rs:329-351` (keep `capture_once` only for explicit one-shot debug/test callers)
 - Test: `src/leap.rs` (unit tests)
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Confirm the current root cause in code**
+
+Inspect `src/leap.rs` and confirm `LeapCapture::next_frame()` calls `capture_once(&self.config)`. This is the code evidence that live capture reopens/reconfigures V4L2 for every GUI preview frame.
+
+- [ ] **Step 2: Write the failing test**
 
 Add to `src/leap.rs` in the `tests` module:
 
 ```rust
 #[test]
-fn leap_capture_open_stores_device_path() {
-    let config = LeapConfig {
-        device_path: "/dev/video99".into(),
-        width: 640,
-        height: 240,
-    };
-    let capture = LeapCapture::open(config).expect("open should succeed");
-    assert_eq!(capture.config.device_path, "/dev/video99");
+fn leap_capture_keeps_stream_open_between_frames() {
+    let source = include_str!("leap.rs");
+    let start = source.find("impl LeapCapture").expect("LeapCapture impl exists");
+    let capture_impl = &source[start..source.find("#[derive(Debug, Clone, Copy, PartialEq, Eq)]").expect("next section exists")];
+
+    assert!(capture_impl.contains("stream: Stream"));
+    assert!(capture_impl.contains("Stream::with_buffers"));
+    assert!(capture_impl.contains(".stream"));
+    assert!(capture_impl.contains(".next()"));
+    assert!(!capture_impl.contains("capture_once(&self.config)"));
 }
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 3: Run test to verify it fails**
 
-Run: `rtk nix develop -c cargo test --features gui leap_capture_open_stores_device_path`
-Expected: FAIL — `config` field is private.
+Run: `rtk nix develop -c cargo test --features gui leap_capture_keeps_stream_open_between_frames`
+Expected: FAIL — current `LeapCapture` has no persistent `stream: Stream` and `next_frame()` still calls `capture_once(&self.config)`.
 
-- [ ] **Step 3: Rewrite LeapCapture to hold persistent stream**
+- [ ] **Step 4: Rewrite LeapCapture to hold persistent stream**
 
 Replace the `LeapCapture` struct and its impl (lines 25-38) with:
 
@@ -1121,40 +1133,27 @@ impl LeapCapture {
 }
 ```
 
-- [ ] **Step 4: Update the test to check public behavior**
-
-Replace the test from step 1 with:
-
-```rust
-#[test]
-fn leap_capture_config_is_accessible() {
-    let config = LeapConfig {
-        device_path: "/dev/video99".into(),
-        width: 640,
-        height: 240,
-    };
-    assert_eq!(config.device_path, "/dev/video99");
-    assert_eq!(config.width, 640);
-    assert_eq!(config.height, 240);
-}
-```
-
 - [ ] **Step 5: Run test to verify it passes**
 
-Run: `rtk nix develop -c cargo test --features gui leap_capture_config_is_accessible`
+Run: `rtk nix develop -c cargo test --features gui leap_capture_keeps_stream_open_between_frames`
 Expected: PASS
 
-- [ ] **Step 6: Run full test suite**
+- [ ] **Step 6: Run a local frame-delivery smoke check when a Leap device is present**
+
+Run: `rtk nix develop -c cargo test --features gui leap_retry_delay_backs_off_after_failures valid_payload_bytes_clamps_bytesused_to_buffer_length`
+Expected: PASS. If a Leap device is available locally, additionally run the daemon and confirm recent logs show monotonically advancing Leap frame numbers without repeated open/retry messages.
+
+- [ ] **Step 7: Run full test suite**
 
 Run: `rtk nix develop -c cargo test --features gui --lib`
 Expected: All tests pass.
 
-- [ ] **Step 7: Run GUI binary test**
+- [ ] **Step 8: Run GUI binary test**
 
 Run: `rtk nix develop -c cargo test --features gui --bin handrail-gui`
 Expected: All tests pass.
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
 rtk git add src/leap.rs
@@ -1189,7 +1188,7 @@ Expected: No QML errors in output.
 
 - [ ] **Step 5: Remove .qmlls.ini if generated**
 
-Run: `rm -f .qmlls.ini`
+Run: `rtk rm -f .qmlls.ini`
 
 - [ ] **Step 6: Push to origin/main**
 
@@ -1198,7 +1197,7 @@ Run: `rtk git push origin HEAD:main`
 - [ ] **Step 7: Update NixOS flake lock**
 
 In `/home/jean/Sources/nixos`:
-Run: `rtk nix flake lock --update-input handrail`
+Run: `rtk nix flake update handrail`
 
 - [ ] **Step 8: Deploy to ruin**
 
