@@ -91,6 +91,7 @@ ColumnLayout {
     ScenarioLabPage {
         appModel: root.appModel
         narrow: root.narrow
+        Layout.topMargin: Theme.separatorMargin
     }
 
     Frame {

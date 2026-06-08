@@ -53,6 +53,7 @@ Frame {
 
     ColumnLayout {
         anchors.fill: parent
+        anchors.topMargin: Theme.separatorMargin
         spacing: 14
 
         RowLayout {

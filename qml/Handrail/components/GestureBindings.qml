@@ -175,8 +175,8 @@ Frame {
             id: separatorBlock
 
             Layout.fillWidth: true
-            Layout.topMargin: 10
-            Layout.bottomMargin: 10
+            Layout.topMargin: Theme.separatorMargin
+            Layout.bottomMargin: Theme.separatorMargin
             implicitHeight: 1
 
             Rectangle {

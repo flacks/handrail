@@ -1184,8 +1184,8 @@ mod tests {
         assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
 
         assert!(gestures.contains("id: separatorBlock"));
-        assert!(gestures.contains("Layout.topMargin: 10"));
-        assert!(gestures.contains("Layout.bottomMargin: 10"));
+        assert!(gestures.contains("Layout.topMargin: Theme.separatorMargin"));
+        assert!(gestures.contains("Layout.bottomMargin: Theme.separatorMargin"));
     }
 
     #[test]
@@ -1238,6 +1238,15 @@ mod tests {
         assert!(!scenario.contains("Theme.titleCase(root.description)"));
         assert!(!gestures.contains("Theme.titleCase(\"Waiting"));
         assert!(!lab.contains("Theme.titleCase(\"Responsive"));
+    }
+
+    #[test]
+    fn separators_use_theme_separator_margin() {
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let lab = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+
+        assert!(gestures.contains("Theme.separatorMargin"));
+        assert!(lab.contains("Theme.separatorMargin"));
     }
 
     #[test]
