@@ -1197,6 +1197,15 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_row_component_exists_with_fixed_width() {
+        let row = include_str!("../../qml/Handrail/components/TelemetryRow.qml");
+        assert!(row.contains("property string label:"));
+        assert!(row.contains("property string value:"));
+        assert!(row.contains("implicitWidth"));
+        assert!(row.contains("monospace"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 
