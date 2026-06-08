@@ -1260,6 +1260,14 @@ mod tests {
     }
 
     #[test]
+    fn qml_helper_components_are_registered_for_packaging() {
+        let build = include_str!("../../build.rs");
+
+        assert!(build.contains("qml/Handrail/components/MarqueeText.qml"));
+        assert!(build.contains("qml/Handrail/components/TelemetryRow.qml"));
+    }
+
+    #[test]
     fn metric_card_uses_fixed_width_value() {
         let card = include_str!("../../qml/Handrail/components/MetricCard.qml");
         assert!(card.contains("Layout.preferredWidth") || card.contains("implicitWidth"));

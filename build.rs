@@ -18,9 +18,11 @@ fn main() {
                 .qml_file("qml/Handrail/components/FineSlider.qml")
                 .qml_file("qml/Handrail/components/GestureBindings.qml")
                 .qml_file("qml/Handrail/components/LeapPreview.qml")
+                .qml_file("qml/Handrail/components/MarqueeText.qml")
                 .qml_file("qml/Handrail/components/MetricCard.qml")
                 .qml_file("qml/Handrail/components/ScenarioCard.qml")
                 .qml_file("qml/Handrail/components/StatusChip.qml")
+                .qml_file("qml/Handrail/components/TelemetryRow.qml")
                 .qml_file("qml/Handrail/pages/CalibrationPage.qml")
                 .qml_file("qml/Handrail/pages/ScenarioLabPage.qml")
                 .qml_file("qml/Handrail/pages/MissionControlPage.qml"),
@@ -34,9 +36,11 @@ fn main() {
         println!("cargo:rerun-if-changed=qml/Handrail/components/FineSlider.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/GestureBindings.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/LeapPreview.qml");
+        println!("cargo:rerun-if-changed=qml/Handrail/components/MarqueeText.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/MetricCard.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/ScenarioCard.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/components/StatusChip.qml");
+        println!("cargo:rerun-if-changed=qml/Handrail/components/TelemetryRow.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/pages/CalibrationPage.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/pages/ScenarioLabPage.qml");
         println!("cargo:rerun-if-changed=qml/Handrail/pages/MissionControlPage.qml");
