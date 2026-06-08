@@ -1188,6 +1188,15 @@ mod tests {
     }
 
     #[test]
+    fn marquee_text_component_exists_and_carousels() {
+        let marquee = include_str!("../../qml/Handrail/components/MarqueeText.qml");
+        assert!(marquee.contains("id: root"));
+        assert!(marquee.contains("property string text:"));
+        assert!(marquee.contains("overflowing"));
+        assert!(marquee.contains("contentX"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 
