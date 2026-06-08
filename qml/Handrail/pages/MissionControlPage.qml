@@ -208,14 +208,14 @@ ColumnLayout {
                 rowSpacing: 12
 
                 Label {
-                    text: Theme.titleCase("Myo: " + root.appModel.myo_message)
+                    text: "Myo: " + root.appModel.myo_message
                     color: Theme.muted
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
 
                 Label {
-                    text: Theme.titleCase("Leap: " + root.appModel.leap_message)
+                    text: "Leap: " + root.appModel.leap_message
                     color: Theme.muted
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
@@ -260,7 +260,7 @@ ColumnLayout {
 
             Label {
                 visible: !root.appModel.config_loaded
-                text: "Waiting For Daemon Config Before Enabling Pointer Tuning."
+                text: "Waiting for daemon config before enabling pointer tuning."
                 color: Theme.amber
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

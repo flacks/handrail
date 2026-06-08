@@ -103,14 +103,14 @@ Frame {
         }
 
         Label {
-            text: Theme.titleCase(root.detectorSummary)
+            text: root.detectorSummary
             color: Theme.text
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
 
         Label {
-            text: Theme.titleCase(root.absenceReason)
+            text: root.absenceReason
             color: Theme.muted
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
@@ -144,7 +144,7 @@ Frame {
 
         Label {
             anchors.centerIn: parent
-            text: parent.imageSource === "" ? "Waiting For Raw Leap Preview" : Theme.titleCase(parent.title)
+            text: parent.imageSource === "" ? "Waiting for raw Leap preview" : Theme.titleCase(parent.title)
             color: parent.imageSource === "" ? Theme.muted : Theme.cyan
             font.pixelSize: 12
             font.letterSpacing: 1.0

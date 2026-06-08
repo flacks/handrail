@@ -1224,6 +1224,23 @@ mod tests {
     }
 
     #[test]
+    fn sentence_text_does_not_use_title_case_wrapping() {
+        let mission = include_str!("../../qml/Handrail/pages/MissionControlPage.qml");
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+        let scenario = include_str!("../../qml/Handrail/components/ScenarioCard.qml");
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let lab = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+
+        assert!(!mission.contains("Theme.titleCase(\"Myo: \""));
+        assert!(!mission.contains("Theme.titleCase(\"Leap: \""));
+        assert!(!leap.contains("Theme.titleCase(root.detectorSummary)"));
+        assert!(!leap.contains("Theme.titleCase(root.absenceReason)"));
+        assert!(!scenario.contains("Theme.titleCase(root.description)"));
+        assert!(!gestures.contains("Theme.titleCase(\"Waiting"));
+        assert!(!lab.contains("Theme.titleCase(\"Responsive"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 
