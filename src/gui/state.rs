@@ -1250,6 +1250,16 @@ mod tests {
     }
 
     #[test]
+    fn leap_preview_uses_instrument_panel_layout() {
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        assert!(leap.contains("TelemetryRow"));
+        assert!(leap.contains("coverageBar"));
+        assert!(leap.contains("confidenceBar"));
+        assert!(!leap.contains("columns: 3"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 
