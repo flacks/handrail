@@ -1206,6 +1206,12 @@ mod tests {
     }
 
     #[test]
+    fn theme_exposes_separator_margin_constant() {
+        let theme = include_str!("../../qml/Handrail/Theme.qml");
+        assert!(theme.contains("separatorMargin"));
+    }
+
+    #[test]
     fn ipc_disconnect_clears_config_write_hydration() {
         use crate::ipc::ConfigSnapshotTelemetry;
 
