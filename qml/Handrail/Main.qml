@@ -19,35 +19,49 @@ ApplicationWindow {
         id: handrailModel
     }
 
-    ScrollView {
-        id: scrollView
+    Flickable {
+        id: flickable
 
         anchors.fill: parent
-        contentWidth: availableWidth
-        property real wheelBoost: 220
-        property real wheelStepBoost: wheelBoost
-        property real wheelPixelBoost: 4
+        contentWidth: Math.max(360, width)
+        contentHeight: contentColumn.implicitHeight + 80
+        boundsBehavior: Flickable.StopAtBounds
+        maximumFlickVelocity: 9600
+        flickDeceleration: 2400
+        pixelAligned: true
+
+        property real angleStepPixels: 300
+        property real pixelMultiplier: 3.2
+        property real minimumPixelStep: 28
 
         WheelHandler {
             target: null
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.AllDevices
             onWheel: event => {
-                const flickable = scrollView.contentItem
                 const maxY = Math.max(0, flickable.contentHeight - flickable.height)
                 if (maxY <= 0) {
                     return
                 }
-                const pixelDelta = event.pixelDelta.y
-                const wheelDelta = pixelDelta !== 0 ? pixelDelta * scrollView.wheelPixelBoost : event.angleDelta.y / 120 * scrollView.wheelStepBoost
-                if (wheelDelta === 0) {
+                let delta = 0
+                if (event.pixelDelta.y !== 0) {
+                    delta = event.pixelDelta.y * flickable.pixelMultiplier
+                    if (Math.abs(delta) < flickable.minimumPixelStep) {
+                        delta = flickable.minimumPixelStep * Math.sign(delta)
+                    }
+                } else if (event.angleDelta.y !== 0) {
+                    delta = (event.angleDelta.y / 120) * flickable.angleStepPixels
+                }
+                if (delta === 0) {
                     return
                 }
-                flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY - wheelDelta))
+                flickable.contentY = Math.max(0, Math.min(maxY, flickable.contentY - delta))
                 event.accepted = true
             }
         }
 
         ColumnLayout {
-            width: Math.max(360, scrollView.availableWidth)
+            id: contentColumn
+            width: Math.max(360, flickable.width)
             spacing: Theme.gap
 
             Loader {

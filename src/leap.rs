@@ -23,18 +23,44 @@ pub struct LeapFrame {
 }
 
 pub struct LeapCapture {
-    config: LeapConfig,
-    frame: u64,
+    stream: Stream<'static>,
+    width: u32,
+    height: u32,
 }
 
 impl LeapCapture {
     pub fn open(config: LeapConfig) -> Result<Self> {
-        Ok(Self { config, frame: 0 })
+        let dev = Device::with_path(&config.device_path)
+            .with_context(|| format!("failed to open Leap V4L2 device {}", config.device_path))?;
+
+        let mut fmt = dev.format().context("failed to read Leap V4L2 format")?;
+        fmt.width = config.width;
+        fmt.height = config.height;
+        fmt.fourcc = FourCC::new(b"YUYV");
+        let fmt = dev
+            .set_format(&fmt)
+            .context("failed to set Leap V4L2 format")?;
+
+        Ok(Self {
+            stream: Stream::with_buffers(&dev, Type::VideoCapture, 4)
+                .context("failed to create Leap V4L2 mmap stream")?,
+            width: fmt.width,
+            height: fmt.height,
+        })
     }
 
     pub fn next_frame(&mut self) -> Result<LeapFrame> {
-        self.frame = self.frame.saturating_add(1);
-        capture_once(&self.config)
+        let (buf, meta) = self
+            .stream
+            .next()
+            .context("failed to capture Leap V4L2 frame")?;
+
+        Ok(LeapFrame {
+            frame: meta.sequence as u64,
+            width: self.width,
+            height: self.height,
+            bytes: valid_payload_bytes(buf, meta.bytesused),
+        })
     }
 }
 
@@ -326,6 +352,7 @@ fn valid_payload_bytes(buf: &[u8], bytesused: u32) -> Vec<u8> {
     buf[..bytesused].to_vec()
 }
 
+#[allow(dead_code)]
 pub fn capture_once(config: &LeapConfig) -> Result<LeapFrame> {
     let dev = Device::with_path(&config.device_path)
         .with_context(|| format!("failed to open Leap V4L2 device {}", config.device_path))?;
@@ -491,6 +518,24 @@ mod tests {
         assert_eq!(backoff.next_delay_ms(), 1000);
         backoff.record_success();
         assert_eq!(backoff.next_delay_ms(), 250);
+    }
+
+    #[test]
+    fn leap_capture_keeps_stream_open_between_frames() {
+        let source = include_str!("leap.rs");
+        let start = source
+            .find("impl LeapCapture")
+            .expect("LeapCapture impl exists");
+        let capture_impl = &source[start
+            ..source
+                .find("#[derive(Debug, Clone, Copy, PartialEq, Eq)]")
+                .expect("next section exists")];
+
+        assert!(capture_impl.contains("stream: Stream"));
+        assert!(capture_impl.contains("Stream::with_buffers"));
+        assert!(capture_impl.contains(".stream"));
+        assert!(capture_impl.contains(".next()"));
+        assert!(!capture_impl.contains("capture_once(&self.config)"));
     }
 
     #[test]

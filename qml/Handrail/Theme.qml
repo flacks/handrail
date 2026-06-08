@@ -15,6 +15,7 @@ QtObject {
     readonly property color panelGlass: "#10232c"
     readonly property int gap: 16
     readonly property int radius: 18
+    readonly property int separatorMargin: 18
 
     function titleCase(value) {
         const acronyms = {

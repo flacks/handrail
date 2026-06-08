@@ -1135,7 +1135,7 @@ mod tests {
 
         assert!(main.contains("title: \"Handrail Lab\""));
         assert!(!main.contains("Handrail Futurist Lab"));
-        assert!(main.contains("wheelBoost"));
+        assert!(main.contains("id: flickable"));
         assert!(main.contains("Spatial Input Telemetry And Calibration Shell"));
         assert!(!main.contains("implicitHeight: 180"));
 
@@ -1178,13 +1178,92 @@ mod tests {
         assert!(main.contains("appModel: handrailModel"));
         assert!(!main.contains("appModel: appModel"));
 
-        assert!(main.contains("wheelPixelBoost"));
+        assert!(main.contains("pixelMultiplier"));
         assert!(main.contains("event.pixelDelta.y"));
-        assert!(main.contains("wheelStepBoost"));
+        assert!(main.contains("angleStepPixels"));
+        assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
 
         assert!(gestures.contains("id: separatorBlock"));
-        assert!(gestures.contains("Layout.topMargin: 10"));
-        assert!(gestures.contains("Layout.bottomMargin: 10"));
+        assert!(gestures.contains("Layout.topMargin: Theme.separatorMargin"));
+        assert!(gestures.contains("Layout.bottomMargin: Theme.separatorMargin"));
+    }
+
+    #[test]
+    fn marquee_text_component_exists_and_carousels() {
+        let marquee = include_str!("../../qml/Handrail/components/MarqueeText.qml");
+        assert!(marquee.contains("id: root"));
+        assert!(marquee.contains("property string text:"));
+        assert!(marquee.contains("overflowing"));
+        assert!(marquee.contains("contentX"));
+    }
+
+    #[test]
+    fn telemetry_row_component_exists_with_fixed_width() {
+        let row = include_str!("../../qml/Handrail/components/TelemetryRow.qml");
+        assert!(row.contains("property string label:"));
+        assert!(row.contains("property string value:"));
+        assert!(row.contains("implicitWidth"));
+        assert!(row.contains("monospace"));
+    }
+
+    #[test]
+    fn theme_exposes_separator_margin_constant() {
+        let theme = include_str!("../../qml/Handrail/Theme.qml");
+        assert!(theme.contains("separatorMargin"));
+    }
+
+    #[test]
+    fn scroll_behavior_uses_input_aware_multipliers() {
+        let main = include_str!("../../qml/Handrail/Main.qml");
+        assert!(main.contains("angleStepPixels"));
+        assert!(main.contains("pixelMultiplier"));
+        assert!(main.contains("minimumPixelStep"));
+        assert!(main.contains("maximumFlickVelocity"));
+        assert!(main.contains("flickDeceleration"));
+        assert!(main.contains("boundsBehavior: Flickable.StopAtBounds"));
+    }
+
+    #[test]
+    fn sentence_text_does_not_use_title_case_wrapping() {
+        let mission = include_str!("../../qml/Handrail/pages/MissionControlPage.qml");
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+        let scenario = include_str!("../../qml/Handrail/components/ScenarioCard.qml");
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let lab = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+
+        assert!(!mission.contains("Theme.titleCase(\"Myo: \""));
+        assert!(!mission.contains("Theme.titleCase(\"Leap: \""));
+        assert!(!leap.contains("Theme.titleCase(root.detectorSummary)"));
+        assert!(!leap.contains("Theme.titleCase(root.absenceReason)"));
+        assert!(!scenario.contains("Theme.titleCase(root.description)"));
+        assert!(!gestures.contains("Theme.titleCase(\"Waiting"));
+        assert!(!lab.contains("Theme.titleCase(\"Responsive"));
+    }
+
+    #[test]
+    fn separators_use_theme_separator_margin() {
+        let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
+        let lab = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+
+        assert!(gestures.contains("Theme.separatorMargin"));
+        assert!(lab.contains("Theme.separatorMargin"));
+    }
+
+    #[test]
+    fn leap_preview_uses_instrument_panel_layout() {
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        assert!(leap.contains("TelemetryRow"));
+        assert!(leap.contains("coverageBar"));
+        assert!(leap.contains("confidenceBar"));
+        assert!(!leap.contains("columns: 3"));
+    }
+
+    #[test]
+    fn metric_card_uses_fixed_width_value() {
+        let card = include_str!("../../qml/Handrail/components/MetricCard.qml");
+        assert!(card.contains("Layout.preferredWidth") || card.contains("implicitWidth"));
+        assert!(card.contains("monospace"));
     }
 
     #[test]

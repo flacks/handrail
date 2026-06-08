@@ -88,7 +88,7 @@ Frame {
 
         Label {
             visible: !root.appModel.config_loaded
-            text: "Waiting For Daemon Config Before Enabling Gesture Writes."
+            text: "Waiting for daemon config before enabling gesture writes."
             color: Theme.amber
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
@@ -175,8 +175,8 @@ Frame {
             id: separatorBlock
 
             Layout.fillWidth: true
-            Layout.topMargin: 10
-            Layout.bottomMargin: 10
+            Layout.topMargin: Theme.separatorMargin
+            Layout.bottomMargin: Theme.separatorMargin
             implicitHeight: 1
 
             Rectangle {
@@ -251,7 +251,7 @@ Frame {
 
             Label {
                 visible: root.customBindings.length === 0
-                text: "No Custom Pose Bindings Yet. Add The Last Observed Pose Or Enter A Firmware Hex Code."
+                text: "No custom pose bindings yet. Add the last observed pose or enter a firmware hex code."
                 color: Theme.muted
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

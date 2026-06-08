@@ -11,11 +11,11 @@ Frame {
     property string frameText: "Waiting"
     property string presenceText: "Unknown"
     property string centroidText: "--,--"
-    property string absenceReason: "No Leap Primitive Detector Frame Yet"
+    property string absenceReason: "No Leap primitive detector frame yet"
     property string signalText: "------"
     property string coverageText: "---%"
     property string thresholdText: "---"
-    property string detectorSummary: "No Leap Primitive Detector Frame Yet"
+    property string detectorSummary: "No Leap primitive detector frame yet"
 
     Layout.fillWidth: true
     padding: 16
@@ -27,9 +27,19 @@ Frame {
         border.width: 1
     }
 
+    function coveragePercent() {
+        const match = /(\d+(?:\.\d+)?)%/.exec(root.coverageText)
+        return match ? parseFloat(match[1]) : 0
+    }
+
+    function confidencePercent() {
+        const match = /(\d+(?:\.\d+)?)%/.exec(root.presenceText)
+        return match ? parseFloat(match[1]) : 0
+    }
+
     ColumnLayout {
         anchors.fill: parent
-        spacing: Theme.gap
+        spacing: 12
 
         RowLayout {
             Layout.fillWidth: true
@@ -45,7 +55,7 @@ Frame {
             }
 
             StatusChip {
-                text: root.presenceText
+                text: root.presenceText.indexOf("present") >= 0 ? "Streaming" : "Idle"
                 accent: root.presenceText.indexOf("present") >= 0 ? Theme.green : Theme.amber
             }
         }
@@ -65,54 +75,119 @@ Frame {
             }
         }
 
-        GridLayout {
+        RowLayout {
             Layout.fillWidth: true
-            columns: 3
-            columnSpacing: 12
-            rowSpacing: 8
+            spacing: 16
 
-            MetricCard {
-                label: "Frame"
-                value: root.frameText
-                accent: Theme.cyan
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.preferredWidth: parent.width * 0.55
+                spacing: 6
+
+                RowLayout {
+                    spacing: 8
+                    Layout.fillWidth: true
+
+                    Label {
+                        text: "Coverage"
+                        color: Theme.muted
+                        font.pixelSize: 11
+                        Layout.preferredWidth: 70
+                    }
+
+                    Rectangle {
+                        id: coverageBar
+                        Layout.fillWidth: true
+                        height: 8
+                        radius: 4
+                        color: Theme.panelRaised
+
+                        Rectangle {
+                            width: parent.width * Math.max(0, Math.min(1, root.coveragePercent() / 100))
+                            height: parent.height
+                            radius: parent.radius
+                            color: Theme.green
+
+                            Behavior on width {
+                                NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    spacing: 8
+                    Layout.fillWidth: true
+
+                    Label {
+                        text: "Confidence"
+                        color: Theme.muted
+                        font.pixelSize: 11
+                        Layout.preferredWidth: 70
+                    }
+
+                    Rectangle {
+                        id: confidenceBar
+                        Layout.fillWidth: true
+                        height: 8
+                        radius: 4
+                        color: Theme.panelRaised
+
+                        Rectangle {
+                            width: parent.width * Math.max(0, Math.min(1, root.confidencePercent() / 100))
+                            height: parent.height
+                            radius: parent.radius
+                            color: Theme.cyan
+
+                            Behavior on width {
+                                NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                            }
+                        }
+                    }
+                }
             }
 
-            MetricCard {
-                label: "Centroid"
-                value: root.centroidText
-                accent: Theme.green
-            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
 
-            MetricCard {
-                label: "Signal"
-                value: root.signalText
-                accent: Theme.cyan
-            }
+                TelemetryRow {
+                    label: "Centroid"
+                    value: root.centroidText
+                    accent: Theme.green
+                }
 
-            MetricCard {
-                label: "Coverage"
-                value: root.coverageText
-                accent: Theme.green
-            }
+                TelemetryRow {
+                    label: "Signal"
+                    value: root.signalText
+                    accent: Theme.cyan
+                }
 
-            MetricCard {
-                label: "Threshold"
-                value: root.thresholdText
-                accent: Theme.amber
+                TelemetryRow {
+                    label: "Frame"
+                    value: root.frameText
+                    accent: Theme.cyan
+                }
+
+                TelemetryRow {
+                    label: "Threshold"
+                    value: root.thresholdText
+                    accent: Theme.amber
+                }
             }
         }
 
-        Label {
-            text: Theme.titleCase(root.detectorSummary)
+        MarqueeText {
+            text: root.detectorSummary
             color: Theme.text
-            wrapMode: Text.WordWrap
+            pixelSize: 12
             Layout.fillWidth: true
         }
 
-        Label {
-            text: Theme.titleCase(root.absenceReason)
+        MarqueeText {
+            text: root.absenceReason
             color: Theme.muted
-            wrapMode: Text.WordWrap
+            pixelSize: 12
             Layout.fillWidth: true
         }
     }
@@ -144,7 +219,7 @@ Frame {
 
         Label {
             anchors.centerIn: parent
-            text: parent.imageSource === "" ? "Waiting For Raw Leap Preview" : Theme.titleCase(parent.title)
+            text: parent.imageSource === "" ? "Waiting for raw Leap preview" : parent.title
             color: parent.imageSource === "" ? Theme.muted : Theme.cyan
             font.pixelSize: 12
             font.letterSpacing: 1.0

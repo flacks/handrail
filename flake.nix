@@ -297,7 +297,7 @@
 
               echo ""
               echo "handrail dev shell"
-              echo "-------------------"
+              echo "------------------"
               echo "  nix fmt                            format the whole tree"
               echo "  nix flake check                    run pre-commit + clippy + tests"
               echo "  cargo watch -x 'run -- --help'     rebuild & run on save"

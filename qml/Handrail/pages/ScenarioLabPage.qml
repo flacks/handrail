@@ -53,6 +53,7 @@ Frame {
 
     ColumnLayout {
         anchors.fill: parent
+        anchors.topMargin: Theme.separatorMargin
         spacing: 14
 
         RowLayout {
@@ -74,7 +75,7 @@ Frame {
                 }
 
                 Label {
-                    text: "Responsive Cockpit Checks For Hand, Pointer, And Mode Behavior. Cards Update From Live Telemetry."
+                    text: "Responsive cockpit checks for hand, pointer, and mode behavior. Cards update from live telemetry."
                     color: Theme.muted
                     font.pixelSize: 13
                     wrapMode: Text.WordWrap
@@ -111,7 +112,7 @@ Frame {
 
         Label {
             visible: root.scenarioCards.length === 0
-            text: "No Scenario Telemetry Available Yet."
+            text: "No scenario telemetry available yet."
             color: Theme.amber
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
