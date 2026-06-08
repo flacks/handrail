@@ -1268,6 +1268,13 @@ mod tests {
     }
 
     #[test]
+    fn leap_preview_layout_hints_do_not_depend_on_parent_width() {
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        assert!(!leap.contains("Layout.preferredWidth: parent.width"));
+    }
+
+    #[test]
     fn metric_card_uses_fixed_width_value() {
         let card = include_str!("../../qml/Handrail/components/MetricCard.qml");
         assert!(card.contains("Layout.preferredWidth") || card.contains("implicitWidth"));

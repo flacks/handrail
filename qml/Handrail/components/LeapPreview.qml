@@ -81,7 +81,7 @@ Frame {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                Layout.preferredWidth: parent.width * 0.55
+                Layout.preferredWidth: 260
                 spacing: 6
 
                 RowLayout {
@@ -149,6 +149,7 @@ Frame {
 
             ColumnLayout {
                 Layout.fillWidth: true
+                Layout.preferredWidth: 220
                 spacing: 4
 
                 TelemetryRow {
