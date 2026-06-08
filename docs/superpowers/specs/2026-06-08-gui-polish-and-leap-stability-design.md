@@ -10,7 +10,7 @@ Make the Handrail Lab GUI feel stable, scannable, and comfortable to use during 
 
 - **Status words** (`streaming`, `disabled`, `waiting`, `not measured`, `pass`, `watch`, `fail`) use Title Case via `Theme.titleCase()`.
 - **Full sentences** (detector summaries, absence reasons, messages) use normal sentence case. Remove `Theme.titleCase()` wrapping from sentence-length text.
-- **Long live telemetry text** uses a reusable `MarqueeText` component that carousels smoothly when content exceeds available width. Short text displays statically.
+- **Any clipped live text** uses a reusable `MarqueeText` component that carousels smoothly when content exceeds available width. Short text displays statically. Sentence-length text keeps sentence case; short statuses use Title Case.
 
 ### Layout Spacing
 
@@ -22,25 +22,23 @@ Make the Handrail Lab GUI feel stable, scannable, and comfortable to use during 
 
 - **MetricCard** values use fixed-width reserved space with tabular digits (`font-variant-numeric: tabular-nums` equivalent via monospace) to prevent layout shift.
 - **Coverage bars** use compact 0-100% progress indicators, not full-width cards.
-- **Long text** elides with tooltip or opens expanded detail on click.
+- **Long text** carousels by default when it is not fully visible. Tooltip or click-to-expand is allowed for dense diagnostic text where continuous motion would be distracting.
 
 ### Scrolling
 
 - Replace current fixed `wheelBoost: 220` with a stronger, input-aware scroll path.
 - Handle angle wheel (scrollwheel), pixel wheel (trackpad), and high-resolution knob deltas separately.
-- Angle-delta devices: target ~3 lines per notch (~48px per 120-degree step).
-- Pixel-delta devices (trackpad, knob): use raw pixel delta directly with a 1.5-2x multiplier.
+- Angle-delta devices: target page-feeling movement, roughly 240-360px per 120-degree wheel step, so Ploopy Knob and trackball scroll wheels are no longer sluggish.
+- Pixel-delta devices (trackpad, high-resolution wheels): preserve fine control but multiply small deltas enough to feel responsive, with a floor for tiny repeated deltas.
 - Add momentum/inertia: after scroll release, continue with decaying velocity over ~300ms.
-- Ensure bounds-safe clamping with elastic overshoot at edges.
+- Ensure bounds-safe clamping without visual rubber-band overshoot.
 
 ## Leap Preview Redesign (Instrument Panel)
 
 ### Layout
 
 - **Left/right infrared previews** remain visually dominant at the top.
-- **Telemetry** moves below previews as compact fixed-width rows:
-  - Left column: visual indicators (progress bars for coverage, confidence, signal strength).
-  - Right column: tabular numeric values (centroid, frame number, threshold).
+- **Telemetry** moves below previews as compact fixed-width rows. Left column contains visual indicators (progress bars for coverage, confidence, signal strength). Right column contains tabular numeric values (centroid, frame number, threshold).
 - **Detector summary** and **absence reason** use sentence case with tooltip/expand for long text.
 
 ### Stability
@@ -53,7 +51,7 @@ Make the Handrail Lab GUI feel stable, scannable, and comfortable to use during 
 
 ### Phase 1: Capture Stability
 
-- **Root cause investigation**: `LeapCapture::next_frame()` calls `capture_once()` every frame, which likely reopens/reconfigures V4L2 capture instead of keeping a persistent stream.
+- **Root cause investigation**: `LeapCapture::next_frame()` calls `capture_once()` every frame, which likely reopens/reconfigures V4L2 capture instead of keeping a persistent stream. Confirm this with code and runtime evidence before changing the capture implementation.
 - **Fix**: Implement persistent V4L2 `Stream` that stays open across frames. Use `Stream::next()` for frame delivery.
 - **Verify**: Measure frame delivery rate and jitter before/after.
 
@@ -67,7 +65,7 @@ Make the Handrail Lab GUI feel stable, scannable, and comfortable to use during 
 
 - Only after reliable frame delivery and primitive tracking exist.
 - Evaluate whether primitive centroid/bounding-box is sufficient for control mapping.
-- If insufficient, plan ML/CV infrastructure for hand-pose estimation.
+- If insufficient, plan open ML/CV infrastructure for hand-pose estimation. Do not add a proprietary Ultraleap SDK/runtime dependency.
 
 ## Constraints
 
