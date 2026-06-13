@@ -41,6 +41,8 @@ mod input;
 #[allow(dead_code)]
 mod ipc;
 mod leap;
+#[allow(dead_code)]
+mod leap_calibration;
 mod leap_tracker;
 #[allow(dead_code)]
 mod myo_orientation;

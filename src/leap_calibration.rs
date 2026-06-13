@@ -1,0 +1,896 @@
+use crate::spatial::{
+    LeapCalibrationStep, LeapFingerTarget, LeapTrackingState, LeapTrackingTelemetry,
+};
+
+const FOREGROUND_DELTA: u8 = 36;
+const MIN_STEREO_SCORE: f32 = 0.60;
+const REQUIRED_STABLE_FRAMES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeapCalibrationCommand {
+    Start,
+    Cancel,
+    CaptureStep,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LeapFpsSnapshot {
+    pub capture_fps: f32,
+    pub tracking_fps: f32,
+    pub preview_fps: f32,
+}
+
+#[derive(Debug)]
+pub struct LeapCalibratedTracker {
+    calibration_step: LeapCalibrationStep,
+    capture_requested: bool,
+    profile: Option<CalibrationProfile>,
+    temporal_history: Vec<LeapTrackingState>,
+}
+
+#[derive(Debug, Clone)]
+struct CalibrationProfile {
+    background: StereoBackground,
+    palm: Option<ShapeProfile>,
+    pointing: Option<PointingProfile>,
+}
+
+#[derive(Debug, Clone)]
+struct StereoBackground {
+    width: u32,
+    height: u32,
+    left: Vec<u8>,
+    right: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct ShapeProfile {
+    area: RangeProfile,
+    width: RangeProfile,
+    height: RangeProfile,
+    aspect: RangeProfile,
+}
+
+#[derive(Debug, Clone)]
+struct PointingProfile {
+    shape: ShapeProfile,
+    extension_ratio: RangeProfile,
+}
+
+#[derive(Debug, Clone)]
+struct RangeProfile {
+    min: f32,
+    max: f32,
+}
+
+#[derive(Debug, Clone)]
+struct EyeForeground {
+    pixels: u32,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    centroid_x: f32,
+    centroid_y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct StereoForeground {
+    left: EyeForeground,
+    right: EyeForeground,
+    stereo_score: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ShapeMetrics {
+    area: f32,
+    width: f32,
+    height: f32,
+    aspect: f32,
+    extension_ratio: f32,
+}
+
+#[derive(Debug, Clone)]
+struct FrameScore {
+    candidate_state: LeapTrackingState,
+    reason: String,
+    shape_score: f32,
+    stereo_score: f32,
+    fingertip: Option<LeapFingerTarget>,
+}
+
+#[derive(Debug, Clone)]
+struct TemporalState {
+    state: LeapTrackingState,
+    temporal_score: f32,
+}
+
+impl LeapCalibratedTracker {
+    pub fn new() -> Self {
+        Self {
+            calibration_step: LeapCalibrationStep::Idle,
+            capture_requested: false,
+            profile: None,
+            temporal_history: Vec::new(),
+        }
+    }
+
+    pub fn handle_command(&mut self, command: LeapCalibrationCommand) {
+        match command {
+            LeapCalibrationCommand::Start => {
+                self.calibration_step = LeapCalibrationStep::EmptyScene;
+                self.capture_requested = false;
+                self.profile = None;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationCommand::Cancel => {
+                self.calibration_step = LeapCalibrationStep::Idle;
+                self.capture_requested = false;
+            }
+            LeapCalibrationCommand::Reset => {
+                self.calibration_step = LeapCalibrationStep::Idle;
+                self.capture_requested = false;
+                self.profile = None;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationCommand::CaptureStep => {
+                if !matches!(
+                    self.calibration_step,
+                    LeapCalibrationStep::Idle | LeapCalibrationStep::Complete
+                ) {
+                    self.capture_requested = true;
+                }
+            }
+        }
+    }
+
+    pub fn process_frame(
+        &mut self,
+        frame: u64,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        fps: LeapFpsSnapshot,
+    ) -> LeapTrackingTelemetry {
+        let (left, right) = split_luma(width, height, bytes);
+        if self.capture_requested {
+            self.capture_current_step(width, height, &left, &right);
+            self.capture_requested = false;
+        }
+
+        let score = self.score_frame(width, height, &left, &right);
+        let temporal = self.push_temporal_state(score.candidate_state);
+        self.tracking_telemetry(frame, score, temporal, fps)
+    }
+
+    fn capture_current_step(&mut self, width: u32, height: u32, left: &[u8], right: &[u8]) {
+        match self.calibration_step {
+            LeapCalibrationStep::EmptyScene => {
+                self.profile = Some(CalibrationProfile {
+                    background: StereoBackground {
+                        width,
+                        height,
+                        left: left.to_vec(),
+                        right: right.to_vec(),
+                    },
+                    palm: None,
+                    pointing: None,
+                });
+                self.calibration_step = LeapCalibrationStep::OpenPalm;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationStep::OpenPalm => {
+                let Some(profile) = self.profile.as_mut() else {
+                    return;
+                };
+                let Some(stereo) =
+                    stereo_foreground(width, height, left, right, &profile.background)
+                else {
+                    return;
+                };
+                profile.palm = Some(ShapeProfile::from_metrics(&stereo.metrics(), 0.35));
+                self.calibration_step = LeapCalibrationStep::PointFinger;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationStep::PointFinger => {
+                let Some(profile) = self.profile.as_mut() else {
+                    return;
+                };
+                let Some(stereo) =
+                    stereo_foreground(width, height, left, right, &profile.background)
+                else {
+                    return;
+                };
+                let metrics = stereo.metrics();
+                profile.pointing = Some(PointingProfile {
+                    shape: ShapeProfile::from_metrics(&metrics, 0.35),
+                    extension_ratio: RangeProfile::around(metrics.extension_ratio, 0.30, 0.20),
+                });
+                self.calibration_step = LeapCalibrationStep::Complete;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationStep::VerifyNoFalsePositives => {
+                self.calibration_step = LeapCalibrationStep::Complete;
+                self.temporal_history.clear();
+            }
+            LeapCalibrationStep::Idle | LeapCalibrationStep::Complete => {}
+        }
+    }
+
+    fn score_frame(&self, width: u32, height: u32, left: &[u8], right: &[u8]) -> FrameScore {
+        let Some(profile) = &self.profile else {
+            return FrameScore::new(
+                LeapTrackingState::NoHand,
+                "Calibration required",
+                0.0,
+                0.0,
+                None,
+            );
+        };
+
+        if profile.background.width != width || profile.background.height != height {
+            return FrameScore::new(
+                LeapTrackingState::Uncertain,
+                "Calibrated frame size mismatch",
+                0.0,
+                0.0,
+                None,
+            );
+        }
+
+        let left_foreground = foreground_candidate(width, height, left, &profile.background.left);
+        let right_foreground =
+            foreground_candidate(width, height, right, &profile.background.right);
+        let stereo = match (left_foreground, right_foreground) {
+            (None, None) => {
+                return FrameScore::new(
+                    LeapTrackingState::NoHand,
+                    "No foreground above calibrated background",
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            (Some(foreground), None) | (None, Some(foreground)) => {
+                let shape_score = profile
+                    .palm
+                    .as_ref()
+                    .map(|palm| palm.score(&foreground.metrics()))
+                    .unwrap_or(0.0);
+                return FrameScore::new(
+                    LeapTrackingState::Uncertain,
+                    "Foreground missing in one eye",
+                    shape_score,
+                    0.0,
+                    None,
+                );
+            }
+            (Some(left), Some(right)) => StereoForeground::new(left, right, width, height),
+        };
+
+        if stereo.stereo_score < MIN_STEREO_SCORE {
+            return FrameScore::new(
+                LeapTrackingState::Uncertain,
+                "Stereo foreground disagreement",
+                0.0,
+                stereo.stereo_score,
+                None,
+            );
+        }
+
+        let metrics = stereo.metrics();
+        if let Some(pointing) = &profile.pointing {
+            let pointing_score = pointing.score(&metrics);
+            if pointing.matches(&metrics) && pointing_score >= MIN_STEREO_SCORE {
+                return FrameScore::new(
+                    LeapTrackingState::Pointing,
+                    "Pointing candidate stable shape and stereo",
+                    pointing_score,
+                    stereo.stereo_score,
+                    Some(stereo.fingertip(width, height)),
+                );
+            }
+        }
+
+        let Some(palm) = &profile.palm else {
+            return FrameScore::new(
+                LeapTrackingState::Uncertain,
+                "Open-palm calibration required",
+                0.0,
+                stereo.stereo_score,
+                None,
+            );
+        };
+
+        let palm_score = palm.score(&metrics);
+        if palm.matches(&metrics) && palm_score >= MIN_STEREO_SCORE {
+            return FrameScore::new(
+                LeapTrackingState::Palm,
+                "Palm candidate stable shape and stereo",
+                palm_score,
+                stereo.stereo_score,
+                None,
+            );
+        }
+
+        FrameScore::new(
+            LeapTrackingState::Uncertain,
+            "Foreground outside calibrated palm range",
+            palm_score,
+            stereo.stereo_score,
+            None,
+        )
+    }
+
+    fn push_temporal_state(&mut self, candidate_state: LeapTrackingState) -> TemporalState {
+        self.temporal_history.push(candidate_state);
+        if self.temporal_history.len() > REQUIRED_STABLE_FRAMES {
+            self.temporal_history.remove(0);
+        }
+
+        if matches!(candidate_state, LeapTrackingState::NoHand) {
+            return TemporalState {
+                state: LeapTrackingState::NoHand,
+                temporal_score: 1.0,
+            };
+        }
+
+        let matching = self
+            .temporal_history
+            .iter()
+            .rev()
+            .take(REQUIRED_STABLE_FRAMES)
+            .filter(|&&state| state == candidate_state)
+            .count();
+        let temporal_score = matching as f32 / REQUIRED_STABLE_FRAMES as f32;
+
+        if matches!(
+            candidate_state,
+            LeapTrackingState::Palm | LeapTrackingState::Pointing
+        ) && matching >= REQUIRED_STABLE_FRAMES
+        {
+            TemporalState {
+                state: candidate_state,
+                temporal_score,
+            }
+        } else {
+            TemporalState {
+                state: LeapTrackingState::Uncertain,
+                temporal_score,
+            }
+        }
+    }
+
+    fn tracking_telemetry(
+        &self,
+        frame: u64,
+        score: FrameScore,
+        temporal: TemporalState,
+        fps: LeapFpsSnapshot,
+    ) -> LeapTrackingTelemetry {
+        let confidence = match temporal.state {
+            LeapTrackingState::NoHand => 0.0,
+            LeapTrackingState::Uncertain => (score.shape_score * 0.45
+                + score.stereo_score * 0.35
+                + temporal.temporal_score * 0.20)
+                .clamp(0.0, 1.0),
+            LeapTrackingState::Palm | LeapTrackingState::Pointing => (score.shape_score * 0.40
+                + score.stereo_score * 0.30
+                + temporal.temporal_score * 0.30)
+                .clamp(0.0, 1.0),
+            LeapTrackingState::TrackingLost => 0.0,
+        };
+
+        LeapTrackingTelemetry {
+            frame,
+            state: temporal.state,
+            reason: score.reason,
+            shape_score: score.shape_score,
+            stereo_score: score.stereo_score,
+            temporal_score: temporal.temporal_score,
+            confidence,
+            fingertip: score.fingertip,
+            calibration_step: self.calibration_step,
+            calibration_progress: calibration_progress(self.calibration_step),
+            mouse_locked: true,
+            capture_fps: fps.capture_fps,
+            tracking_fps: fps.tracking_fps,
+            preview_fps: fps.preview_fps,
+        }
+    }
+}
+
+impl Default for LeapCalibratedTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn split_luma(width: u32, height: u32, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let sample_count = width.saturating_mul(height) as usize;
+    let mut left = vec![0; sample_count];
+    let mut right = vec![0; sample_count];
+    for idx in 0..sample_count {
+        let base = idx.saturating_mul(2);
+        if let Some(&value) = bytes.get(base) {
+            left[idx] = value;
+        }
+        if let Some(&value) = bytes.get(base + 1) {
+            right[idx] = value;
+        }
+    }
+    (left, right)
+}
+
+fn foreground_candidate(
+    width: u32,
+    height: u32,
+    luma: &[u8],
+    background: &[u8],
+) -> Option<EyeForeground> {
+    let sample_count = width.saturating_mul(height) as usize;
+    let mut pixels = 0u32;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut sum_x = 0f32;
+    let mut sum_y = 0f32;
+
+    for idx in 0..sample_count.min(luma.len()).min(background.len()) {
+        if luma[idx].saturating_sub(background[idx]) < FOREGROUND_DELTA {
+            continue;
+        }
+        let x = (idx as u32) % width;
+        let y = (idx as u32) / width;
+        pixels = pixels.saturating_add(1);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+        sum_x += x as f32;
+        sum_y += y as f32;
+    }
+
+    if pixels < required_foreground_pixels(width, height) {
+        return None;
+    }
+
+    Some(EyeForeground {
+        pixels,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        centroid_x: sum_x / pixels as f32,
+        centroid_y: sum_y / pixels as f32,
+    })
+}
+
+fn stereo_foreground(
+    width: u32,
+    height: u32,
+    left: &[u8],
+    right: &[u8],
+    background: &StereoBackground,
+) -> Option<StereoForeground> {
+    if background.width != width || background.height != height {
+        return None;
+    }
+    Some(StereoForeground::new(
+        foreground_candidate(width, height, left, &background.left)?,
+        foreground_candidate(width, height, right, &background.right)?,
+        width,
+        height,
+    ))
+}
+
+fn required_foreground_pixels(width: u32, height: u32) -> u32 {
+    (width.saturating_mul(height) / 300).clamp(4, 64)
+}
+
+fn calibration_progress(step: LeapCalibrationStep) -> f32 {
+    match step {
+        LeapCalibrationStep::Idle => 0.0,
+        LeapCalibrationStep::EmptyScene => 0.10,
+        LeapCalibrationStep::OpenPalm => 0.40,
+        LeapCalibrationStep::PointFinger => 0.70,
+        LeapCalibrationStep::VerifyNoFalsePositives => 0.90,
+        LeapCalibrationStep::Complete => 1.0,
+    }
+}
+
+impl EyeForeground {
+    fn width(&self) -> u32 {
+        self.max_x.saturating_sub(self.min_x).saturating_add(1)
+    }
+
+    fn height(&self) -> u32 {
+        self.max_y.saturating_sub(self.min_y).saturating_add(1)
+    }
+
+    fn metrics(&self) -> ShapeMetrics {
+        let width = self.width().max(1) as f32;
+        let height = self.height().max(1) as f32;
+        ShapeMetrics {
+            area: self.pixels as f32,
+            width,
+            height,
+            aspect: width / height,
+            extension_ratio: height / width,
+        }
+    }
+}
+
+impl StereoForeground {
+    fn new(left: EyeForeground, right: EyeForeground, width: u32, height: u32) -> Self {
+        let centroid_dx = normalized_abs_diff(left.centroid_x, right.centroid_x, width);
+        let centroid_dy = normalized_abs_diff(left.centroid_y, right.centroid_y, height);
+        let area_ratio = ratio_score(left.pixels as f32, right.pixels as f32);
+        let box_ratio = ratio_score(left.width() as f32, right.width() as f32)
+            .min(ratio_score(left.height() as f32, right.height() as f32));
+        let alignment_score = (1.0 - (centroid_dx + centroid_dy) * 2.0).clamp(0.0, 1.0);
+        let stereo_score =
+            (alignment_score * 0.50 + area_ratio * 0.30 + box_ratio * 0.20).clamp(0.0, 1.0);
+        Self {
+            left,
+            right,
+            stereo_score,
+        }
+    }
+
+    fn metrics(&self) -> ShapeMetrics {
+        let left = self.left.metrics();
+        let right = self.right.metrics();
+        ShapeMetrics {
+            area: (left.area + right.area) * 0.5,
+            width: (left.width + right.width) * 0.5,
+            height: (left.height + right.height) * 0.5,
+            aspect: (left.aspect + right.aspect) * 0.5,
+            extension_ratio: (left.extension_ratio + right.extension_ratio) * 0.5,
+        }
+    }
+
+    fn fingertip(&self, width: u32, height: u32) -> LeapFingerTarget {
+        let x = ((self.left.centroid_x + self.right.centroid_x) * 0.5).round();
+        let y = self.left.min_y.min(self.right.min_y) as f32;
+        LeapFingerTarget {
+            x: normalize_coordinate(x, width),
+            y: normalize_coordinate(y, height),
+        }
+    }
+}
+
+impl ShapeProfile {
+    fn from_metrics(metrics: &ShapeMetrics, tolerance: f32) -> Self {
+        Self {
+            area: RangeProfile::around(metrics.area, tolerance, 4.0),
+            width: RangeProfile::around(metrics.width, tolerance, 2.0),
+            height: RangeProfile::around(metrics.height, tolerance, 2.0),
+            aspect: RangeProfile::around(metrics.aspect, tolerance, 0.10),
+        }
+    }
+
+    fn matches(&self, metrics: &ShapeMetrics) -> bool {
+        self.area.contains(metrics.area)
+            && self.width.contains(metrics.width)
+            && self.height.contains(metrics.height)
+            && self.aspect.contains(metrics.aspect)
+    }
+
+    fn score(&self, metrics: &ShapeMetrics) -> f32 {
+        ((self.area.score(metrics.area)
+            + self.width.score(metrics.width)
+            + self.height.score(metrics.height)
+            + self.aspect.score(metrics.aspect))
+            / 4.0)
+            .clamp(0.0, 1.0)
+    }
+}
+
+impl PointingProfile {
+    fn matches(&self, metrics: &ShapeMetrics) -> bool {
+        self.shape.matches(metrics) && self.extension_ratio.contains(metrics.extension_ratio)
+    }
+
+    fn score(&self, metrics: &ShapeMetrics) -> f32 {
+        (self.shape.score(metrics) * 0.70
+            + self.extension_ratio.score(metrics.extension_ratio) * 0.30)
+            .clamp(0.0, 1.0)
+    }
+}
+
+impl RangeProfile {
+    fn around(value: f32, tolerance: f32, floor: f32) -> Self {
+        let delta = (value.abs() * tolerance).max(floor);
+        Self {
+            min: (value - delta).max(0.0),
+            max: value + delta,
+        }
+    }
+
+    fn contains(&self, value: f32) -> bool {
+        value >= self.min && value <= self.max
+    }
+
+    fn score(&self, value: f32) -> f32 {
+        if self.contains(value) {
+            return 1.0;
+        }
+        let span = (self.max - self.min).max(1.0);
+        let distance = if value < self.min {
+            self.min - value
+        } else {
+            value - self.max
+        };
+        (1.0 - distance / span).clamp(0.0, 1.0)
+    }
+}
+
+impl FrameScore {
+    fn new(
+        candidate_state: LeapTrackingState,
+        reason: &str,
+        shape_score: f32,
+        stereo_score: f32,
+        fingertip: Option<LeapFingerTarget>,
+    ) -> Self {
+        Self {
+            candidate_state,
+            reason: reason.into(),
+            shape_score: shape_score.clamp(0.0, 1.0),
+            stereo_score: stereo_score.clamp(0.0, 1.0),
+            fingertip,
+        }
+    }
+}
+
+fn normalized_abs_diff(left: f32, right: f32, extent: u32) -> f32 {
+    if extent <= 1 {
+        0.0
+    } else {
+        ((left - right).abs() / (extent - 1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+fn ratio_score(left: f32, right: f32) -> f32 {
+    if left <= 0.0 || right <= 0.0 {
+        return 0.0;
+    }
+    (left.min(right) / left.max(right)).clamp(0.0, 1.0)
+}
+
+fn normalize_coordinate(value: f32, extent: u32) -> f32 {
+    if extent <= 1 {
+        0.0
+    } else {
+        (value / (extent - 1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(unused_assignments)]
+
+    use super::*;
+
+    fn frame(
+        width: u32,
+        height: u32,
+        left_lit: &[(u32, u32)],
+        right_lit: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut bytes = vec![12u8; width as usize * height as usize * 2];
+        for &(x, y) in left_lit {
+            let idx = (y * width + x) as usize * 2;
+            bytes[idx] = 220;
+        }
+        for &(x, y) in right_lit {
+            let idx = (y * width + x) as usize * 2 + 1;
+            bytes[idx] = 220;
+        }
+        bytes
+    }
+
+    fn rect(x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<(u32, u32)> {
+        let mut pixels = Vec::new();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                pixels.push((x, y));
+            }
+        }
+        pixels
+    }
+
+    fn pointing_shape(offset_x: u32) -> Vec<(u32, u32)> {
+        let mut pixels = rect(offset_x + 7, 10, offset_x + 13, 17);
+        pixels.extend(rect(offset_x + 10, 3, offset_x + 11, 10));
+        pixels
+    }
+
+    fn palm_shape(offset_x: u32) -> Vec<(u32, u32)> {
+        rect(offset_x + 6, 9, offset_x + 15, 18)
+    }
+
+    #[test]
+    fn empty_scene_calibration_reports_no_hand() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let empty = frame(32, 24, &[], &[]);
+
+        let tracking = tracker.process_frame(1, 32, 24, &empty, LeapFpsSnapshot::default());
+
+        assert_eq!(tracking.calibration_step, LeapCalibrationStep::OpenPalm);
+        assert_eq!(tracking.state, LeapTrackingState::NoHand);
+        assert!(tracking.mouse_locked);
+    }
+
+    #[test]
+    fn calibrated_static_keyboard_blob_is_rejected() {
+        let mut tracker = LeapCalibratedTracker::new();
+        let keyboard = rect(2, 18, 29, 21);
+        let empty_with_keyboard = frame(32, 24, &keyboard, &keyboard);
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(1, 32, 24, &empty_with_keyboard, LeapFpsSnapshot::default());
+
+        let tracking =
+            tracker.process_frame(2, 32, 24, &empty_with_keyboard, LeapFpsSnapshot::default());
+
+        assert!(matches!(
+            tracking.state,
+            LeapTrackingState::NoHand | LeapTrackingState::Uncertain
+        ));
+        assert_ne!(tracking.state, LeapTrackingState::Palm);
+        assert_ne!(tracking.state, LeapTrackingState::Pointing);
+    }
+
+    #[test]
+    fn stable_palm_requires_shape_and_stereo_agreement() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let left = palm_shape(0);
+        let right = palm_shape(1);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &left, &right),
+            LeapFpsSnapshot::default(),
+        );
+
+        let mut latest = tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &left, &right),
+            LeapFpsSnapshot::default(),
+        );
+        latest = tracker.process_frame(
+            4,
+            32,
+            24,
+            &frame(32, 24, &left, &right),
+            LeapFpsSnapshot::default(),
+        );
+        latest = tracker.process_frame(
+            5,
+            32,
+            24,
+            &frame(32, 24, &left, &right),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(latest.state, LeapTrackingState::Palm);
+        assert!(
+            latest.shape_score >= 0.60,
+            "shape score was {}",
+            latest.shape_score
+        );
+        assert!(
+            latest.stereo_score >= 0.60,
+            "stereo score was {}",
+            latest.stereo_score
+        );
+    }
+
+    #[test]
+    fn pointing_requires_pointing_calibration_and_temporal_stability() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        let mut latest = tracker.process_frame(
+            4,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        latest = tracker.process_frame(
+            5,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        latest = tracker.process_frame(
+            6,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(latest.state, LeapTrackingState::Pointing);
+        assert!(matches!(latest.fingertip, Some(LeapFingerTarget { x, y }) if x > 0.0 && y > 0.0));
+        assert!(latest.mouse_locked);
+    }
+
+    #[test]
+    fn one_noisy_frame_does_not_flip_to_palm() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        let noisy = tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_ne!(noisy.state, LeapTrackingState::Palm);
+        assert!(noisy.temporal_score < 1.0);
+    }
+}
