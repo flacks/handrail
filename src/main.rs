@@ -1211,11 +1211,22 @@ async fn handle_ipc_client(
 
     // Push an initial snapshot to the new client.
     let _ = control_tx.send(ControlMsg::SendSnapshot).await;
+    let command_control_tx = control_tx.clone();
+    let mut command_reader = tokio::spawn(async move {
+        loop {
+            match ipc::read_command(&mut reader).await {
+                Ok(c) => dispatch_ipc_command(c, &command_control_tx).await,
+                Err(e) => {
+                    tracing::debug!("IPC read ended: {e:#}");
+                    break;
+                }
+            }
+        }
+    });
+    let mut reader_finished = false;
 
     loop {
         tokio::select! {
-            biased;
-
             t = telemetry_rx.recv() => {
                 match t {
                     Ok(t) => {
@@ -1231,16 +1242,18 @@ async fn handle_ipc_client(
                 }
             }
 
-            cmd = ipc::read_command(&mut reader) => {
-                match cmd {
-                    Ok(c) => dispatch_ipc_command(c, &control_tx).await,
-                    Err(e) => {
-                        tracing::debug!("IPC read ended: {e:#}");
-                        break;
-                    }
+            result = &mut command_reader => {
+                reader_finished = true;
+                if let Err(e) = result {
+                    tracing::debug!("IPC command reader task ended: {e:#}");
                 }
+                break;
             }
         }
+    }
+    if !reader_finished {
+        command_reader.abort();
+        let _ = command_reader.await;
     }
     info!("IPC client disconnected");
     Ok(())
@@ -1407,6 +1420,60 @@ mod tests {
         assert!(smoothed > 10.0);
         assert!(smoothed < 20.0);
         assert!((smoothed - 12.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn ipc_client_reads_commands_while_telemetry_write_is_backpressured() {
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let (telemetry_tx, telemetry_rx) = broadcast::channel(16);
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let server_task = tokio::spawn(handle_ipc_client(server_stream, telemetry_rx, control_tx));
+
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(ControlMsg::SendSnapshot)
+        ));
+
+        let (_client_read_half, client_write_half) = client_stream.into_split();
+        let mut client_writer = client_write_half.compat_write();
+        let large_eye = vec![0x80; 8 * 1024 * 1024];
+        telemetry_tx
+            .send(Telemetry::RawTelemetry(RawTelemetry::LeapPreview(
+                spatial::LeapPreviewTelemetry {
+                    frame: 1,
+                    source_width: 2048,
+                    source_height: 1024,
+                    preview_width: 2048,
+                    preview_height: 1024,
+                    left_rgba: large_eye.clone(),
+                    right_rgba: large_eye,
+                    threshold: 42,
+                },
+            )))
+            .unwrap();
+
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+        ipc::write_message(
+            &mut client_writer,
+            ipc::build_command(&Command::LeapCalibration {
+                action: LeapCalibrationCommand::CaptureStep,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let received = tokio::time::timeout(StdDuration::from_millis(250), control_rx.recv()).await;
+        server_task.abort();
+        let _ = server_task.await;
+
+        match received {
+            Ok(Some(ControlMsg::LeapCalibration(LeapCalibrationCommand::CaptureStep))) => {}
+            Ok(Some(_)) => panic!("received a different control message"),
+            Ok(None) => panic!("control channel closed before calibration command arrived"),
+            Err(_) => panic!(
+                "timed out waiting for Leap calibration command while telemetry write was backpressured"
+            ),
+        }
     }
 
     fn unique_temp_config_path(name: &str) -> PathBuf {
