@@ -248,6 +248,7 @@ impl LeapAbsentReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LeapTrackingState {
     NoHand,
     Uncertain,
@@ -290,6 +291,7 @@ impl LeapTrackingState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LeapCalibrationStep {
     Idle,
     EmptyScene,
@@ -489,6 +491,11 @@ mod tests {
 
     #[test]
     fn leap_tracking_state_strings_are_stable() {
+        #[derive(Debug, serde::Deserialize, serde::Serialize)]
+        struct StateProbe {
+            state: LeapTrackingState,
+        }
+
         assert_eq!(LeapTrackingState::NoHand.as_str(), "no_hand");
         assert_eq!(LeapTrackingState::Uncertain.as_str(), "uncertain");
         assert_eq!(LeapTrackingState::Palm.as_str(), "palm");
@@ -500,10 +507,25 @@ mod tests {
         );
         assert_eq!(LeapTrackingState::Pointing.label(), "Pointing");
         assert_eq!(LeapTrackingState::NoHand.label(), "No Hand");
+
+        let encoded = toml::to_string(&StateProbe {
+            state: LeapTrackingState::TrackingLost,
+        })
+        .expect("state should serialize");
+        assert_eq!(encoded.trim(), r#"state = "tracking_lost""#);
+
+        let decoded: StateProbe = toml::from_str(r#"state = "no_hand""#)
+            .expect("state should deserialize from stable snake_case");
+        assert_eq!(decoded.state, LeapTrackingState::NoHand);
     }
 
     #[test]
     fn leap_calibration_step_strings_are_stable() {
+        #[derive(Debug, serde::Deserialize, serde::Serialize)]
+        struct StepProbe {
+            step: LeapCalibrationStep,
+        }
+
         assert_eq!(LeapCalibrationStep::Idle.as_str(), "idle");
         assert_eq!(LeapCalibrationStep::EmptyScene.as_str(), "empty_scene");
         assert_eq!(LeapCalibrationStep::OpenPalm.as_str(), "open_palm");
@@ -521,6 +543,16 @@ mod tests {
             LeapCalibrationStep::VerifyNoFalsePositives.label(),
             "Verify No False Positives"
         );
+
+        let encoded = toml::to_string(&StepProbe {
+            step: LeapCalibrationStep::VerifyNoFalsePositives,
+        })
+        .expect("step should serialize");
+        assert_eq!(encoded.trim(), r#"step = "verify_no_false_positives""#);
+
+        let decoded: StepProbe = toml::from_str(r#"step = "open_palm""#)
+            .expect("step should deserialize from stable snake_case");
+        assert_eq!(decoded.step, LeapCalibrationStep::OpenPalm);
     }
 
     #[test]
@@ -634,5 +666,30 @@ mod tests {
         assert_eq!(event.dx, 250);
         assert_eq!(event.dy, 750);
         assert!((event.confidence - 0.83).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn leap_tracking_event_marks_missing_fingertip() {
+        let tracking = LeapTrackingTelemetry {
+            frame: 10,
+            state: LeapTrackingState::NoHand,
+            reason: "no fingertip".into(),
+            shape_score: 0.0,
+            stereo_score: 0.0,
+            temporal_score: 0.0,
+            confidence: 0.1,
+            fingertip: None,
+            calibration_step: LeapCalibrationStep::EmptyScene,
+            calibration_progress: 0.25,
+            mouse_locked: false,
+            capture_fps: 0.0,
+            tracking_fps: 0.0,
+            preview_fps: 0.0,
+        };
+
+        let event = leap_tracking_event(&tracking);
+
+        assert_eq!(event.dx, -1);
+        assert_eq!(event.dy, -1);
     }
 }
