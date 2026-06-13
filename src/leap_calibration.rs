@@ -5,6 +5,7 @@ use crate::spatial::{
 const FOREGROUND_DELTA: u8 = 36;
 const MIN_STEREO_SCORE: f32 = 0.60;
 const REQUIRED_STABLE_FRAMES: usize = 3;
+const TRACKING_LOST_GRACE_FRAMES: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapCalibrationCommand {
@@ -27,6 +28,8 @@ pub struct LeapCalibratedTracker {
     capture_requested: bool,
     profile: Option<CalibrationProfile>,
     temporal_history: Vec<LeapTrackingState>,
+    last_stable_state: Option<LeapTrackingState>,
+    tracking_lost_frames_remaining: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +116,8 @@ impl LeapCalibratedTracker {
             capture_requested: false,
             profile: None,
             temporal_history: Vec::new(),
+            last_stable_state: None,
+            tracking_lost_frames_remaining: 0,
         }
     }
 
@@ -123,16 +128,24 @@ impl LeapCalibratedTracker {
                 self.capture_requested = false;
                 self.profile = None;
                 self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationCommand::Cancel => {
                 self.calibration_step = LeapCalibrationStep::Idle;
                 self.capture_requested = false;
+                self.profile = None;
+                self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationCommand::Reset => {
                 self.calibration_step = LeapCalibrationStep::Idle;
                 self.capture_requested = false;
                 self.profile = None;
                 self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationCommand::CaptureStep => {
                 if !matches!(
@@ -179,6 +192,8 @@ impl LeapCalibratedTracker {
                 });
                 self.calibration_step = LeapCalibrationStep::OpenPalm;
                 self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationStep::OpenPalm => {
                 let Some(profile) = self.profile.as_mut() else {
@@ -192,6 +207,8 @@ impl LeapCalibratedTracker {
                 profile.palm = Some(ShapeProfile::from_metrics(&stereo.metrics(), 0.35));
                 self.calibration_step = LeapCalibrationStep::PointFinger;
                 self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationStep::PointFinger => {
                 let Some(profile) = self.profile.as_mut() else {
@@ -207,12 +224,22 @@ impl LeapCalibratedTracker {
                     shape: ShapeProfile::from_metrics(&metrics, 0.35),
                     extension_ratio: RangeProfile::around(metrics.extension_ratio, 0.30, 0.20),
                 });
-                self.calibration_step = LeapCalibrationStep::Complete;
+                self.calibration_step = LeapCalibrationStep::VerifyNoFalsePositives;
                 self.temporal_history.clear();
+                self.last_stable_state = None;
+                self.tracking_lost_frames_remaining = 0;
             }
             LeapCalibrationStep::VerifyNoFalsePositives => {
-                self.calibration_step = LeapCalibrationStep::Complete;
-                self.temporal_history.clear();
+                let score = self.score_frame(width, height, left, right);
+                if !matches!(
+                    score.candidate_state,
+                    LeapTrackingState::Palm | LeapTrackingState::Pointing
+                ) {
+                    self.calibration_step = LeapCalibrationStep::Complete;
+                    self.temporal_history.clear();
+                    self.last_stable_state = None;
+                    self.tracking_lost_frames_remaining = 0;
+                }
             }
             LeapCalibrationStep::Idle | LeapCalibrationStep::Complete => {}
         }
@@ -329,13 +356,6 @@ impl LeapCalibratedTracker {
             self.temporal_history.remove(0);
         }
 
-        if matches!(candidate_state, LeapTrackingState::NoHand) {
-            return TemporalState {
-                state: LeapTrackingState::NoHand,
-                temporal_score: 1.0,
-            };
-        }
-
         let matching = self
             .temporal_history
             .iter()
@@ -350,9 +370,33 @@ impl LeapCalibratedTracker {
             LeapTrackingState::Palm | LeapTrackingState::Pointing
         ) && matching >= REQUIRED_STABLE_FRAMES
         {
+            self.last_stable_state = Some(candidate_state);
+            self.tracking_lost_frames_remaining = TRACKING_LOST_GRACE_FRAMES;
             TemporalState {
                 state: candidate_state,
                 temporal_score,
+            }
+        } else if matches!(
+            candidate_state,
+            LeapTrackingState::NoHand | LeapTrackingState::Uncertain
+        ) && self.last_stable_state.is_some()
+            && self.tracking_lost_frames_remaining > 0
+        {
+            self.tracking_lost_frames_remaining =
+                self.tracking_lost_frames_remaining.saturating_sub(1);
+            if self.tracking_lost_frames_remaining == 0 {
+                self.last_stable_state = None;
+            }
+            TemporalState {
+                state: LeapTrackingState::TrackingLost,
+                temporal_score,
+            }
+        } else if matches!(candidate_state, LeapTrackingState::NoHand) {
+            self.last_stable_state = None;
+            self.tracking_lost_frames_remaining = 0;
+            TemporalState {
+                state: LeapTrackingState::NoHand,
+                temporal_score: 1.0,
             }
         } else {
             TemporalState {
@@ -382,6 +426,12 @@ impl LeapCalibratedTracker {
             LeapTrackingState::TrackingLost => 0.0,
         };
 
+        let fingertip = if matches!(temporal.state, LeapTrackingState::Pointing) {
+            score.fingertip
+        } else {
+            None
+        };
+
         LeapTrackingTelemetry {
             frame,
             state: temporal.state,
@@ -390,7 +440,7 @@ impl LeapCalibratedTracker {
             stereo_score: score.stereo_score,
             temporal_score: temporal.temporal_score,
             confidence,
-            fingertip: score.fingertip,
+            fingertip,
             calibration_step: self.calibration_step,
             calibration_progress: calibration_progress(self.calibration_step),
             mouse_locked: true,
@@ -713,6 +763,45 @@ mod tests {
         rect(offset_x + 6, 9, offset_x + 15, 18)
     }
 
+    fn calibrated_tracker() -> LeapCalibratedTracker {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let tracking = tracker.process_frame(
+            4,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        assert_eq!(tracking.calibration_step, LeapCalibrationStep::Complete);
+        tracker
+    }
+
     #[test]
     fn empty_scene_calibration_reports_no_hand() {
         let mut tracker = LeapCalibratedTracker::new();
@@ -859,6 +948,129 @@ mod tests {
         assert_eq!(latest.state, LeapTrackingState::Pointing);
         assert!(matches!(latest.fingertip, Some(LeapFingerTarget { x, y }) if x > 0.0 && y > 0.0));
         assert!(latest.mouse_locked);
+    }
+
+    #[test]
+    fn pointing_capture_requires_false_positive_verification_before_complete() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+
+        let after_pointing_capture = tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(
+            after_pointing_capture.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        );
+
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let blocked = tracker.process_frame(
+            4,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(
+            blocked.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        );
+
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let completed = tracker.process_frame(
+            5,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(completed.calibration_step, LeapCalibrationStep::Complete);
+    }
+
+    #[test]
+    fn unstable_pointing_does_not_publish_fingertip() {
+        let mut tracker = calibrated_tracker();
+        let pointing = frame(32, 24, &pointing_shape(0), &pointing_shape(1));
+
+        let first = tracker.process_frame(10, 32, 24, &pointing, LeapFpsSnapshot::default());
+
+        assert_eq!(first.state, LeapTrackingState::Uncertain);
+        assert_eq!(first.fingertip, None);
+
+        let second = tracker.process_frame(11, 32, 24, &pointing, LeapFpsSnapshot::default());
+
+        assert_eq!(second.state, LeapTrackingState::Uncertain);
+        assert_eq!(second.fingertip, None);
+
+        let third = tracker.process_frame(12, 32, 24, &pointing, LeapFpsSnapshot::default());
+
+        assert_eq!(third.state, LeapTrackingState::Pointing);
+        assert!(third.fingertip.is_some());
+    }
+
+    #[test]
+    fn cancel_clears_active_calibration_profile() {
+        let mut tracker = calibrated_tracker();
+        tracker.handle_command(LeapCalibrationCommand::Cancel);
+
+        let tracking = tracker.process_frame(
+            10,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+
+        assert_eq!(tracking.calibration_step, LeapCalibrationStep::Idle);
+        assert_eq!(tracking.state, LeapTrackingState::NoHand);
+    }
+
+    #[test]
+    fn stable_hand_loss_reports_tracking_lost_briefly() {
+        let mut tracker = calibrated_tracker();
+        let palm = frame(32, 24, &palm_shape(0), &palm_shape(1));
+        let empty = frame(32, 24, &[], &[]);
+
+        tracker.process_frame(10, 32, 24, &palm, LeapFpsSnapshot::default());
+        tracker.process_frame(11, 32, 24, &palm, LeapFpsSnapshot::default());
+        let stable = tracker.process_frame(12, 32, 24, &palm, LeapFpsSnapshot::default());
+
+        assert_eq!(stable.state, LeapTrackingState::Palm);
+
+        let lost = tracker.process_frame(13, 32, 24, &empty, LeapFpsSnapshot::default());
+
+        assert_eq!(lost.state, LeapTrackingState::TrackingLost);
+
+        let mut settled = lost;
+        for frame_id in 14..=17 {
+            settled = tracker.process_frame(frame_id, 32, 24, &empty, LeapFpsSnapshot::default());
+        }
+
+        assert_eq!(settled.state, LeapTrackingState::NoHand);
     }
 
     #[test]
