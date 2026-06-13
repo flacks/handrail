@@ -61,7 +61,7 @@ use imu::{ArmOrientation, ImuProcessor};
 use ipc::{
     Command, ConfigSnapshotTelemetry, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry,
 };
-use leap_calibration::LeapCalibrationCommand;
+use leap_calibration::{LeapCalibratedTracker, LeapCalibrationCommand, LeapFpsSnapshot};
 use output::{PointerOutput, PointerOutputDevice};
 use spatial::{
     DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
@@ -70,8 +70,9 @@ use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc as std_mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -142,6 +143,7 @@ struct MyoTaskHandle {
 
 struct LeapTaskHandle {
     cancel: Arc<AtomicBool>,
+    command_tx: std_mpsc::Sender<LeapCalibrationCommand>,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -227,6 +229,7 @@ fn spawn_leap_task(
 ) -> LeapTaskHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = cancel.clone();
+    let (command_tx, command_rx) = std_mpsc::channel::<LeapCalibrationCommand>();
     let join = tokio::task::spawn_blocking(move || {
         run_leap_capture_loop(
             leap_device_path,
@@ -235,9 +238,14 @@ fn spawn_leap_task(
             telemetry_tx,
             state,
             task_cancel,
+            command_rx,
         );
     });
-    LeapTaskHandle { cancel, join }
+    LeapTaskHandle {
+        cancel,
+        command_tx,
+        join,
+    }
 }
 
 fn run_leap_capture_loop(
@@ -247,6 +255,7 @@ fn run_leap_capture_loop(
     telemetry_tx: broadcast::Sender<Telemetry>,
     state: Arc<Mutex<SharedState>>,
     cancel: Arc<AtomicBool>,
+    command_rx: std_mpsc::Receiver<LeapCalibrationCommand>,
 ) {
     if cancel.load(Ordering::Relaxed) {
         return;
@@ -292,6 +301,10 @@ fn run_leap_capture_loop(
     let mut backoff = leap::LeapRetryBackoff::default();
     let mut first_failure = true;
     let mut last_failure_delay_ms = 0;
+    let mut tracker = LeapCalibratedTracker::new();
+    let mut capture_rate = RateMeter::new();
+    let mut tracking_rate = RateMeter::new();
+    let mut preview_rate = RateMeter::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -306,12 +319,28 @@ fn run_leap_capture_loop(
                 backoff.record_success();
                 first_failure = true;
                 last_failure_delay_ms = 0;
+                while let Ok(command) = command_rx.try_recv() {
+                    tracker.handle_command(command);
+                }
                 let t = leap::frame_telemetry(frame.frame, frame.width, frame.height, &frame.bytes);
                 let primitives = leap_tracker::detect_primitives(
                     frame.frame,
                     frame.width,
                     frame.height,
                     &frame.bytes,
+                );
+                let capture_fps = capture_rate.mark(Instant::now());
+                let tracking_fps = tracking_rate.mark(Instant::now());
+                let mut tracking = tracker.process_frame(
+                    frame.frame,
+                    frame.width,
+                    frame.height,
+                    &frame.bytes,
+                    LeapFpsSnapshot {
+                        capture_fps,
+                        tracking_fps,
+                        preview_fps: preview_rate.fps,
+                    },
                 );
                 let preview = leap::stereo_preview(
                     frame.frame,
@@ -322,9 +351,11 @@ fn run_leap_capture_loop(
                     120,
                     primitives.threshold,
                 );
+                tracking.preview_fps = preview_rate.mark(Instant::now());
                 let raw_frame = RawTelemetry::LeapFrame(t.clone());
                 let raw_primitives = RawTelemetry::LeapPrimitives(primitives.clone());
                 let raw_preview = RawTelemetry::LeapPreview(preview);
+                let raw_tracking = RawTelemetry::LeapTracking(tracking.clone());
                 let status = {
                     let mut guard = state.blocking_lock();
                     guard.leap_state = DeviceState::Streaming;
@@ -346,10 +377,14 @@ fn run_leap_capture_loop(
                 let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_frame));
                 let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_primitives));
                 let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_preview));
+                let _ = telemetry_tx.send(Telemetry::RawTelemetry(raw_tracking));
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::leap_presence_event(
                     &primitives,
                 )));
-                sleep_with_cancel(&cancel, Duration::from_millis(250));
+                let _ = telemetry_tx.send(Telemetry::Interaction(spatial::leap_tracking_event(
+                    &tracking,
+                )));
+                std::thread::yield_now();
             }
             Err(e) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -394,6 +429,37 @@ fn run_leap_capture_loop(
     }
 
     info!("Leap capture task stopped");
+}
+
+struct RateMeter {
+    last: Option<Instant>,
+    fps: f32,
+}
+
+impl RateMeter {
+    fn new() -> Self {
+        Self {
+            last: None,
+            fps: 0.0,
+        }
+    }
+
+    fn mark(&mut self, now: Instant) -> f32 {
+        if let Some(last) = self.last.replace(now) {
+            let dt = now.saturating_duration_since(last).as_secs_f32();
+            if dt > 0.0 {
+                let sample = 1.0 / dt;
+                self.fps = if self.fps == 0.0 {
+                    sample
+                } else {
+                    self.fps * 0.80 + sample * 0.20
+                };
+            }
+        } else {
+            self.last = Some(now);
+        }
+        self.fps
+    }
 }
 
 fn sleep_with_cancel(cancel: &AtomicBool, duration: Duration) {
@@ -1045,10 +1111,16 @@ async fn handle_control(
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
         ControlMsg::LeapCalibration(action) => {
-            info!(
-                ?action,
-                "Leap calibration command received before tracker wiring"
-            );
+            if let Some(task) = leap_task.as_ref() {
+                if let Err(e) = task.command_tx.send(action) {
+                    warn!(?action, error = %e, "Leap calibration command could not be sent to Leap task");
+                }
+            } else {
+                warn!(
+                    ?action,
+                    "Leap calibration command ignored because Leap task is not running"
+                );
+            }
         }
         ControlMsg::Recenter => {
             imu_proc.lock().await.recenter();
@@ -1200,7 +1272,7 @@ async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
     type ControlTestContext = (
         Arc<Mutex<PointerOutputDevice>>,
@@ -1263,6 +1335,78 @@ mod tests {
         .await;
 
         telemetry_rx
+    }
+
+    #[tokio::test]
+    async fn handle_control_forwards_leap_calibration_to_running_task() {
+        let live_cfg = config::Config::default();
+        let processor_imu = live_cfg.imu.clone();
+        let (mouse, imu_proc, gesture_proc, live_config, state, ble_evt_tx, telemetry_tx) =
+            control_test_context(live_cfg, processor_imu);
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let mut myo_task = None;
+        let mut leap_task = Some(LeapTaskHandle {
+            cancel: Arc::new(AtomicBool::new(false)),
+            command_tx,
+            join: tokio::spawn(async {}),
+        });
+
+        handle_control(
+            ControlMsg::LeapCalibration(LeapCalibrationCommand::Start),
+            &mouse,
+            &imu_proc,
+            &gesture_proc,
+            &live_config,
+            &state,
+            &None,
+            &mut myo_task,
+            &ble_evt_tx,
+            &None,
+            &mut leap_task,
+            &None,
+            640,
+            240,
+            &telemetry_tx,
+        )
+        .await;
+
+        assert_eq!(
+            command_rx.try_recv().unwrap(),
+            LeapCalibrationCommand::Start
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_maps_leap_calibration_command_to_control() {
+        let (control_tx, mut control_rx) = mpsc::channel(1);
+
+        dispatch_ipc_command(
+            Command::LeapCalibration {
+                action: LeapCalibrationCommand::Start,
+            },
+            &control_tx,
+        )
+        .await;
+
+        let received = control_rx.recv().await.expect("control message");
+        assert!(matches!(
+            received,
+            ControlMsg::LeapCalibration(LeapCalibrationCommand::Start)
+        ));
+    }
+
+    #[test]
+    fn rate_meter_uses_elapsed_time_and_smooths_samples() {
+        let mut meter = RateMeter::new();
+        let start = Instant::now();
+
+        assert_eq!(meter.mark(start), 0.0);
+        assert!((meter.mark(start + StdDuration::from_millis(100)) - 10.0).abs() < 0.01);
+
+        let smoothed = meter.mark(start + StdDuration::from_millis(150));
+        assert!(smoothed > 10.0);
+        assert!(smoothed < 20.0);
+        assert!((smoothed - 12.0).abs() < 0.01);
     }
 
     fn unique_temp_config_path(name: &str) -> PathBuf {
