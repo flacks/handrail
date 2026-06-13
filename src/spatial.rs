@@ -248,6 +248,118 @@ impl LeapAbsentReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeapTrackingState {
+    NoHand,
+    Uncertain,
+    Palm,
+    Pointing,
+    TrackingLost,
+}
+
+impl LeapTrackingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeapTrackingState::NoHand => "no_hand",
+            LeapTrackingState::Uncertain => "uncertain",
+            LeapTrackingState::Palm => "palm",
+            LeapTrackingState::Pointing => "pointing",
+            LeapTrackingState::TrackingLost => "tracking_lost",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeapTrackingState::NoHand => "No Hand",
+            LeapTrackingState::Uncertain => "Uncertain",
+            LeapTrackingState::Palm => "Palm",
+            LeapTrackingState::Pointing => "Pointing",
+            LeapTrackingState::TrackingLost => "Tracking Lost",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no_hand" => Some(LeapTrackingState::NoHand),
+            "uncertain" => Some(LeapTrackingState::Uncertain),
+            "palm" => Some(LeapTrackingState::Palm),
+            "pointing" => Some(LeapTrackingState::Pointing),
+            "tracking_lost" => Some(LeapTrackingState::TrackingLost),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeapCalibrationStep {
+    Idle,
+    EmptyScene,
+    OpenPalm,
+    PointFinger,
+    VerifyNoFalsePositives,
+    Complete,
+}
+
+impl LeapCalibrationStep {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LeapCalibrationStep::Idle => "idle",
+            LeapCalibrationStep::EmptyScene => "empty_scene",
+            LeapCalibrationStep::OpenPalm => "open_palm",
+            LeapCalibrationStep::PointFinger => "point_finger",
+            LeapCalibrationStep::VerifyNoFalsePositives => "verify_no_false_positives",
+            LeapCalibrationStep::Complete => "complete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeapCalibrationStep::Idle => "Idle",
+            LeapCalibrationStep::EmptyScene => "Empty Scene",
+            LeapCalibrationStep::OpenPalm => "Open Palm",
+            LeapCalibrationStep::PointFinger => "Point Finger",
+            LeapCalibrationStep::VerifyNoFalsePositives => "Verify No False Positives",
+            LeapCalibrationStep::Complete => "Complete",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "idle" => Some(LeapCalibrationStep::Idle),
+            "empty_scene" => Some(LeapCalibrationStep::EmptyScene),
+            "open_palm" => Some(LeapCalibrationStep::OpenPalm),
+            "point_finger" => Some(LeapCalibrationStep::PointFinger),
+            "verify_no_false_positives" => Some(LeapCalibrationStep::VerifyNoFalsePositives),
+            "complete" => Some(LeapCalibrationStep::Complete),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LeapFingerTarget {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeapTrackingTelemetry {
+    pub frame: u64,
+    pub state: LeapTrackingState,
+    pub reason: String,
+    pub shape_score: f32,
+    pub stereo_score: f32,
+    pub temporal_score: f32,
+    pub confidence: f32,
+    pub fingertip: Option<LeapFingerTarget>,
+    pub calibration_step: LeapCalibrationStep,
+    pub calibration_progress: f32,
+    pub mouse_locked: bool,
+    pub capture_fps: f32,
+    pub tracking_fps: f32,
+    pub preview_fps: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeapBoundingBox {
     pub min_x: u32,
     pub min_y: u32,
@@ -329,6 +441,24 @@ pub fn leap_presence_event(primitive: &LeapPrimitiveTelemetry) -> InteractionEve
     }
 }
 
+pub fn leap_tracking_event(tracking: &LeapTrackingTelemetry) -> InteractionEvent {
+    InteractionEvent {
+        kind: InteractionKind::Presence,
+        source: DeviceKind::Leap,
+        coordinate_space: CoordinateSpace::Normalized,
+        confidence: tracking.confidence,
+        label: format!("leap_{}", tracking.state.as_str()),
+        dx: tracking
+            .fingertip
+            .map(|target| (target.x * 1000.0).round() as i32)
+            .unwrap_or(-1),
+        dy: tracking
+            .fingertip
+            .map(|target| (target.y * 1000.0).round() as i32)
+            .unwrap_or(-1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +484,42 @@ mod tests {
         assert_eq!(
             InteractionKind::parse(InteractionKind::Motion.as_str()),
             Some(InteractionKind::Motion)
+        );
+    }
+
+    #[test]
+    fn leap_tracking_state_strings_are_stable() {
+        assert_eq!(LeapTrackingState::NoHand.as_str(), "no_hand");
+        assert_eq!(LeapTrackingState::Uncertain.as_str(), "uncertain");
+        assert_eq!(LeapTrackingState::Palm.as_str(), "palm");
+        assert_eq!(LeapTrackingState::Pointing.as_str(), "pointing");
+        assert_eq!(LeapTrackingState::TrackingLost.as_str(), "tracking_lost");
+        assert_eq!(
+            LeapTrackingState::parse("pointing"),
+            Some(LeapTrackingState::Pointing)
+        );
+        assert_eq!(LeapTrackingState::Pointing.label(), "Pointing");
+        assert_eq!(LeapTrackingState::NoHand.label(), "No Hand");
+    }
+
+    #[test]
+    fn leap_calibration_step_strings_are_stable() {
+        assert_eq!(LeapCalibrationStep::Idle.as_str(), "idle");
+        assert_eq!(LeapCalibrationStep::EmptyScene.as_str(), "empty_scene");
+        assert_eq!(LeapCalibrationStep::OpenPalm.as_str(), "open_palm");
+        assert_eq!(LeapCalibrationStep::PointFinger.as_str(), "point_finger");
+        assert_eq!(
+            LeapCalibrationStep::VerifyNoFalsePositives.as_str(),
+            "verify_no_false_positives"
+        );
+        assert_eq!(LeapCalibrationStep::Complete.as_str(), "complete");
+        assert_eq!(
+            LeapCalibrationStep::parse("open_palm"),
+            Some(LeapCalibrationStep::OpenPalm)
+        );
+        assert_eq!(
+            LeapCalibrationStep::VerifyNoFalsePositives.label(),
+            "Verify No False Positives"
         );
     }
 
@@ -441,5 +607,32 @@ mod tests {
         assert_eq!(event.dx, -1);
         assert_eq!(event.dy, -1);
         assert_eq!(event.confidence, 0.0);
+    }
+
+    #[test]
+    fn leap_tracking_event_reports_state_and_fingertip() {
+        let tracking = LeapTrackingTelemetry {
+            frame: 9,
+            state: LeapTrackingState::Pointing,
+            reason: "stable pointing".into(),
+            shape_score: 0.82,
+            stereo_score: 0.76,
+            temporal_score: 0.90,
+            confidence: 0.83,
+            fingertip: Some(LeapFingerTarget { x: 0.25, y: 0.75 }),
+            calibration_step: LeapCalibrationStep::Complete,
+            calibration_progress: 1.0,
+            mouse_locked: true,
+            capture_fps: 0.0,
+            tracking_fps: 0.0,
+            preview_fps: 0.0,
+        };
+
+        let event = leap_tracking_event(&tracking);
+
+        assert_eq!(event.label, "leap_pointing");
+        assert_eq!(event.dx, 250);
+        assert_eq!(event.dy, 750);
+        assert!((event.confidence - 0.83).abs() < f32::EPSILON);
     }
 }
