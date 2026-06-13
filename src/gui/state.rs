@@ -9,9 +9,10 @@ use crate::gui::scenario_lab::{
     typing_nearby_card,
 };
 use crate::ipc::{Command, ImuTelemetry, StatusTelemetry, Telemetry};
+use crate::leap_calibration::LeapCalibrationCommand;
 use crate::spatial::{
-    DeviceKind, DeviceStatus, LeapPreviewTelemetry, LeapPrimitiveTelemetry, RawTelemetry,
-    SourceTarget,
+    DeviceKind, DeviceStatus, LeapPreviewTelemetry, LeapPrimitiveTelemetry, LeapTrackingTelemetry,
+    RawTelemetry, SourceTarget,
 };
 use std::collections::VecDeque;
 
@@ -94,6 +95,7 @@ pub struct GuiState {
     pub last_leap_preview: Option<LeapPreviewTelemetry>,
     pub leap_preview_generation: u64,
     pub last_leap_primitives: Option<LeapPrimitiveTelemetry>,
+    pub last_leap_tracking: Option<LeapTrackingTelemetry>,
     pub config_loaded: bool,
     pub autosave_enabled: bool,
     pub new_binding_hex: String,
@@ -121,6 +123,7 @@ impl GuiState {
             last_leap_preview: None,
             leap_preview_generation: 0,
             last_leap_primitives: None,
+            last_leap_tracking: None,
             config_loaded: false,
             autosave_enabled: true,
             new_binding_hex: "0x0400".into(),
@@ -415,6 +418,30 @@ impl GuiState {
         self.calibration_stage = None;
     }
 
+    pub fn start_leap_calibration(&self) -> Vec<Command> {
+        vec![Command::LeapCalibration {
+            action: LeapCalibrationCommand::Start,
+        }]
+    }
+
+    pub fn cancel_leap_calibration(&self) -> Vec<Command> {
+        vec![Command::LeapCalibration {
+            action: LeapCalibrationCommand::Cancel,
+        }]
+    }
+
+    pub fn capture_leap_calibration_step(&self) -> Vec<Command> {
+        vec![Command::LeapCalibration {
+            action: LeapCalibrationCommand::CaptureStep,
+        }]
+    }
+
+    pub fn reset_leap_calibration(&self) -> Vec<Command> {
+        vec![Command::LeapCalibration {
+            action: LeapCalibrationCommand::Reset,
+        }]
+    }
+
     pub fn advance_mapping_prompt(&mut self) {
         if !self.config_loaded {
             return;
@@ -583,10 +610,12 @@ impl GuiState {
             }
             RawTelemetry::LeapTracking(tracking) => {
                 self.last_raw_telemetry = format!(
-                    "Leap tracking {} confidence={:.0}%",
+                    "Leap {} {:.0}% · {}",
                     tracking.state.label(),
                     tracking.confidence * 100.0,
+                    tracking.reason.as_str(),
                 );
+                self.last_leap_tracking = Some(tracking);
             }
             RawTelemetry::Myo { label } => self.last_raw_telemetry = label,
         }
@@ -1333,6 +1362,85 @@ mod tests {
             state.calibration_stage,
             Some(CalibrationStage::Rest { frames: 0 })
         ));
+    }
+
+    #[test]
+    fn leap_calibration_commands_are_daemon_commands() {
+        use crate::leap_calibration::LeapCalibrationCommand;
+
+        let state = GuiState::new();
+
+        let start = state.start_leap_calibration();
+        let cancel = state.cancel_leap_calibration();
+        let capture = state.capture_leap_calibration_step();
+        let reset = state.reset_leap_calibration();
+
+        assert!(matches!(
+            start.as_slice(),
+            [Command::LeapCalibration {
+                action: LeapCalibrationCommand::Start,
+            }]
+        ));
+        assert!(matches!(
+            cancel.as_slice(),
+            [Command::LeapCalibration {
+                action: LeapCalibrationCommand::Cancel,
+            }]
+        ));
+        assert!(matches!(
+            capture.as_slice(),
+            [Command::LeapCalibration {
+                action: LeapCalibrationCommand::CaptureStep,
+            }]
+        ));
+        assert!(matches!(
+            reset.as_slice(),
+            [Command::LeapCalibration {
+                action: LeapCalibrationCommand::Reset,
+            }]
+        ));
+    }
+
+    #[test]
+    fn leap_tracking_telemetry_hydrates_gui_state() {
+        use crate::spatial::{
+            LeapCalibrationStep, LeapFingerTarget, LeapTrackingState, LeapTrackingTelemetry,
+            RawTelemetry,
+        };
+
+        let mut state = GuiState::new();
+        let tracking = LeapTrackingTelemetry {
+            frame: 42,
+            state: LeapTrackingState::Pointing,
+            reason: "calibrated fingertip".into(),
+            shape_score: 0.91,
+            stereo_score: 0.82,
+            temporal_score: 0.73,
+            confidence: 0.82,
+            fingertip: Some(LeapFingerTarget { x: 0.34, y: 0.56 }),
+            calibration_step: LeapCalibrationStep::PointFinger,
+            calibration_progress: 0.75,
+            mouse_locked: false,
+            capture_fps: 60.0,
+            tracking_fps: 59.5,
+            preview_fps: 30.0,
+        };
+
+        state.apply_telemetry(Telemetry::RawTelemetry(RawTelemetry::LeapTracking(
+            tracking.clone(),
+        )));
+
+        assert_eq!(
+            state.last_raw_telemetry,
+            "Leap Pointing 82% · calibrated fingertip"
+        );
+        let stored = state
+            .last_leap_tracking
+            .as_ref()
+            .expect("tracking telemetry stored");
+        assert_eq!(stored.frame, tracking.frame);
+        assert_eq!(stored.state, LeapTrackingState::Pointing);
+        assert_eq!(stored.reason, "calibrated fingertip");
     }
 
     #[test]

@@ -6,7 +6,9 @@ use crate::gui::state::{
     BindingSlot, GuiState, format_pose_action, parse_pose_action, parse_pose_hex,
 };
 use crate::ipc::{Command, Telemetry};
-use crate::spatial::{DeviceKind, DeviceState, LeapPreviewTelemetry, LeapPrimitiveTelemetry};
+use crate::spatial::{
+    DeviceKind, DeviceState, LeapPreviewTelemetry, LeapPrimitiveTelemetry, LeapTrackingTelemetry,
+};
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -41,6 +43,16 @@ pub mod ffi {
         #[qproperty(QString, leap_coverage_text)]
         #[qproperty(QString, leap_threshold_text)]
         #[qproperty(QString, leap_detector_summary)]
+        #[qproperty(QString, leap_tracking_state)]
+        #[qproperty(QString, leap_tracking_reason)]
+        #[qproperty(QString, leap_shape_score_text)]
+        #[qproperty(QString, leap_stereo_score_text)]
+        #[qproperty(QString, leap_temporal_score_text)]
+        #[qproperty(QString, leap_fingertip_text)]
+        #[qproperty(QString, leap_calibration_step)]
+        #[qproperty(f32, leap_calibration_progress)]
+        #[qproperty(QString, leap_mouse_lock_text)]
+        #[qproperty(QString, leap_fps_text)]
         #[qproperty(QString, battery_text)]
         #[qproperty(f32, sensitivity)]
         #[qproperty(f32, deadzone)]
@@ -227,6 +239,22 @@ pub mod ffi {
         fn restart_calibration(self: Pin<&mut HandrailAppModel>);
 
         #[qinvokable]
+        #[cxx_name = "startLeapCalibration"]
+        fn start_leap_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "cancelLeapCalibration"]
+        fn cancel_leap_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "captureLeapCalibrationStep"]
+        fn capture_leap_calibration_step(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
+        #[cxx_name = "resetLeapCalibration"]
+        fn reset_leap_calibration(self: Pin<&mut HandrailAppModel>);
+
+        #[qinvokable]
         #[cxx_name = "advanceMappingPrompt"]
         fn advance_mapping_prompt(self: Pin<&mut HandrailAppModel>);
 
@@ -264,6 +292,16 @@ pub struct HandrailAppModelRust {
     leap_coverage_text: QString,
     leap_threshold_text: QString,
     leap_detector_summary: QString,
+    leap_tracking_state: QString,
+    leap_tracking_reason: QString,
+    leap_shape_score_text: QString,
+    leap_stereo_score_text: QString,
+    leap_temporal_score_text: QString,
+    leap_fingertip_text: QString,
+    leap_calibration_step: QString,
+    leap_calibration_progress: f32,
+    leap_mouse_lock_text: QString,
+    leap_fps_text: QString,
     battery_text: QString,
     sensitivity: f32,
     deadzone: f32,
@@ -347,6 +385,16 @@ impl Default for HandrailAppModelRust {
             leap_coverage_text: QString::from("---%"),
             leap_threshold_text: QString::from("---"),
             leap_detector_summary: QString::from("no Leap primitive detector frame yet"),
+            leap_tracking_state: QString::from("No Hand"),
+            leap_tracking_reason: QString::from("No calibrated Leap tracking frame yet"),
+            leap_shape_score_text: QString::from("---%"),
+            leap_stereo_score_text: QString::from("---%"),
+            leap_temporal_score_text: QString::from("---%"),
+            leap_fingertip_text: QString::from("--,--"),
+            leap_calibration_step: QString::from("Idle"),
+            leap_calibration_progress: 0.0,
+            leap_mouse_lock_text: QString::from("Mouse Locked"),
+            leap_fps_text: QString::from("capture -- · tracking -- · preview --"),
             battery_text: QString::from("--"),
             sensitivity: state.imu.sensitivity,
             deadzone: state.imu.deadzone_deg_s,
@@ -791,6 +839,26 @@ impl ffi::HandrailAppModel {
         self.as_mut().sync_calibration_properties();
     }
 
+    pub fn start_leap_calibration(self: Pin<&mut Self>) {
+        let commands = self.as_ref().rust().state.start_leap_calibration();
+        self.send_commands(commands);
+    }
+
+    pub fn cancel_leap_calibration(self: Pin<&mut Self>) {
+        let commands = self.as_ref().rust().state.cancel_leap_calibration();
+        self.send_commands(commands);
+    }
+
+    pub fn capture_leap_calibration_step(self: Pin<&mut Self>) {
+        let commands = self.as_ref().rust().state.capture_leap_calibration_step();
+        self.send_commands(commands);
+    }
+
+    pub fn reset_leap_calibration(self: Pin<&mut Self>) {
+        let commands = self.as_ref().rust().state.reset_leap_calibration();
+        self.send_commands(commands);
+    }
+
     pub fn advance_mapping_prompt(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().state.advance_mapping_prompt();
         self.as_mut().sync_calibration_properties();
@@ -1004,17 +1072,19 @@ impl ffi::HandrailAppModel {
     }
 
     fn sync_leap_properties(mut self: Pin<&mut Self>) {
-        let (preview_sources, frame_text, diagnostics) = {
+        let (preview_sources, frame_text, diagnostics, tracking_texts) = {
             let mut rust = self.as_mut().rust_mut();
             let preview_sources = rust.refresh_leap_preview_sources();
             let state = &rust.state;
             let preview = state.last_leap_preview.as_ref();
             let primitive = state.last_leap_primitives.as_ref();
+            let tracking = state.last_leap_tracking.as_ref();
 
             (
                 preview_sources,
                 QString::from(leap_frame_text(preview).as_str()),
-                leap_diagnostic_texts(primitive),
+                leap_diagnostic_texts(primitive, tracking),
+                leap_tracking_texts(tracking),
             )
         };
 
@@ -1041,6 +1111,26 @@ impl ffi::HandrailAppModel {
             .set_leap_threshold_text(QString::from(diagnostics.threshold.as_str()));
         self.as_mut()
             .set_leap_detector_summary(QString::from(diagnostics.summary.as_str()));
+        self.as_mut()
+            .set_leap_tracking_state(QString::from(tracking_texts.state.as_str()));
+        self.as_mut()
+            .set_leap_tracking_reason(QString::from(tracking_texts.reason.as_str()));
+        self.as_mut()
+            .set_leap_shape_score_text(QString::from(tracking_texts.shape_score.as_str()));
+        self.as_mut()
+            .set_leap_stereo_score_text(QString::from(tracking_texts.stereo_score.as_str()));
+        self.as_mut()
+            .set_leap_temporal_score_text(QString::from(tracking_texts.temporal_score.as_str()));
+        self.as_mut()
+            .set_leap_fingertip_text(QString::from(tracking_texts.fingertip.as_str()));
+        self.as_mut()
+            .set_leap_calibration_step(QString::from(tracking_texts.calibration_step.as_str()));
+        self.as_mut()
+            .set_leap_calibration_progress(tracking_texts.calibration_progress);
+        self.as_mut()
+            .set_leap_mouse_lock_text(QString::from(tracking_texts.mouse_lock.as_str()));
+        self.as_mut()
+            .set_leap_fps_text(QString::from(tracking_texts.fps.as_str()));
     }
 
     fn sync_gesture_properties(mut self: Pin<&mut Self>) {
@@ -1362,20 +1452,79 @@ struct LeapDiagnosticTexts {
     summary: String,
 }
 
-fn leap_diagnostic_texts(primitive: Option<&LeapPrimitiveTelemetry>) -> LeapDiagnosticTexts {
+fn leap_diagnostic_texts(
+    primitive: Option<&LeapPrimitiveTelemetry>,
+    tracking: Option<&LeapTrackingTelemetry>,
+) -> LeapDiagnosticTexts {
     LeapDiagnosticTexts {
-        presence: leap_presence_text(primitive),
-        centroid: leap_centroid_text(primitive),
-        confidence: percent_text(primitive.map(|primitive| primitive.confidence)),
-        absence_reason: leap_absence_reason(primitive),
+        presence: leap_presence_text(primitive, tracking),
+        centroid: tracking
+            .map(|tracking| leap_fingertip_text(Some(tracking)))
+            .unwrap_or_else(|| leap_centroid_text(primitive)),
+        confidence: tracking
+            .map(|tracking| score_text(tracking.confidence))
+            .unwrap_or_else(|| percent_text(primitive.map(|primitive| primitive.confidence))),
+        absence_reason: tracking
+            .map(|tracking| tracking.reason.clone())
+            .unwrap_or_else(|| leap_absence_reason(primitive)),
         signal: primitive
             .map(|primitive| primitive.signal_pixels.to_string())
             .unwrap_or_else(|| "------".to_string()),
-        coverage: percent_text(primitive.map(|primitive| primitive.coverage)),
+        coverage: tracking
+            .map(|tracking| score_text(tracking.shape_score))
+            .unwrap_or_else(|| percent_text(primitive.map(|primitive| primitive.coverage))),
         threshold: primitive
             .map(|primitive| primitive.threshold.to_string())
             .unwrap_or_else(|| "---".to_string()),
-        summary: leap_detector_summary(primitive),
+        summary: tracking
+            .map(leap_tracking_summary)
+            .unwrap_or_else(|| leap_detector_summary(primitive)),
+    }
+}
+
+struct LeapTrackingTexts {
+    state: String,
+    reason: String,
+    shape_score: String,
+    stereo_score: String,
+    temporal_score: String,
+    fingertip: String,
+    calibration_step: String,
+    calibration_progress: f32,
+    mouse_lock: String,
+    fps: String,
+}
+
+fn leap_tracking_texts(tracking: Option<&LeapTrackingTelemetry>) -> LeapTrackingTexts {
+    LeapTrackingTexts {
+        state: tracking
+            .map(|tracking| tracking.state.label().to_string())
+            .unwrap_or_else(|| "No Hand".to_string()),
+        reason: tracking
+            .map(|tracking| tracking.reason.clone())
+            .unwrap_or_else(|| "No calibrated Leap tracking frame yet".to_string()),
+        shape_score: tracking
+            .map(|tracking| score_text(tracking.shape_score))
+            .unwrap_or_else(|| "---%".to_string()),
+        stereo_score: tracking
+            .map(|tracking| score_text(tracking.stereo_score))
+            .unwrap_or_else(|| "---%".to_string()),
+        temporal_score: tracking
+            .map(|tracking| score_text(tracking.temporal_score))
+            .unwrap_or_else(|| "---%".to_string()),
+        fingertip: leap_fingertip_text(tracking),
+        calibration_step: tracking
+            .map(|tracking| tracking.calibration_step.label().to_string())
+            .unwrap_or_else(|| "Idle".to_string()),
+        calibration_progress: tracking
+            .map(|tracking| tracking.calibration_progress)
+            .unwrap_or(0.0),
+        mouse_lock: if tracking.map_or(true, |tracking| tracking.mouse_locked) {
+            "Mouse Locked".to_string()
+        } else {
+            "Mouse Unlocked".to_string()
+        },
+        fps: leap_fps_text(tracking),
     }
 }
 
@@ -1410,7 +1559,14 @@ fn leap_frame_text(preview: Option<&LeapPreviewTelemetry>) -> String {
         .unwrap_or_else(|| "FRAME ------  SRC ----x----  PREVIEW ---x---  THRESH ---".to_string())
 }
 
-fn leap_presence_text(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
+fn leap_presence_text(
+    primitive: Option<&LeapPrimitiveTelemetry>,
+    tracking: Option<&LeapTrackingTelemetry>,
+) -> String {
+    if let Some(tracking) = tracking {
+        return tracking.state.label().to_string();
+    }
+
     primitive
         .map(|primitive| {
             if primitive.presence {
@@ -1478,6 +1634,38 @@ fn leap_detector_summary(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
             primitive.max_luma
         )
     }
+}
+
+fn leap_tracking_summary(tracking: &LeapTrackingTelemetry) -> String {
+    format!(
+        "frame {:>6}, {}, {}, {}",
+        tracking.frame,
+        tracking.state.label(),
+        score_text(tracking.confidence),
+        tracking.reason.as_str(),
+    )
+}
+
+fn score_text(value: f32) -> String {
+    format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0)
+}
+
+fn leap_fingertip_text(tracking: Option<&LeapTrackingTelemetry>) -> String {
+    tracking
+        .and_then(|tracking| tracking.fingertip)
+        .map(|fingertip| format!("{:.2},{:.2}", fingertip.x, fingertip.y))
+        .unwrap_or_else(|| "--,--".to_string())
+}
+
+fn leap_fps_text(tracking: Option<&LeapTrackingTelemetry>) -> String {
+    tracking
+        .map(|tracking| {
+            format!(
+                "capture {:.1} · tracking {:.1} · preview {:.1}",
+                tracking.capture_fps, tracking.tracking_fps, tracking.preview_fps,
+            )
+        })
+        .unwrap_or_else(|| "capture -- · tracking -- · preview --".to_string())
 }
 
 fn percent_text(value: Option<f32>) -> String {
@@ -1639,7 +1827,10 @@ mod tests {
     use super::*;
     use crate::config::GestureConfig;
     use crate::ipc::ImuTelemetry;
-    use crate::spatial::{LeapAbsentReason, LeapBoundingBox, LeapPreviewTelemetry};
+    use crate::spatial::{
+        LeapAbsentReason, LeapBoundingBox, LeapCalibrationStep, LeapFingerTarget,
+        LeapPreviewTelemetry, LeapTrackingState, LeapTrackingTelemetry,
+    };
 
     fn preview(frame: u64) -> LeapPreviewTelemetry {
         LeapPreviewTelemetry {
@@ -1731,6 +1922,59 @@ mod tests {
     }
 
     #[test]
+    fn default_model_exposes_leap_tracking_defaults() {
+        let model = HandrailAppModelRust::default();
+
+        assert_eq!(model.leap_tracking_state.to_string(), "No Hand");
+        assert_eq!(
+            model.leap_tracking_reason.to_string(),
+            "No calibrated Leap tracking frame yet"
+        );
+        assert_eq!(model.leap_shape_score_text.to_string(), "---%");
+        assert_eq!(model.leap_stereo_score_text.to_string(), "---%");
+        assert_eq!(model.leap_temporal_score_text.to_string(), "---%");
+        assert_eq!(model.leap_fingertip_text.to_string(), "--,--");
+        assert_eq!(model.leap_calibration_step.to_string(), "Idle");
+        assert_eq!(model.leap_calibration_progress, 0.0);
+        assert_eq!(model.leap_mouse_lock_text.to_string(), "Mouse Locked");
+        assert_eq!(
+            model.leap_fps_text.to_string(),
+            "capture -- · tracking -- · preview --"
+        );
+    }
+
+    #[test]
+    fn leap_tracking_diagnostics_surface_calibrated_fields() {
+        let tracking = LeapTrackingTelemetry {
+            frame: 42,
+            state: LeapTrackingState::Pointing,
+            reason: "calibrated fingertip".into(),
+            shape_score: 0.91,
+            stereo_score: 0.82,
+            temporal_score: 0.73,
+            confidence: 0.82,
+            fingertip: Some(LeapFingerTarget { x: 0.34, y: 0.56 }),
+            calibration_step: LeapCalibrationStep::PointFinger,
+            calibration_progress: 0.75,
+            mouse_locked: false,
+            capture_fps: 60.0,
+            tracking_fps: 59.5,
+            preview_fps: 30.0,
+        };
+
+        let diagnostics = leap_diagnostic_texts(None, Some(&tracking));
+
+        assert_eq!(diagnostics.presence.as_str(), "Pointing");
+        assert_eq!(diagnostics.absence_reason.as_str(), "calibrated fingertip");
+        assert_eq!(diagnostics.confidence.as_str(), "82%");
+        assert_eq!(leap_fingertip_text(Some(&tracking)).as_str(), "0.34,0.56");
+        assert_eq!(
+            leap_fps_text(Some(&tracking)).as_str(),
+            "capture 60.0 · tracking 59.5 · preview 30.0"
+        );
+    }
+
+    #[test]
     fn missing_device_summary_reports_waiting_status() {
         let model = HandrailAppModelRust::default();
         let enabled = device_summary(None, true);
@@ -1772,7 +2016,7 @@ mod tests {
 
     #[test]
     fn leap_detector_diagnostics_surface_legacy_primitive_fields() {
-        let diagnostics = leap_diagnostic_texts(Some(&primitive_present()));
+        let diagnostics = leap_diagnostic_texts(Some(&primitive_present()), None);
 
         assert_eq!(diagnostics.signal.as_str(), "1234");
         assert_eq!(diagnostics.coverage.as_str(), "12%");
@@ -1796,7 +2040,7 @@ mod tests {
         primitive.bounding_box = None;
         primitive.absent_reason = Some(LeapAbsentReason::TooFewSignalPixels);
 
-        let diagnostics = leap_diagnostic_texts(Some(&primitive));
+        let diagnostics = leap_diagnostic_texts(Some(&primitive), None);
 
         assert_eq!(diagnostics.centroid.as_str(), "--,--");
         assert_eq!(diagnostics.absence_reason.as_str(), "too_few_signal_pixels");
