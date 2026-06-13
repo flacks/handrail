@@ -33,9 +33,10 @@ Frame {
         }
 
         Rectangle {
-            width: 36
-            height: 36
-            radius: 18
+            id: scoreBubble
+            width: 40
+            height: 40
+            radius: 20
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.margins: 12
@@ -67,9 +68,12 @@ Frame {
                 text: root.score
                 color: root.accent
                 font.family: "monospace"
-                font.pixelSize: 20
+                font.pixelSize: 11
                 font.bold: true
                 horizontalAlignment: Text.AlignRight
+                elide: Text.ElideRight
+                Layout.preferredWidth: 42
+                Layout.maximumWidth: 42
             }
         }
 

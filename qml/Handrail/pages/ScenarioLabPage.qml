@@ -12,6 +12,7 @@ Frame {
     property var scenarioCards: parseCards(appModel.scenario_cards_json || "[]")
     readonly property bool medium: width < 780
     readonly property real cardWidth: narrow ? Math.max(0, cardsFlow.width) : (medium ? Math.max(0, (cardsFlow.width - 12) / 2) : Math.max(0, (cardsFlow.width - 24) / 3))
+    readonly property int topInsetClearance: Theme.separatorMargin + 10
 
     function parseCards(json) {
         try {
@@ -45,6 +46,9 @@ Frame {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
+            anchors.topMargin: 8
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
             height: 1
             color: Theme.cyan
             opacity: 0.45
@@ -53,7 +57,7 @@ Frame {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.topMargin: Theme.separatorMargin
+        anchors.topMargin: root.topInsetClearance
         spacing: 14
 
         RowLayout {

@@ -1283,6 +1283,38 @@ mod tests {
     }
 
     #[test]
+    fn scenario_lab_spacing_and_score_text_are_constrained() {
+        let lab = include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml");
+        let card = include_str!("../../qml/Handrail/components/ScenarioCard.qml");
+
+        assert!(lab.contains("topInsetClearance"));
+        assert!(lab.contains("anchors.topMargin: root.topInsetClearance"));
+        assert!(card.contains("scoreBubble"));
+        assert!(card.contains("font.pixelSize: 11"));
+        assert!(card.contains("Layout.maximumWidth"));
+    }
+
+    #[test]
+    fn qml_does_not_introduce_hardcoded_black_foregrounds() {
+        let qml_files = [
+            include_str!("../../qml/Handrail/Main.qml"),
+            include_str!("../../qml/Handrail/pages/CalibrationPage.qml"),
+            include_str!("../../qml/Handrail/pages/MissionControlPage.qml"),
+            include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml"),
+            include_str!("../../qml/Handrail/components/LeapPreview.qml"),
+            include_str!("../../qml/Handrail/components/ScenarioCard.qml"),
+            include_str!("../../qml/Handrail/components/MetricCard.qml"),
+            include_str!("../../qml/Handrail/components/StatusChip.qml"),
+        ];
+
+        for qml in qml_files {
+            assert!(!qml.contains("color: \"black\""));
+            assert!(!qml.contains("color: \"#000\""));
+            assert!(!qml.contains("color: \"#000000\""));
+        }
+    }
+
+    #[test]
     fn qml_surfaces_runtime_uat_regressions() {
         let main = include_str!("../../qml/Handrail/Main.qml");
         let gestures = include_str!("../../qml/Handrail/components/GestureBindings.qml");
