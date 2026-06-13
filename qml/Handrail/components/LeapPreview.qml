@@ -16,6 +16,14 @@ Frame {
     property string coverageText: "---%"
     property string thresholdText: "---"
     property string detectorSummary: "No Leap primitive detector frame yet"
+    property string trackingState: "No Hand"
+    property string trackingReason: "No calibrated Leap tracking frame yet"
+    property string shapeScoreText: "---%"
+    property string stereoScoreText: "---%"
+    property string temporalScoreText: "---%"
+    property string fingertipText: "--,--"
+    property string mouseLockText: "Mouse Locked"
+    property string fpsText: "capture -- · tracking -- · preview --"
 
     Layout.fillWidth: true
     padding: 16
@@ -37,6 +45,14 @@ Frame {
         return match ? parseFloat(match[1]) : 0
     }
 
+    function trackingAccent(state) {
+        if (state === "Pointing" || state === "Palm")
+            return Theme.green
+        if (state === "Uncertain" || state === "Tracking Lost")
+            return Theme.amber
+        return Theme.muted
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 12
@@ -52,11 +68,18 @@ Frame {
                 font.bold: true
                 font.letterSpacing: 1.1
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
             }
 
             StatusChip {
                 text: root.presenceText.indexOf("present") >= 0 ? "Streaming" : "Idle"
                 accent: root.presenceText.indexOf("present") >= 0 ? Theme.green : Theme.amber
+            }
+
+            StatusChip {
+                text: root.trackingState
+                accent: root.trackingAccent(root.trackingState)
             }
         }
 
@@ -175,18 +198,48 @@ Frame {
                     value: root.thresholdText
                     accent: Theme.amber
                 }
+
+                TelemetryRow {
+                    label: "Shape"
+                    value: root.shapeScoreText
+                    accent: Theme.green
+                }
+
+                TelemetryRow {
+                    label: "Stereo"
+                    value: root.stereoScoreText
+                    accent: Theme.cyan
+                }
+
+                TelemetryRow {
+                    label: "Temporal"
+                    value: root.temporalScoreText
+                    accent: Theme.amber
+                }
+
+                TelemetryRow {
+                    label: "Fingertip"
+                    value: root.fingertipText
+                    accent: Theme.green
+                }
+
+                TelemetryRow {
+                    label: "Mouse"
+                    value: root.mouseLockText
+                    accent: Theme.amber
+                }
             }
         }
 
         MarqueeText {
-            text: root.detectorSummary
+            text: root.trackingReason + " · " + root.fpsText
             color: Theme.text
             pixelSize: 12
             Layout.fillWidth: true
         }
 
         MarqueeText {
-            text: root.absenceReason
+            text: root.detectorSummary + " · " + root.absenceReason
             color: Theme.muted
             pixelSize: 12
             Layout.fillWidth: true

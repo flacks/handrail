@@ -81,6 +81,74 @@ ColumnLayout {
         coverageText: root.appModel.leap_coverage_text
         thresholdText: root.appModel.leap_threshold_text
         detectorSummary: root.appModel.leap_detector_summary
+        trackingState: root.appModel.leap_tracking_state
+        trackingReason: root.appModel.leap_tracking_reason
+        shapeScoreText: root.appModel.leap_shape_score_text
+        stereoScoreText: root.appModel.leap_stereo_score_text
+        temporalScoreText: root.appModel.leap_temporal_score_text
+        fingertipText: root.appModel.leap_fingertip_text
+        mouseLockText: root.appModel.leap_mouse_lock_text
+        fpsText: root.appModel.leap_fps_text
+    }
+
+    Frame {
+        Layout.fillWidth: true
+        padding: 14
+
+        background: Rectangle {
+            radius: Theme.radius
+            color: Theme.panel
+            border.color: Qt.rgba(0.18, 0.91, 1.0, 0.24)
+            border.width: 1
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Label {
+                    text: "Leap Calibration"
+                    color: Theme.text
+                    font.pixelSize: 16
+                    font.bold: true
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                StatusChip {
+                    text: root.appModel.leap_calibration_step
+                    accent: root.appModel.leap_calibration_step === "Complete" ? Theme.green : Theme.amber
+                }
+            }
+
+            ProgressBar {
+                value: root.appModel.leap_calibration_progress
+                Layout.fillWidth: true
+            }
+
+            Label {
+                text: root.appModel.leap_tracking_reason
+                color: Theme.muted
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: root.narrow ? 1 : 4
+                columnSpacing: 10
+                rowSpacing: 10
+
+                Button { text: "Start Leap Calibration"; Layout.fillWidth: true; implicitHeight: 44; onClicked: root.appModel.startLeapCalibration() }
+                Button { text: "Capture Step"; Layout.fillWidth: true; implicitHeight: 44; onClicked: root.appModel.captureLeapCalibrationStep() }
+                Button { text: "Cancel Leap"; Layout.fillWidth: true; implicitHeight: 44; onClicked: root.appModel.cancelLeapCalibration() }
+                Button { text: "Reset Leap"; Layout.fillWidth: true; implicitHeight: 44; onClicked: root.appModel.resetLeapCalibration() }
+            }
+        }
     }
 
     GestureBindings {

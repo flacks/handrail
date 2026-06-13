@@ -1163,6 +1163,79 @@ mod tests {
     }
 
     #[test]
+    fn qml_surfaces_leap_guided_calibration_controls() {
+        let calibration = include_str!("../../qml/Handrail/pages/CalibrationPage.qml");
+        let mission = include_str!("../../qml/Handrail/pages/MissionControlPage.qml");
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        for expected in [
+            "Leap Calibration",
+            "startLeapCalibration",
+            "captureLeapCalibrationStep",
+            "cancelLeapCalibration",
+            "resetLeapCalibration",
+            "leap_calibration_step",
+            "leap_tracking_state",
+            "leap_mouse_lock_text",
+            "leap_shape_score_text",
+            "leap_stereo_score_text",
+        ] {
+            assert!(calibration.contains(expected), "missing {expected}");
+        }
+
+        for expected in [
+            "trackingState",
+            "shapeScoreText",
+            "stereoScoreText",
+            "temporalScoreText",
+            "fpsText",
+            "Mouse Locked",
+        ] {
+            assert!(leap.contains(expected), "missing {expected}");
+        }
+
+        assert!(
+            leap.contains(
+                r#"text: root.presenceText.indexOf("present") >= 0 ? "Streaming" : "Idle""#
+            )
+        );
+        assert!(leap.contains(
+            r#"accent: root.presenceText.indexOf("present") >= 0 ? Theme.green : Theme.amber"#
+        ));
+        assert!(leap.contains(r#"if (state === "Uncertain" || state === "Tracking Lost")"#));
+        assert!(leap.contains("Layout.minimumWidth: 0"));
+        assert!(leap.contains("elide: Text.ElideRight"));
+        assert!(leap.contains("root.detectorSummary + \" · \" + root.absenceReason"));
+        assert!(leap.contains("trackingAccent"));
+        assert!(calibration.contains("leapTrackingAccent"));
+        assert!(calibration.contains("Tracking Lost"));
+        assert!(mission.contains(
+            "presenceText: root.appModel.leap_presence_text + \" \" + root.appModel.leap_confidence_text"
+        ));
+        for expected in [
+            "trackingState: root.appModel.leap_tracking_state",
+            "trackingReason: root.appModel.leap_tracking_reason",
+            "shapeScoreText: root.appModel.leap_shape_score_text",
+            "stereoScoreText: root.appModel.leap_stereo_score_text",
+            "temporalScoreText: root.appModel.leap_temporal_score_text",
+            "fingertipText: root.appModel.leap_fingertip_text",
+            "mouseLockText: root.appModel.leap_mouse_lock_text",
+            "fpsText: root.appModel.leap_fps_text",
+        ] {
+            assert!(mission.contains(expected), "mission missing {expected}");
+        }
+
+        for expected in [
+            "Start Leap Calibration",
+            "captureLeapCalibrationStep",
+            "cancelLeapCalibration",
+            "resetLeapCalibration",
+        ] {
+            assert!(mission.contains(expected), "mission missing {expected}");
+        }
+    }
+
+    #[test]
     fn qml_surfaces_compact_lab_polish_and_safe_source_controls() {
         let main = include_str!("../../qml/Handrail/Main.qml");
         let theme = include_str!("../../qml/Handrail/Theme.qml");
