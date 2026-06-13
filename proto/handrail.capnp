@@ -107,6 +107,19 @@ struct RawTelemetryUpdate {
   bboxMaxY @22 :Int32;
   absentReason @23 :Text;
   bboxPresent @24 :Bool;
+  trackingState @25 :Text;
+  trackingReason @26 :Text;
+  shapeScore @27 :Float32;
+  stereoScore @28 :Float32;
+  temporalScore @29 :Float32;
+  fingertipX @30 :Float32 = -1.0;
+  fingertipY @31 :Float32 = -1.0;
+  calibrationStep @32 :Text;
+  calibrationProgress @33 :Float32;
+  mouseLocked @34 :Bool = true;
+  captureFps @35 :Float32;
+  trackingFps @36 :Float32;
+  previewFps @37 :Float32;
 }
 
 struct ConfigSnapshotUpdate {
@@ -179,6 +192,10 @@ struct SourceControlCommand {
   target @1 :Text;                    # "enabled" | "disabled"
 }
 
+struct LeapCalibrationCommand {
+  action @0 :Text;                    # "start" | "cancel" | "capture_step" | "reset"
+}
+
 struct Command {
   union {
     setMode          @0 :Text;        # "disabled" | "mouse"
@@ -189,5 +206,6 @@ struct Command {
     vibrate          @5 :Text;        # "short" | "medium" | "long"
     requestSnapshot  @6 :Void;        # ask daemon for current status + mode
     sourceControl    @7 :SourceControlCommand;
+    leapCalibration  @8 :LeapCalibrationCommand;
   }
 }

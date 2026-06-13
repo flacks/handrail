@@ -581,6 +581,13 @@ impl GuiState {
                 self.leap_preview_generation = self.leap_preview_generation.wrapping_add(1);
                 self.last_leap_preview = Some(preview);
             }
+            RawTelemetry::LeapTracking(tracking) => {
+                self.last_raw_telemetry = format!(
+                    "Leap tracking {} confidence={:.0}%",
+                    tracking.state.label(),
+                    tracking.confidence * 100.0,
+                );
+            }
             RawTelemetry::Myo { label } => self.last_raw_telemetry = label,
         }
     }
@@ -681,6 +688,7 @@ mod tests {
                 Command::Vibrate { .. } => "vibrate",
                 Command::RequestSnapshot => "snapshot",
                 Command::SetSourceTarget { .. } => "set_source",
+                Command::LeapCalibration { .. } => "leap_calibration",
             })
             .collect()
     }

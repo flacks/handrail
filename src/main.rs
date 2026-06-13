@@ -61,6 +61,7 @@ use imu::{ArmOrientation, ImuProcessor};
 use ipc::{
     Command, ConfigSnapshotTelemetry, ImuTelemetry, PoseTelemetry, StatusTelemetry, Telemetry,
 };
+use leap_calibration::LeapCalibrationCommand;
 use output::{PointerOutput, PointerOutputDevice};
 use spatial::{
     DeviceKind, DeviceState, DeviceStatus, LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
@@ -110,6 +111,7 @@ enum ControlMsg {
     SetImuConfig(config::ImuConfig),
     SetGestureConfig(config::GestureConfig),
     SetSourceTarget(DeviceKind, SourceTarget),
+    LeapCalibration(LeapCalibrationCommand),
     Recenter,
     SaveConfig(Option<PathBuf>),
     Vibrate(protocol::VibrationKind),
@@ -1042,6 +1044,12 @@ async fn handle_control(
             );
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
+        ControlMsg::LeapCalibration(action) => {
+            info!(
+                ?action,
+                "Leap calibration command received before tracker wiring"
+            );
+        }
         ControlMsg::Recenter => {
             imu_proc.lock().await.recenter();
             info!("Recenter triggered via IPC");
@@ -1172,6 +1180,7 @@ async fn dispatch_ipc_command(cmd: Command, control_tx: &mpsc::Sender<ControlMsg
         Command::SetImuConfig(c) => ControlMsg::SetImuConfig(c),
         Command::SetGestureConfig(c) => ControlMsg::SetGestureConfig(c),
         Command::SetSourceTarget { source, target } => ControlMsg::SetSourceTarget(source, target),
+        Command::LeapCalibration { action } => ControlMsg::LeapCalibration(action),
         Command::Recenter => ControlMsg::Recenter,
         Command::SaveConfig { path } => ControlMsg::SaveConfig(path),
         Command::Vibrate { strength } => {

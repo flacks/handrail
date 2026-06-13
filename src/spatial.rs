@@ -194,6 +194,7 @@ pub enum RawTelemetry {
     LeapFrame(LeapFrameTelemetry),
     LeapPrimitives(LeapPrimitiveTelemetry),
     LeapPreview(LeapPreviewTelemetry),
+    LeapTracking(LeapTrackingTelemetry),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

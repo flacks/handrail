@@ -16,10 +16,12 @@ use crate::config::{
     CustomPoseBinding, GestureConfig, GyroAxis, ImuConfig, OperatingMode, PointingMode, PoseAction,
     PoseBindings,
 };
+use crate::leap_calibration::LeapCalibrationCommand;
 use crate::spatial::{
     CoordinateSpace, DaemonStatus, DeviceKind, DeviceState, DeviceStatus, InteractionEvent,
-    InteractionKind, LeapAbsentReason, LeapBoundingBox, LeapFrameTelemetry, LeapPreviewTelemetry,
-    LeapPrimitiveTelemetry, RawTelemetry, SourceTarget,
+    InteractionKind, LeapAbsentReason, LeapBoundingBox, LeapCalibrationStep, LeapFingerTarget,
+    LeapFrameTelemetry, LeapPreviewTelemetry, LeapPrimitiveTelemetry, LeapTrackingState,
+    LeapTrackingTelemetry, RawTelemetry, SourceTarget,
 };
 
 // The generated capnp module lives at the crate root (lib.rs in library
@@ -117,6 +119,9 @@ pub enum Command {
     SetSourceTarget {
         source: DeviceKind,
         target: SourceTarget,
+    },
+    LeapCalibration {
+        action: LeapCalibrationCommand,
     },
 }
 
@@ -260,6 +265,34 @@ pub fn build_telemetry(t: &Telemetry) -> capnp::message::Builder<capnp::message:
                         b.set_right_rgba(&preview.right_rgba);
                         b.set_threshold(preview.threshold);
                     }
+                    RawTelemetry::LeapTracking(tracking) => {
+                        b.set_source("leap_tracking");
+                        b.set_label(tracking.state.as_str());
+                        b.set_frame(tracking.frame);
+                        b.set_presence(matches!(
+                            tracking.state,
+                            LeapTrackingState::Palm | LeapTrackingState::Pointing
+                        ));
+                        b.set_confidence(tracking.confidence);
+                        b.set_tracking_state(tracking.state.as_str());
+                        b.set_tracking_reason(tracking.reason.as_str());
+                        b.set_shape_score(tracking.shape_score);
+                        b.set_stereo_score(tracking.stereo_score);
+                        b.set_temporal_score(tracking.temporal_score);
+                        if let Some(target) = tracking.fingertip {
+                            b.set_fingertip_x(target.x);
+                            b.set_fingertip_y(target.y);
+                        } else {
+                            b.set_fingertip_x(-1.0);
+                            b.set_fingertip_y(-1.0);
+                        }
+                        b.set_calibration_step(tracking.calibration_step.as_str());
+                        b.set_calibration_progress(tracking.calibration_progress);
+                        b.set_mouse_locked(tracking.mouse_locked);
+                        b.set_capture_fps(tracking.capture_fps);
+                        b.set_tracking_fps(tracking.tracking_fps);
+                        b.set_preview_fps(tracking.preview_fps);
+                    }
                 }
             }
             Telemetry::ConfigSnapshot(snapshot) => {
@@ -300,6 +333,10 @@ pub fn build_command(c: &Command) -> capnp::message::Builder<capnp::message::Hea
                 let mut b = root.reborrow().init_source_control();
                 b.set_source(source.as_str());
                 b.set_target(target.as_str());
+            }
+            Command::LeapCalibration { action } => {
+                let mut b = root.reborrow().init_leap_calibration();
+                b.set_action(leap_calibration_action_str(*action));
             }
         }
     }
@@ -402,6 +439,25 @@ fn parse_pose_action(s: &str) -> PoseAction {
     }
 }
 
+fn leap_calibration_action_str(action: LeapCalibrationCommand) -> &'static str {
+    match action {
+        LeapCalibrationCommand::Start => "start",
+        LeapCalibrationCommand::Cancel => "cancel",
+        LeapCalibrationCommand::CaptureStep => "capture_step",
+        LeapCalibrationCommand::Reset => "reset",
+    }
+}
+
+fn parse_leap_calibration_action(value: &str) -> Option<LeapCalibrationCommand> {
+    match value {
+        "start" => Some(LeapCalibrationCommand::Start),
+        "cancel" => Some(LeapCalibrationCommand::Cancel),
+        "capture_step" => Some(LeapCalibrationCommand::CaptureStep),
+        "reset" => Some(LeapCalibrationCommand::Reset),
+        _ => None,
+    }
+}
+
 // ───── Decoding (capnp Reader → owned mirror types) ─────────────────────
 
 pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemetry> {
@@ -493,7 +549,37 @@ pub fn decode_telemetry(reader: schema::telemetry::Reader<'_>) -> Result<Telemet
         Which::RawTelemetry(b) => {
             let b = b?;
             let source = b.get_source()?.to_str()?;
-            if source == "leap_preview" {
+            if source == "leap_tracking" {
+                let tracking_state = b.get_tracking_state()?.to_str()?;
+                let calibration_step = b.get_calibration_step()?.to_str()?;
+                let fingertip_x = b.get_fingertip_x();
+                let fingertip_y = b.get_fingertip_y();
+                Telemetry::RawTelemetry(RawTelemetry::LeapTracking(LeapTrackingTelemetry {
+                    frame: b.get_frame(),
+                    state: LeapTrackingState::parse(tracking_state)
+                        .unwrap_or(LeapTrackingState::Uncertain),
+                    reason: b.get_tracking_reason()?.to_string()?,
+                    shape_score: b.get_shape_score(),
+                    stereo_score: b.get_stereo_score(),
+                    temporal_score: b.get_temporal_score(),
+                    confidence: b.get_confidence(),
+                    fingertip: if fingertip_x >= 0.0 && fingertip_y >= 0.0 {
+                        Some(LeapFingerTarget {
+                            x: fingertip_x,
+                            y: fingertip_y,
+                        })
+                    } else {
+                        None
+                    },
+                    calibration_step: LeapCalibrationStep::parse(calibration_step)
+                        .unwrap_or(LeapCalibrationStep::Idle),
+                    calibration_progress: b.get_calibration_progress(),
+                    mouse_locked: b.get_mouse_locked(),
+                    capture_fps: b.get_capture_fps(),
+                    tracking_fps: b.get_tracking_fps(),
+                    preview_fps: b.get_preview_fps(),
+                }))
+            } else if source == "leap_preview" {
                 Telemetry::RawTelemetry(RawTelemetry::LeapPreview(LeapPreviewTelemetry {
                     frame: b.get_frame(),
                     source_width: b.get_width(),
@@ -586,6 +672,14 @@ pub fn decode_command(reader: schema::command::Reader<'_>) -> Result<Command> {
                     .ok_or_else(|| anyhow!("unknown source: {source}"))?,
                 target: SourceTarget::parse(target)
                     .ok_or_else(|| anyhow!("unknown source target: {target}"))?,
+            }
+        }
+        Which::LeapCalibration(b) => {
+            let b = b?;
+            let action = b.get_action()?.to_str()?;
+            Command::LeapCalibration {
+                action: parse_leap_calibration_action(action)
+                    .ok_or_else(|| anyhow!("unknown Leap calibration action: {action}"))?,
             }
         }
     })
@@ -1015,6 +1109,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn leap_calibration_command_round_trips() {
+        let original = Command::LeapCalibration {
+            action: crate::leap_calibration::LeapCalibrationCommand::CaptureStep,
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_command(&original))
+            .await
+            .unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_command(&mut read_cursor).await.unwrap();
+
+        assert!(matches!(
+            back,
+            Command::LeapCalibration {
+                action: crate::leap_calibration::LeapCalibrationCommand::CaptureStep
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn interaction_telemetry_round_trips() {
         use crate::spatial::{CoordinateSpace, DeviceKind, InteractionEvent, InteractionKind};
 
@@ -1245,6 +1361,56 @@ mod tests {
                 assert_eq!(preview.threshold, 41);
             }
             other => panic!("wrong variant: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_leap_tracking_telemetry_round_trips() {
+        use crate::spatial::{
+            LeapCalibrationStep, LeapFingerTarget, LeapTrackingState, LeapTrackingTelemetry,
+            RawTelemetry,
+        };
+
+        let original = Telemetry::RawTelemetry(RawTelemetry::LeapTracking(LeapTrackingTelemetry {
+            frame: 44,
+            state: LeapTrackingState::Pointing,
+            reason: "stable pointing".into(),
+            shape_score: 0.81,
+            stereo_score: 0.72,
+            temporal_score: 1.0,
+            confidence: 0.84,
+            fingertip: Some(LeapFingerTarget { x: 0.20, y: 0.30 }),
+            calibration_step: LeapCalibrationStep::Complete,
+            calibration_progress: 1.0,
+            mouse_locked: true,
+            capture_fps: 28.0,
+            tracking_fps: 27.5,
+            preview_fps: 25.0,
+        }));
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut cursor = Cursor::new(&mut buf);
+        write_message(&mut cursor, build_telemetry(&original))
+            .await
+            .unwrap();
+
+        let mut read_cursor = Cursor::new(buf.as_slice());
+        let back = read_telemetry(&mut read_cursor).await.unwrap();
+
+        match back {
+            Telemetry::RawTelemetry(RawTelemetry::LeapTracking(tracking)) => {
+                assert_eq!(tracking.frame, 44);
+                assert_eq!(tracking.state, LeapTrackingState::Pointing);
+                assert_eq!(tracking.reason, "stable pointing");
+                assert!((tracking.shape_score - 0.81).abs() < 1e-5);
+                assert!((tracking.stereo_score - 0.72).abs() < 1e-5);
+                assert!((tracking.temporal_score - 1.0).abs() < 1e-5);
+                assert_eq!(tracking.fingertip.unwrap().x, 0.20);
+                assert_eq!(tracking.calibration_step, LeapCalibrationStep::Complete);
+                assert!(tracking.mouse_locked);
+                assert!((tracking.capture_fps - 28.0).abs() < 1e-5);
+            }
+            other => panic!("wrong variant: {other:?}"),
         }
     }
 
