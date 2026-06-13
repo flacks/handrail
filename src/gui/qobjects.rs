@@ -1083,7 +1083,7 @@ impl ffi::HandrailAppModel {
             (
                 preview_sources,
                 QString::from(leap_frame_text(preview).as_str()),
-                leap_diagnostic_texts(primitive, tracking),
+                leap_diagnostic_texts(primitive),
                 leap_tracking_texts(tracking),
             )
         };
@@ -1452,33 +1452,20 @@ struct LeapDiagnosticTexts {
     summary: String,
 }
 
-fn leap_diagnostic_texts(
-    primitive: Option<&LeapPrimitiveTelemetry>,
-    tracking: Option<&LeapTrackingTelemetry>,
-) -> LeapDiagnosticTexts {
+fn leap_diagnostic_texts(primitive: Option<&LeapPrimitiveTelemetry>) -> LeapDiagnosticTexts {
     LeapDiagnosticTexts {
-        presence: leap_presence_text(primitive, tracking),
-        centroid: tracking
-            .map(|tracking| leap_fingertip_text(Some(tracking)))
-            .unwrap_or_else(|| leap_centroid_text(primitive)),
-        confidence: tracking
-            .map(|tracking| score_text(tracking.confidence))
-            .unwrap_or_else(|| percent_text(primitive.map(|primitive| primitive.confidence))),
-        absence_reason: tracking
-            .map(|tracking| tracking.reason.clone())
-            .unwrap_or_else(|| leap_absence_reason(primitive)),
+        presence: leap_presence_text(primitive),
+        centroid: leap_centroid_text(primitive),
+        confidence: percent_text(primitive.map(|primitive| primitive.confidence)),
+        absence_reason: leap_absence_reason(primitive),
         signal: primitive
             .map(|primitive| primitive.signal_pixels.to_string())
             .unwrap_or_else(|| "------".to_string()),
-        coverage: tracking
-            .map(|tracking| score_text(tracking.shape_score))
-            .unwrap_or_else(|| percent_text(primitive.map(|primitive| primitive.coverage))),
+        coverage: percent_text(primitive.map(|primitive| primitive.coverage)),
         threshold: primitive
             .map(|primitive| primitive.threshold.to_string())
             .unwrap_or_else(|| "---".to_string()),
-        summary: tracking
-            .map(leap_tracking_summary)
-            .unwrap_or_else(|| leap_detector_summary(primitive)),
+        summary: leap_detector_summary(primitive),
     }
 }
 
@@ -1559,14 +1546,7 @@ fn leap_frame_text(preview: Option<&LeapPreviewTelemetry>) -> String {
         .unwrap_or_else(|| "FRAME ------  SRC ----x----  PREVIEW ---x---  THRESH ---".to_string())
 }
 
-fn leap_presence_text(
-    primitive: Option<&LeapPrimitiveTelemetry>,
-    tracking: Option<&LeapTrackingTelemetry>,
-) -> String {
-    if let Some(tracking) = tracking {
-        return tracking.state.label().to_string();
-    }
-
+fn leap_presence_text(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
     primitive
         .map(|primitive| {
             if primitive.presence {
@@ -1634,16 +1614,6 @@ fn leap_detector_summary(primitive: Option<&LeapPrimitiveTelemetry>) -> String {
             primitive.max_luma
         )
     }
-}
-
-fn leap_tracking_summary(tracking: &LeapTrackingTelemetry) -> String {
-    format!(
-        "frame {:>6}, {}, {}, {}",
-        tracking.frame,
-        tracking.state.label(),
-        score_text(tracking.confidence),
-        tracking.reason.as_str(),
-    )
 }
 
 fn score_text(value: f32) -> String {
@@ -1944,7 +1914,8 @@ mod tests {
     }
 
     #[test]
-    fn leap_tracking_diagnostics_surface_calibrated_fields() {
+    fn leap_tracking_diagnostics_keep_primitive_preview_fields_stable() {
+        let primitive = primitive_present();
         let tracking = LeapTrackingTelemetry {
             frame: 42,
             state: LeapTrackingState::Pointing,
@@ -1962,11 +1933,13 @@ mod tests {
             preview_fps: 30.0,
         };
 
-        let diagnostics = leap_diagnostic_texts(None, Some(&tracking));
+        let diagnostics = leap_diagnostic_texts(Some(&primitive));
 
-        assert_eq!(diagnostics.presence.as_str(), "Pointing");
-        assert_eq!(diagnostics.absence_reason.as_str(), "calibrated fingertip");
-        assert_eq!(diagnostics.confidence.as_str(), "82%");
+        assert_eq!(diagnostics.presence.as_str(), "present");
+        assert_eq!(diagnostics.centroid.as_str(), "0.25,0.75");
+        assert_eq!(diagnostics.absence_reason.as_str(), "hand present");
+        assert_eq!(diagnostics.confidence.as_str(), "88%");
+        assert_eq!(diagnostics.coverage.as_str(), "12%");
         assert_eq!(leap_fingertip_text(Some(&tracking)).as_str(), "0.34,0.56");
         assert_eq!(
             leap_fps_text(Some(&tracking)).as_str(),
@@ -2016,7 +1989,7 @@ mod tests {
 
     #[test]
     fn leap_detector_diagnostics_surface_legacy_primitive_fields() {
-        let diagnostics = leap_diagnostic_texts(Some(&primitive_present()), None);
+        let diagnostics = leap_diagnostic_texts(Some(&primitive_present()));
 
         assert_eq!(diagnostics.signal.as_str(), "1234");
         assert_eq!(diagnostics.coverage.as_str(), "12%");
@@ -2040,7 +2013,7 @@ mod tests {
         primitive.bounding_box = None;
         primitive.absent_reason = Some(LeapAbsentReason::TooFewSignalPixels);
 
-        let diagnostics = leap_diagnostic_texts(Some(&primitive), None);
+        let diagnostics = leap_diagnostic_texts(Some(&primitive));
 
         assert_eq!(diagnostics.centroid.as_str(), "--,--");
         assert_eq!(diagnostics.absence_reason.as_str(), "too_few_signal_pixels");
