@@ -842,40 +842,46 @@ mod tests {
 
     #[tokio::test]
     async fn config_snapshot_telemetry_round_trips_runtime_config() {
-        let mut imu = ImuConfig::default();
-        imu.pointing_mode = PointingMode::CanvasGyroAutoLevel;
-        imu.deadzone_deg_s = 9.5;
-        imu.sensitivity = 0.08;
-        imu.curve_exponent = 1.7;
-        imu.one_euro_min_cutoff = 0.9;
-        imu.one_euro_beta = 0.05;
-        imu.max_delta = 55;
-        imu.gyro_x_axis = GyroAxis::Z;
-        imu.gyro_y_axis = GyroAxis::X;
-        imu.gyro_invert_x = true;
-        imu.gyro_invert_y = true;
-        imu.gyro_gain_x = 1.4;
-        imu.gyro_gain_y = 0.7;
-        imu.gyro_skew_x_from_y = 0.18;
-        imu.gyro_skew_y_from_x = -0.25;
-        imu.roll_calibration_rad = 0.75;
-        imu.roll_calibration_valid = true;
-        imu.auto_level_alpha = 0.04;
-        imu.auto_level_gravity_tolerance = 0.22;
+        let imu = ImuConfig {
+            pointing_mode: PointingMode::CanvasGyroAutoLevel,
+            deadzone_deg_s: 9.5,
+            sensitivity: 0.08,
+            curve_exponent: 1.7,
+            one_euro_min_cutoff: 0.9,
+            one_euro_beta: 0.05,
+            max_delta: 55,
+            gyro_x_axis: GyroAxis::Z,
+            gyro_y_axis: GyroAxis::X,
+            gyro_invert_x: true,
+            gyro_invert_y: true,
+            gyro_gain_x: 1.4,
+            gyro_gain_y: 0.7,
+            gyro_skew_x_from_y: 0.18,
+            gyro_skew_y_from_x: -0.25,
+            roll_calibration_rad: 0.75,
+            roll_calibration_valid: true,
+            auto_level_alpha: 0.04,
+            auto_level_gravity_tolerance: 0.22,
+            ..ImuConfig::default()
+        };
 
-        let mut gestures = GestureConfig::default();
-        gestures.pose_hold_ms = 125;
-        gestures.safety_double_tap_disable = true;
-        gestures.engagement_required = false;
-        gestures.bindings.fist = PoseAction::RightClick;
-        gestures.bindings.fingers_spread = PoseAction::LeftClick;
-        gestures.bindings.wave_in = PoseAction::ScrollUp;
-        gestures.bindings.wave_out = PoseAction::ScrollDown;
-        gestures.bindings.custom.push(CustomPoseBinding {
-            raw_hex: 0x1024,
-            name: "Thumb Pinch".into(),
-            action: PoseAction::Recenter,
-        });
+        let gestures = GestureConfig {
+            pose_hold_ms: 125,
+            safety_double_tap_disable: true,
+            engagement_required: false,
+            bindings: PoseBindings {
+                fist: PoseAction::RightClick,
+                fingers_spread: PoseAction::LeftClick,
+                wave_in: PoseAction::ScrollUp,
+                wave_out: PoseAction::ScrollDown,
+                custom: vec![CustomPoseBinding {
+                    raw_hex: 0x1024,
+                    name: "Thumb Pinch".into(),
+                    action: PoseAction::Recenter,
+                }],
+            },
+            ..GestureConfig::default()
+        };
 
         let original = Telemetry::ConfigSnapshot(ConfigSnapshotTelemetry {
             imu: imu.clone(),

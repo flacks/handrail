@@ -1193,10 +1193,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn control_test_context(
-        live_cfg: config::Config,
-        processor_imu: config::ImuConfig,
-    ) -> (
+    type ControlTestContext = (
         Arc<Mutex<PointerOutputDevice>>,
         Arc<Mutex<ImuProcessor>>,
         Arc<Mutex<GestureProcessor>>,
@@ -1204,7 +1201,12 @@ mod tests {
         Arc<Mutex<SharedState>>,
         mpsc::Sender<ble::MyoEvent>,
         broadcast::Sender<Telemetry>,
-    ) {
+    );
+
+    fn control_test_context(
+        live_cfg: config::Config,
+        processor_imu: config::ImuConfig,
+    ) -> ControlTestContext {
         let (ble_evt_tx, _ble_evt_rx) = mpsc::channel(1);
         let (telemetry_tx, _telemetry_rx) = broadcast::channel(16);
         (
@@ -1355,11 +1357,13 @@ mod tests {
         processor_imu.roll_calibration_rad = 0.42;
         processor_imu.roll_calibration_valid = true;
         processor_imu.sensitivity = 0.18;
-        let mut incoming = config::ImuConfig::default();
-        incoming.roll_calibration_rad = 0.0;
-        incoming.roll_calibration_valid = false;
-        incoming.sensitivity = 0.33;
-        incoming.pointing_mode = config::PointingMode::ManualGyro;
+        let incoming = config::ImuConfig {
+            roll_calibration_rad: 0.0,
+            roll_calibration_valid: false,
+            sensitivity: 0.33,
+            pointing_mode: config::PointingMode::ManualGyro,
+            ..config::ImuConfig::default()
+        };
         let (mouse, imu_proc, gesture_proc, live_config, state, ble_evt_tx, telemetry_tx) =
             control_test_context(live_cfg, processor_imu);
         let mut myo_task = None;

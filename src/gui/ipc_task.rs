@@ -31,17 +31,14 @@ pub async fn run_ipc_loop(
             return;
         }
 
-        match UnixStream::connect(&socket_path).await {
-            Ok(stream) => {
-                run_connected_ipc(
-                    stream,
-                    &mut command_rx,
-                    &telemetry_tx,
-                    &mut pending_commands,
-                )
-                .await;
-            }
-            Err(_) => {}
+        if let Ok(stream) = UnixStream::connect(&socket_path).await {
+            run_connected_ipc(
+                stream,
+                &mut command_rx,
+                &telemetry_tx,
+                &mut pending_commands,
+            )
+            .await;
         }
 
         if !wait_before_reconnect(&command_rx).await {
@@ -86,15 +83,14 @@ async fn run_connected_ipc(
     let mut snapshot_loaded = false;
 
     loop {
-        while snapshot_loaded {
-            let Some(message) = pending_commands.front().map(ipc::build_command) else {
-                break;
-            };
-            if ipc::write_message(&mut writer, message).await.is_err() {
-                notify_ipc_disconnected(telemetry_tx).await;
-                return;
+        if snapshot_loaded {
+            while let Some(message) = pending_commands.front().map(ipc::build_command) {
+                if ipc::write_message(&mut writer, message).await.is_err() {
+                    notify_ipc_disconnected(telemetry_tx).await;
+                    return;
+                }
+                pending_commands.pop_front();
             }
-            pending_commands.pop_front();
         }
 
         tokio::select! {

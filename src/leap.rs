@@ -64,15 +64,9 @@ impl LeapCapture {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct LeapRetryBackoff {
     failures: u8,
-}
-
-impl Default for LeapRetryBackoff {
-    fn default() -> Self {
-        Self { failures: 0 }
-    }
 }
 
 impl LeapRetryBackoff {

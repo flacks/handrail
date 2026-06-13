@@ -759,8 +759,10 @@ mod tests {
         use crate::ipc::{ConfigSnapshotTelemetry, Telemetry};
 
         let mut state = GuiState::new();
-        let mut imu = ImuConfig::default();
-        imu.sensitivity = 0.31;
+        let imu = ImuConfig {
+            sensitivity: 0.31,
+            ..ImuConfig::default()
+        };
 
         let gestures = GestureConfig {
             pose_hold_ms: 123,
@@ -1002,8 +1004,10 @@ mod tests {
         use crate::myo_mapping::{MappingQuality, MappingRecommendation};
 
         let mut state = GuiState::new();
-        let mut recommended = ImuConfig::default();
-        recommended.sensitivity = 0.42;
+        let recommended = ImuConfig {
+            sensitivity: 0.42,
+            ..ImuConfig::default()
+        };
         state.calibration_stage = Some(CalibrationStage::MappingLab {
             lab: MappingLabState {
                 prompt_index: 0,

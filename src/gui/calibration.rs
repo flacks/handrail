@@ -388,8 +388,10 @@ mod tests {
     #[test]
     fn mapping_lab_stops_recording_after_recommendation_exists() {
         let mut lab = MappingLabState::new();
-        let mut config = ImuConfig::default();
-        config.gyro_gain_x = 1.25;
+        let config = ImuConfig {
+            gyro_gain_x: 1.25,
+            ..ImuConfig::default()
+        };
         lab.recommendation = Some(MappingRecommendation {
             config,
             quality: MappingQuality::Good,
