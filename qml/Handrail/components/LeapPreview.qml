@@ -249,9 +249,20 @@ Frame {
     component PreviewPane: Item {
         required property string imageSource
         required property string title
+        property string displayedSource: ""
+        property string pendingSource: ""
 
         Layout.fillWidth: true
         Layout.preferredHeight: 132
+
+        onImageSourceChanged: {
+            if (imageSource === "") {
+                pendingSource = ""
+                displayedSource = ""
+            } else if (imageSource !== displayedSource) {
+                pendingSource = imageSource
+            }
+        }
 
         Rectangle {
             anchors.fill: parent
@@ -264,17 +275,30 @@ Frame {
         Image {
             anchors.fill: parent
             anchors.margins: 8
-            source: parent.imageSource
+            source: parent.displayedSource
             cache: false
             fillMode: Image.PreserveAspectFit
             smooth: false
             visible: source !== ""
         }
 
+        Image {
+            id: preloader
+            source: parent.pendingSource
+            cache: false
+            async: true
+            visible: false
+
+            onStatusChanged: {
+                if (status === Image.Ready && source !== "")
+                    parent.displayedSource = source
+            }
+        }
+
         Label {
             anchors.centerIn: parent
-            text: parent.imageSource === "" ? "Waiting for raw Leap preview" : parent.title
-            color: parent.imageSource === "" ? Theme.muted : Theme.cyan
+            text: parent.displayedSource === "" ? "Waiting for raw Leap preview" : parent.title
+            color: parent.displayedSource === "" ? Theme.muted : Theme.cyan
             font.pixelSize: 12
             font.letterSpacing: 1.0
         }

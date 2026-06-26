@@ -1406,6 +1406,19 @@ mod tests {
     }
 
     #[test]
+    fn leap_preview_buffers_frame_sources_to_avoid_flashy_refresh() {
+        let leap = include_str!("../../qml/Handrail/components/LeapPreview.qml");
+
+        assert!(leap.contains("displayedSource"));
+        assert!(leap.contains("pendingSource"));
+        assert!(leap.contains("onStatusChanged"));
+        assert!(leap.contains("Image.Ready"));
+        assert!(leap.contains("async: true"));
+        assert!(leap.contains("source: parent.displayedSource"));
+        assert!(!leap.contains("source: parent.imageSource"));
+    }
+
+    #[test]
     fn qml_helper_components_are_registered_for_packaging() {
         let build = include_str!("../../build.rs");
 

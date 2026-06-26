@@ -30,6 +30,7 @@ pub struct LeapCalibratedTracker {
     temporal_history: Vec<LeapTrackingState>,
     last_stable_state: Option<LeapTrackingState>,
     tracking_lost_frames_remaining: u8,
+    false_positive_clean_frames: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +121,7 @@ impl LeapCalibratedTracker {
             temporal_history: Vec::new(),
             last_stable_state: None,
             tracking_lost_frames_remaining: 0,
+            false_positive_clean_frames: 0,
         }
     }
 
@@ -132,6 +134,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationCommand::Cancel => {
                 self.calibration_step = LeapCalibrationStep::Idle;
@@ -140,6 +143,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationCommand::Reset => {
                 self.calibration_step = LeapCalibrationStep::Idle;
@@ -148,6 +152,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationCommand::CaptureStep => {
                 if !matches!(
@@ -169,9 +174,18 @@ impl LeapCalibratedTracker {
         fps: LeapFpsSnapshot,
     ) -> LeapTrackingTelemetry {
         let (left, right) = split_luma(width, height, bytes);
-        if self.capture_requested {
+        let capture_requested = self.capture_requested;
+        if capture_requested {
             self.capture_current_step(width, height, &left, &right);
             self.capture_requested = false;
+        }
+
+        if matches!(
+            self.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        ) && !capture_requested
+        {
+            self.validate_false_positive_frame(width, height, &left, &right);
         }
 
         let score = self.score_frame(width, height, &left, &right);
@@ -196,6 +210,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationStep::OpenPalm => {
                 let Some(profile) = self.profile.as_mut() else {
@@ -211,6 +226,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationStep::PointFinger => {
                 let Some(profile) = self.profile.as_mut() else {
@@ -230,6 +246,7 @@ impl LeapCalibratedTracker {
                 self.temporal_history.clear();
                 self.last_stable_state = None;
                 self.tracking_lost_frames_remaining = 0;
+                self.false_positive_clean_frames = 0;
             }
             LeapCalibrationStep::VerifyNoFalsePositives => {
                 let score = self.score_frame(width, height, left, right);
@@ -241,9 +258,35 @@ impl LeapCalibratedTracker {
                     self.temporal_history.clear();
                     self.last_stable_state = None;
                     self.tracking_lost_frames_remaining = 0;
+                    self.false_positive_clean_frames = REQUIRED_STABLE_FRAMES;
                 }
             }
             LeapCalibrationStep::Idle | LeapCalibrationStep::Complete => {}
+        }
+    }
+
+    fn validate_false_positive_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        left: &[u8],
+        right: &[u8],
+    ) {
+        let score = self.score_frame(width, height, left, right);
+        if matches!(
+            score.candidate_state,
+            LeapTrackingState::Palm | LeapTrackingState::Pointing
+        ) {
+            self.false_positive_clean_frames = 0;
+            return;
+        }
+
+        self.false_positive_clean_frames = self.false_positive_clean_frames.saturating_add(1);
+        if self.false_positive_clean_frames >= REQUIRED_STABLE_FRAMES {
+            self.calibration_step = LeapCalibrationStep::Complete;
+            self.temporal_history.clear();
+            self.last_stable_state = None;
+            self.tracking_lost_frames_remaining = 0;
         }
     }
 
@@ -1088,6 +1131,55 @@ mod tests {
             &frame(32, 24, &[], &[]),
             LeapFpsSnapshot::default(),
         );
+
+        assert_eq!(completed.calibration_step, LeapCalibrationStep::Complete);
+    }
+
+    #[test]
+    fn false_positive_verification_completes_after_consecutive_clean_live_frames() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        let after_pointing_capture = tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        assert_eq!(
+            after_pointing_capture.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        );
+
+        let empty = frame(32, 24, &[], &[]);
+        let first_clean = tracker.process_frame(4, 32, 24, &empty, LeapFpsSnapshot::default());
+        assert_eq!(
+            first_clean.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        );
+        let second_clean = tracker.process_frame(5, 32, 24, &empty, LeapFpsSnapshot::default());
+        assert_eq!(
+            second_clean.calibration_step,
+            LeapCalibrationStep::VerifyNoFalsePositives
+        );
+        let completed = tracker.process_frame(6, 32, 24, &empty, LeapFpsSnapshot::default());
 
         assert_eq!(completed.calibration_step, LeapCalibrationStep::Complete);
     }

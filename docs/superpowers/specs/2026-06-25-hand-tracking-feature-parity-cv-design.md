@@ -93,6 +93,8 @@ Required work:
 
 This is enough for Tier 1 if kept conservative and measured.
 
+Research note: keep the classical layer geometric rather than dimension-template based. The current calibration profiles are useful safety guardrails, but they should evolve toward connected-component/contour candidates that are normalized against frame size and recent track history. Convex hull and convexity-defect style fingertip extraction is a known baseline for hand gesture CV: use it to propose protruding fingertip candidates, then reject candidates that do not survive stereo agreement and temporal tracking.
+
 ### 3. Temporal Tracking Layer
 
 Required work:
@@ -103,6 +105,10 @@ Required work:
 - Latency budget reporting so filtering does not make interaction feel laggy.
 
 This prevents one noisy frame from clicking, dragging, or scrolling.
+
+Research note: smooth user-facing points with an adaptive low-pass such as the One Euro filter rather than a fixed heavy average. The 1€ filter raises cutoff while motion is fast, reducing lag, and lowers cutoff while motion is slow, reducing jitter. That matches the pointer/UI requirement better than a static smoothing knob. Use Kalman/constant-velocity tracks for identity/prediction and a 1€-style filter at the final palm/fingertip output seam.
+
+Short-term GUI rule: raw preview frame publication must not clear the visible image while the next frame is loading. Keep the last decoded frame visible and swap only after the replacement reaches `Image.Ready`, otherwise the Leap panel flashes even when capture is healthy.
 
 ### 4. Stereo 3D Layer
 
@@ -125,6 +131,8 @@ Classical CV should be pushed until it fails under measured scenarios. For SDK-l
 - Option C: custom small model that predicts palm/fingertip/keypoints from Leap stereo luma.
 
 Do not put ML behind the GUI first. Put it behind replay tests so the same frames can compare classical vs ML vs fused outputs.
+
+Skeletal-framework direction: do not make calibration depend on one exact X/Y/Z bounding-box template. Treat palm, fingertip, and later joints as tracked landmarks on a coarse hand graph: palm center/normal/direction first, fingertip ray second, 21-ish keypoints later. Calibration should tune priors and safety thresholds, not memorize a single hand size or distance. Moving objects are false-positive fixtures until they can be assigned to a persistent hand track with plausible stereo depth, shape, and motion.
 
 ### 6. Fusion Layer
 
@@ -152,7 +160,7 @@ This is the main unlock for surpassing the proprietary SDK in Handrail's target 
 
 ## Immediate Next Slices
 
-1. **Finish and verify guided Leap calibration.** The in-progress code already adds calibrated states, IPC fields, daemon commands, QML diagnostics, and tests. Resolve local GUI build permission issues or verify on a clean worktree, then deploy to `ruin`.
+1. **Finish and verify guided Leap calibration.** The in-progress code already adds calibrated states, IPC fields, daemon commands, QML diagnostics, and tests. Validation should continue on live frames after the pointing capture and complete only after consecutive clean no-hand frames, so a user does not get stuck waiting for a final manual false-positive capture. Resolve local GUI build permission issues or verify on a clean worktree, then deploy to `ruin`.
 2. **Add a replay bundle format.** Capture raw frames plus telemetry on `ruin`; run tracker tests locally without hardware.
 3. **Promote the current calibrated tracker into a backend trait.** Keep classical CV as backend 1; make room for stereo and ML backends without touching GUI/IPC clients.
 4. **Implement stereo calibration and depth for palm/fingertip.** This is the bridge from Tier 1 interaction to Tier 2 spatial geometry.
