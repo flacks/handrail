@@ -1801,6 +1801,191 @@ mod tests {
         LeapAbsentReason, LeapBoundingBox, LeapCalibrationStep, LeapFingerTarget,
         LeapPreviewTelemetry, LeapTrackingState, LeapTrackingTelemetry,
     };
+    use std::collections::BTreeSet;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct BridgeAuditReport {
+        unused_properties: Vec<String>,
+        unused_invokables: Vec<String>,
+        missing_references: Vec<String>,
+    }
+
+    const INTENTIONAL_UNREFERENCED_PROPERTIES: &[&str] = &[];
+    const INTENTIONAL_UNREFERENCED_INVOKABLES: &[&str] = &[];
+
+    fn bridge_audit_report() -> BridgeAuditReport {
+        let bridge_source = include_str!("qobjects.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .map(|(production_source, _)| production_source)
+            .unwrap_or_else(|| include_str!("qobjects.rs"));
+        let qml_source = [
+            include_str!("../../qml/Handrail/Main.qml"),
+            include_str!("../../qml/Handrail/Theme.qml"),
+            include_str!("../../qml/Handrail/components/FineSlider.qml"),
+            include_str!("../../qml/Handrail/components/GestureBindings.qml"),
+            include_str!("../../qml/Handrail/components/LeapPreview.qml"),
+            include_str!("../../qml/Handrail/components/MarqueeText.qml"),
+            include_str!("../../qml/Handrail/components/MetricCard.qml"),
+            include_str!("../../qml/Handrail/components/ScenarioCard.qml"),
+            include_str!("../../qml/Handrail/components/StatusChip.qml"),
+            include_str!("../../qml/Handrail/components/TelemetryRow.qml"),
+            include_str!("../../qml/Handrail/pages/CalibrationPage.qml"),
+            include_str!("../../qml/Handrail/pages/MissionControlPage.qml"),
+            include_str!("../../qml/Handrail/pages/ScenarioLabPage.qml"),
+        ]
+        .join("\n");
+
+        audit_bridge_usage(bridge_source, &qml_source)
+    }
+
+    fn audit_bridge_usage(bridge_source: &str, qml_source: &str) -> BridgeAuditReport {
+        let properties = exposed_qproperties(bridge_source);
+        let invokables = exposed_qinvokables(bridge_source);
+        let references = qml_app_model_references(qml_source);
+        let intentional_properties = INTENTIONAL_UNREFERENCED_PROPERTIES
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>();
+        let intentional_invokables = INTENTIONAL_UNREFERENCED_INVOKABLES
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<BTreeSet<_>>();
+        let exposed = properties
+            .iter()
+            .chain(invokables.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+
+        BridgeAuditReport {
+            unused_properties: properties
+                .difference(&references)
+                .filter(|name| !intentional_properties.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>(),
+            unused_invokables: invokables
+                .difference(&references)
+                .filter(|name| !intentional_invokables.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>(),
+            missing_references: references.difference(&exposed).cloned().collect::<Vec<_>>(),
+        }
+    }
+
+    fn exposed_qproperties(source: &str) -> BTreeSet<String> {
+        source
+            .lines()
+            .filter_map(|line| {
+                let declaration = line.trim().strip_prefix("#[qproperty(")?;
+                let declaration = declaration.strip_suffix(")]")?;
+                declaration
+                    .rsplit_once(',')
+                    .map(|(_, name)| name.trim().to_string())
+            })
+            .collect()
+    }
+
+    fn exposed_qinvokables(source: &str) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut awaiting_cxx_name = false;
+
+        for line in source.lines().map(str::trim) {
+            if line == "#[qinvokable]" {
+                awaiting_cxx_name = true;
+                continue;
+            }
+
+            if awaiting_cxx_name {
+                if let Some(name) = line
+                    .strip_prefix("#[cxx_name = \"")
+                    .and_then(|rest| rest.strip_suffix("\"]"))
+                {
+                    names.insert(name.to_string());
+                    awaiting_cxx_name = false;
+                } else if !line.starts_with("#[") {
+                    awaiting_cxx_name = false;
+                }
+            }
+        }
+
+        names
+    }
+
+    fn qml_app_model_references(source: &str) -> BTreeSet<String> {
+        ["appModel.", "handrailModel."]
+            .into_iter()
+            .flat_map(|prefix| references_after_prefix(source, prefix))
+            .collect()
+    }
+
+    fn references_after_prefix(source: &str, prefix: &str) -> Vec<String> {
+        let mut references = Vec::new();
+        let mut remainder = source;
+
+        while let Some(index) = remainder.find(prefix) {
+            let after_prefix = &remainder[index + prefix.len()..];
+            let ident_len = after_prefix
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .map(char::len_utf8)
+                .sum();
+
+            if ident_len > 0 {
+                references.push(after_prefix[..ident_len].to_string());
+            }
+
+            remainder = &after_prefix[ident_len..];
+        }
+
+        references
+    }
+
+    #[test]
+    fn bridge_audit_detects_unused_and_missing_entries() {
+        let report = audit_bridge_usage(
+            r#"
+            #[qproperty(QString, used_text)]
+            #[qproperty(QString, dead_text)]
+            #[qinvokable]
+            #[cxx_name = "usedAction"]
+            fn used_action(self: Pin<&mut HandrailAppModel>);
+            #[qinvokable]
+            #[cxx_name = "deadAction"]
+            fn dead_action(self: Pin<&mut HandrailAppModel>);
+            "#,
+            "root.appModel.used_text; root.appModel.usedAction(); root.appModel.missing_text",
+        );
+
+        assert_eq!(report.unused_properties, vec!["dead_text"]);
+        assert_eq!(report.unused_invokables, vec!["deadAction"]);
+        assert_eq!(report.missing_references, vec!["missing_text"]);
+    }
+
+    #[test]
+    fn qml_bridge_has_no_dead_public_properties_or_invokables() {
+        let report = bridge_audit_report();
+
+        assert!(
+            report.unused_properties.is_empty(),
+            "unused qproperties exposed to QML: {:?}",
+            report.unused_properties
+        );
+        assert!(
+            report.unused_invokables.is_empty(),
+            "unused qinvokables exposed to QML: {:?}",
+            report.unused_invokables
+        );
+    }
+
+    #[test]
+    fn qml_bridge_covers_every_app_model_reference() {
+        let report = bridge_audit_report();
+
+        assert!(
+            report.missing_references.is_empty(),
+            "QML references missing bridge properties/invokables: {:?}",
+            report.missing_references
+        );
+    }
 
     fn preview(frame: u64) -> LeapPreviewTelemetry {
         LeapPreviewTelemetry {

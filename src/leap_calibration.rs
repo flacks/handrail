@@ -76,6 +76,8 @@ struct EyeForeground {
     max_y: u32,
     centroid_x: f32,
     centroid_y: f32,
+    top_contour_x: f32,
+    top_contour_y: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +489,9 @@ fn foreground_candidate(
     let mut max_y = 0u32;
     let mut sum_x = 0f32;
     let mut sum_y = 0f32;
+    let mut top_contour_y = u32::MAX;
+    let mut top_contour_sum_x = 0f32;
+    let mut top_contour_pixels = 0u32;
 
     for idx in 0..sample_count.min(luma.len()).min(background.len()) {
         if luma[idx].saturating_sub(background[idx]) < FOREGROUND_DELTA {
@@ -501,6 +506,14 @@ fn foreground_candidate(
         max_y = max_y.max(y);
         sum_x += x as f32;
         sum_y += y as f32;
+        if y < top_contour_y {
+            top_contour_y = y;
+            top_contour_sum_x = x as f32;
+            top_contour_pixels = 1;
+        } else if y == top_contour_y {
+            top_contour_sum_x += x as f32;
+            top_contour_pixels = top_contour_pixels.saturating_add(1);
+        }
     }
 
     if pixels < required_foreground_pixels(width, height) {
@@ -515,6 +528,8 @@ fn foreground_candidate(
         max_y,
         centroid_x: sum_x / pixels as f32,
         centroid_y: sum_y / pixels as f32,
+        top_contour_x: top_contour_sum_x / top_contour_pixels.max(1) as f32,
+        top_contour_y,
     })
 }
 
@@ -603,8 +618,8 @@ impl StereoForeground {
     }
 
     fn fingertip(&self, width: u32, height: u32) -> LeapFingerTarget {
-        let x = ((self.left.centroid_x + self.right.centroid_x) * 0.5).round();
-        let y = self.left.min_y.min(self.right.min_y) as f32;
+        let x = ((self.left.top_contour_x + self.right.top_contour_x) * 0.5).round();
+        let y = self.left.top_contour_y.min(self.right.top_contour_y) as f32;
         LeapFingerTarget {
             x: normalize_coordinate(x, width),
             y: normalize_coordinate(y, height),
@@ -756,6 +771,12 @@ mod tests {
     fn pointing_shape(offset_x: u32) -> Vec<(u32, u32)> {
         let mut pixels = rect(offset_x + 7, 10, offset_x + 13, 17);
         pixels.extend(rect(offset_x + 10, 3, offset_x + 11, 10));
+        pixels
+    }
+
+    fn offset_finger_pointing_shape(offset_x: u32) -> Vec<(u32, u32)> {
+        let mut pixels = rect(offset_x + 10, 10, offset_x + 18, 17);
+        pixels.extend(rect(offset_x + 5, 3, offset_x + 6, 10));
         pixels
     }
 
@@ -948,6 +969,66 @@ mod tests {
         assert_eq!(latest.state, LeapTrackingState::Pointing);
         assert!(matches!(latest.fingertip, Some(LeapFingerTarget { x, y }) if x > 0.0 && y > 0.0));
         assert!(latest.mouse_locked);
+    }
+
+    #[test]
+    fn pointing_fingertip_uses_top_contour_not_hand_centroid() {
+        let mut tracker = LeapCalibratedTracker::new();
+        tracker.handle_command(LeapCalibrationCommand::Start);
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            1,
+            32,
+            24,
+            &frame(32, 24, &[], &[]),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            2,
+            32,
+            24,
+            &frame(32, 24, &palm_shape(0), &palm_shape(1)),
+            LeapFpsSnapshot::default(),
+        );
+        tracker.handle_command(LeapCalibrationCommand::CaptureStep);
+        tracker.process_frame(
+            3,
+            32,
+            24,
+            &frame(
+                32,
+                24,
+                &offset_finger_pointing_shape(0),
+                &offset_finger_pointing_shape(1),
+            ),
+            LeapFpsSnapshot::default(),
+        );
+
+        let pointing = frame(
+            32,
+            24,
+            &offset_finger_pointing_shape(0),
+            &offset_finger_pointing_shape(1),
+        );
+        tracker.process_frame(4, 32, 24, &pointing, LeapFpsSnapshot::default());
+        tracker.process_frame(5, 32, 24, &pointing, LeapFpsSnapshot::default());
+        let latest = tracker.process_frame(6, 32, 24, &pointing, LeapFpsSnapshot::default());
+
+        assert_eq!(latest.state, LeapTrackingState::Pointing);
+        let fingertip = latest
+            .fingertip
+            .expect("stable pointing publishes fingertip");
+        let expected_top_contour_x = 6.0 / 31.0;
+        let hand_centroid_x = 12.0 / 31.0;
+        assert!(
+            (fingertip.x - expected_top_contour_x).abs() < 0.03,
+            "fingertip x {} should track top contour near {}, not centroid {}",
+            fingertip.x,
+            expected_top_contour_x,
+            hand_centroid_x
+        );
+        assert!(fingertip.y < 0.20, "fingertip y was {}", fingertip.y);
     }
 
     #[test]

@@ -72,6 +72,21 @@ Core objects:
 
 Models should be Rust-owned because Rust already owns IPC, config semantics, and validation. QML should not become the source of truth for daemon configuration.
 
+## FFI Hygiene Guardrails
+
+Qt/QML remains the right GUI direction for Handrail because it gives the project the best combination of mature small-screen Linux support, visual polish, conservative GLES-compatible rendering, and a clear split between presentation and Rust-owned daemon/client behavior. The risk to manage is not Qt itself; it is allowing the CXX-Qt bridge to become a large, untested FFI dumping ground.
+
+The CXX-Qt bridge must stay a thin adapter:
+
+- Rust modules own behavior, validation, IPC commands, calibration state, CV/tracking state, config semantics, and autosave ordering.
+- QML owns layout, presentation, interaction affordances, and animation.
+- CXX-Qt QObjects only translate Rust state and commands into QML-facing properties and invokables.
+- C++ glue remains limited to Qt registration/build integration and must not accumulate Handrail policy.
+
+Every QML-facing bridge addition must be covered by the bridge audit tests in `src/gui/qobjects.rs`. Those tests compare exposed `qproperty`/`qinvokable` names with QML `appModel`/`handrailModel` references, fail on dead public bridge entries, and fail on QML references that no longer exist in the Rust bridge. If a bridge member is intentionally reserved for a near-term QML slice, it must be added to the explicit intentional-unreferenced allowlist in the test module with a follow-up task; the default allowlist is empty.
+
+The preferred future shape is still several smaller QObjects (`AppModel`, `MyoModel`, `LeapModel`, `CalibrationModel`, `ScenarioModel`) rather than one giant `HandrailAppModel`. Until that split happens, the audit tests are the guardrail that prevents dead FFI surface from silently accumulating.
+
 ## Visual Design
 
 The visual direction is **Futurist Lab UI**: a live experimental instrument cockpit rather than a generic settings panel.
