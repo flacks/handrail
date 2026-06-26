@@ -286,7 +286,7 @@ Frame {
             id: preloader
             source: parent.pendingSource
             cache: false
-            async: true
+            asynchronous: true
             visible: false
 
             onStatusChanged: {
