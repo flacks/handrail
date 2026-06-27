@@ -82,6 +82,20 @@ struct EyeForeground {
 }
 
 #[derive(Debug, Clone)]
+struct ComponentStats {
+    pixels: u32,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    sum_x: f32,
+    sum_y: f32,
+    top_contour_x_sum: f32,
+    top_contour_pixels: u32,
+    top_contour_y: u32,
+}
+
+#[derive(Debug, Clone)]
 struct StereoForeground {
     left: EyeForeground,
     right: EyeForeground,
@@ -525,55 +539,79 @@ fn foreground_candidate(
     background: &[u8],
 ) -> Option<EyeForeground> {
     let sample_count = width.saturating_mul(height) as usize;
-    let mut pixels = 0u32;
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    let mut sum_x = 0f32;
-    let mut sum_y = 0f32;
-    let mut top_contour_y = u32::MAX;
-    let mut top_contour_sum_x = 0f32;
-    let mut top_contour_pixels = 0u32;
+    let checked_samples = sample_count.min(luma.len()).min(background.len());
+    let mut foreground = vec![false; sample_count];
+    for idx in 0..checked_samples {
+        foreground[idx] = luma[idx].saturating_sub(background[idx]) >= FOREGROUND_DELTA;
+    }
 
-    for idx in 0..sample_count.min(luma.len()).min(background.len()) {
-        if luma[idx].saturating_sub(background[idx]) < FOREGROUND_DELTA {
+    let minimum_component_pixels = required_foreground_pixels(width, height);
+    let mut visited = vec![false; sample_count];
+    let mut foreground_stats = ComponentStats::new();
+    for idx in 0..checked_samples {
+        if visited[idx] || !foreground[idx] {
             continue;
         }
-        let x = (idx as u32) % width;
-        let y = (idx as u32) / width;
-        pixels = pixels.saturating_add(1);
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-        sum_x += x as f32;
-        sum_y += y as f32;
-        if y < top_contour_y {
-            top_contour_y = y;
-            top_contour_sum_x = x as f32;
-            top_contour_pixels = 1;
-        } else if y == top_contour_y {
-            top_contour_sum_x += x as f32;
-            top_contour_pixels = top_contour_pixels.saturating_add(1);
+
+        let component = flood_component(idx, width, height, &foreground, &mut visited);
+        if component.pixels >= minimum_component_pixels {
+            foreground_stats.merge(&component);
         }
     }
 
-    if pixels < required_foreground_pixels(width, height) {
+    if foreground_stats.pixels < minimum_component_pixels {
         return None;
     }
 
     Some(EyeForeground {
-        pixels,
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-        centroid_x: sum_x / pixels as f32,
-        centroid_y: sum_y / pixels as f32,
-        top_contour_x: top_contour_sum_x / top_contour_pixels.max(1) as f32,
-        top_contour_y,
+        pixels: foreground_stats.pixels,
+        min_x: foreground_stats.min_x,
+        min_y: foreground_stats.min_y,
+        max_x: foreground_stats.max_x,
+        max_y: foreground_stats.max_y,
+        centroid_x: foreground_stats.sum_x / foreground_stats.pixels as f32,
+        centroid_y: foreground_stats.sum_y / foreground_stats.pixels as f32,
+        top_contour_x: foreground_stats.top_contour_x_sum
+            / foreground_stats.top_contour_pixels.max(1) as f32,
+        top_contour_y: foreground_stats.top_contour_y,
     })
+}
+
+fn flood_component(
+    start_idx: usize,
+    width: u32,
+    height: u32,
+    foreground: &[bool],
+    visited: &mut [bool],
+) -> ComponentStats {
+    let mut stack = vec![start_idx];
+    let mut stats = ComponentStats::new();
+
+    while let Some(idx) = stack.pop() {
+        if idx >= foreground.len() || visited[idx] || !foreground[idx] {
+            continue;
+        }
+        visited[idx] = true;
+
+        let x = (idx as u32) % width;
+        let y = (idx as u32) / width;
+        stats.add(x, y);
+
+        if x > 0 {
+            stack.push(idx - 1);
+        }
+        if x + 1 < width {
+            stack.push(idx + 1);
+        }
+        if y > 0 {
+            stack.push(idx - width as usize);
+        }
+        if y + 1 < height {
+            stack.push(idx + width as usize);
+        }
+    }
+
+    stats
 }
 
 fn stereo_foreground(
@@ -606,6 +644,64 @@ fn calibration_progress(step: LeapCalibrationStep) -> f32 {
         LeapCalibrationStep::PointFinger => 0.70,
         LeapCalibrationStep::VerifyNoFalsePositives => 0.90,
         LeapCalibrationStep::Complete => 1.0,
+    }
+}
+
+impl ComponentStats {
+    fn new() -> Self {
+        Self {
+            pixels: 0,
+            min_x: u32::MAX,
+            min_y: u32::MAX,
+            max_x: 0,
+            max_y: 0,
+            sum_x: 0.0,
+            sum_y: 0.0,
+            top_contour_x_sum: 0.0,
+            top_contour_pixels: 0,
+            top_contour_y: u32::MAX,
+        }
+    }
+
+    fn add(&mut self, x: u32, y: u32) {
+        self.pixels = self.pixels.saturating_add(1);
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+        self.sum_x += x as f32;
+        self.sum_y += y as f32;
+        if y < self.top_contour_y {
+            self.top_contour_y = y;
+            self.top_contour_x_sum = x as f32;
+            self.top_contour_pixels = 1;
+        } else if y == self.top_contour_y {
+            self.top_contour_x_sum += x as f32;
+            self.top_contour_pixels = self.top_contour_pixels.saturating_add(1);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        if other.pixels == 0 {
+            return;
+        }
+        self.pixels = self.pixels.saturating_add(other.pixels);
+        self.min_x = self.min_x.min(other.min_x);
+        self.min_y = self.min_y.min(other.min_y);
+        self.max_x = self.max_x.max(other.max_x);
+        self.max_y = self.max_y.max(other.max_y);
+        self.sum_x += other.sum_x;
+        self.sum_y += other.sum_y;
+        if other.top_contour_y < self.top_contour_y {
+            self.top_contour_y = other.top_contour_y;
+            self.top_contour_x_sum = other.top_contour_x_sum;
+            self.top_contour_pixels = other.top_contour_pixels;
+        } else if other.top_contour_y == self.top_contour_y {
+            self.top_contour_x_sum += other.top_contour_x_sum;
+            self.top_contour_pixels = self
+                .top_contour_pixels
+                .saturating_add(other.top_contour_pixels);
+        }
     }
 }
 
@@ -1277,5 +1373,35 @@ mod tests {
 
         assert_ne!(noisy.state, LeapTrackingState::Palm);
         assert!(noisy.temporal_score < 1.0);
+    }
+
+    #[test]
+    fn foreground_candidate_uses_primary_connected_component_not_isolated_speckles() {
+        let width = 32;
+        let height = 24;
+        let background = vec![12u8; width as usize * height as usize];
+        let mut luma = background.clone();
+
+        for (x, y) in pointing_shape(0) {
+            luma[(y * width + x) as usize] = 220;
+        }
+
+        // Real Leap frames often include small hot speckles away from the hand. They must not
+        // expand the hand bounding box or steal the top-contour fingertip candidate.
+        for (x, y) in [(0, 0), (31, 0), (0, 23), (31, 23)] {
+            luma[(y * width + x) as usize] = 220;
+        }
+
+        let foreground = foreground_candidate(width, height, &luma, &background)
+            .expect("connected pointing component should be detected");
+
+        assert_eq!(foreground.min_x, 7);
+        assert_eq!(foreground.max_x, 13);
+        assert_eq!(foreground.top_contour_y, 3);
+        assert!(
+            (foreground.top_contour_x - 10.5).abs() < 0.01,
+            "top contour x {} should come from the finger, not corner speckles",
+            foreground.top_contour_x
+        );
     }
 }
