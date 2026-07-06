@@ -56,6 +56,7 @@ use anyhow::{Context, Result};
 use ble::BleCommand;
 use clap::Parser;
 use config::OperatingMode;
+use fusion::{FusionAction, FusionConfig, FusionState};
 use gestures::{Action, ButtonState, GestureProcessor};
 use imu::{ArmOrientation, ImuProcessor};
 use ipc::{
@@ -226,6 +227,7 @@ fn spawn_leap_task(
     leap_height: u32,
     telemetry_tx: broadcast::Sender<Telemetry>,
     state: Arc<Mutex<SharedState>>,
+    leap_intent_tx: mpsc::Sender<fusion::LeapIntentSample>,
 ) -> LeapTaskHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = cancel.clone();
@@ -239,6 +241,7 @@ fn spawn_leap_task(
             state,
             task_cancel,
             command_rx,
+            leap_intent_tx,
         );
     });
     LeapTaskHandle {
@@ -256,6 +259,7 @@ fn run_leap_capture_loop(
     state: Arc<Mutex<SharedState>>,
     cancel: Arc<AtomicBool>,
     command_rx: std_mpsc::Receiver<LeapCalibrationCommand>,
+    leap_intent_tx: mpsc::Sender<fusion::LeapIntentSample>,
 ) {
     if cancel.load(Ordering::Relaxed) {
         return;
@@ -384,6 +388,7 @@ fn run_leap_capture_loop(
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::leap_tracking_event(
                     &tracking,
                 )));
+                let _ = leap_intent_tx.try_send(fusion::leap_intent_from_tracking(&tracking));
                 std::thread::yield_now();
             }
             Err(e) => {
@@ -581,6 +586,8 @@ async fn main() -> Result<()> {
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(64);
     let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
+    let (leap_intent_tx, mut leap_intent_rx) = mpsc::channel::<fusion::LeapIntentSample>(64);
+    let fusion_state = Arc::new(Mutex::new(FusionState::new(FusionConfig::default())));
     let leap_device_path = cfg.sources.leap.device_path.clone();
     let leap_width = cfg.sources.leap.width;
     let leap_height = cfg.sources.leap.height;
@@ -602,6 +609,7 @@ async fn main() -> Result<()> {
             leap_height,
             telemetry_tx.clone(),
             state.clone(),
+            leap_intent_tx.clone(),
         ))
     } else {
         info!("Leap source disabled; capture task not started");
@@ -634,6 +642,7 @@ async fn main() -> Result<()> {
                             &mouse,
                             &imu_proc,
                             &gesture_proc,
+                            &fusion_state,
                             &state,
                             &telemetry_tx,
                             ble_cmd_tx.as_ref(),
@@ -645,6 +654,12 @@ async fn main() -> Result<()> {
                         error!("BLE event channel closed unexpectedly");
                         break;
                     }
+                }
+            }
+
+            intent = leap_intent_rx.recv() => {
+                if let Some(intent) = intent {
+                    fusion_state.lock().await.observe_leap(intent);
                 }
             }
 
@@ -666,6 +681,7 @@ async fn main() -> Result<()> {
                         leap_width,
                         leap_height,
                         &telemetry_tx,
+                        &leap_intent_tx,
                     ).await;
                 }
             }
@@ -680,6 +696,7 @@ async fn handle_ble_event(
     mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
     gesture_proc: &Arc<Mutex<GestureProcessor>>,
+    fusion_state: &Arc<Mutex<FusionState>>,
     state: &Arc<Mutex<SharedState>>,
     telemetry_tx: &broadcast::Sender<Telemetry>,
     ble_cmd_tx: Option<&mpsc::Sender<BleCommand>>,
@@ -790,17 +807,44 @@ async fn handle_ble_event(
             // telemetry — calibration's motion stage reads these to verify
             // axis mapping in Disabled mode. Only the actual uinput cursor
             // write is gated on pointer_active, so the cursor doesn't move
-            // unless we're in Mouse mode AND engagement-required is met.
+            // unless we're in Mouse mode AND engagement-required is met. When
+            // Leap has a high-confidence hand intent, fusion may suppress the
+            // outgoing Myo delta so Sway sees one coherent virtual HID stream.
             let (dx, dy, bias_gyro, at_rest, arm_sign_x, arm_sign_y, imu_diag) = {
                 let mut ip = imu_proc.lock().await;
-                let (dx, dy) = ip.process(imu.orientation, imu.gyroscope, imu.accelerometer);
+                let (raw_dx, raw_dy) =
+                    ip.process(imu.orientation, imu.gyroscope, imu.accelerometer);
                 let bias = ip.bias();
                 let at_rest = ip.is_at_rest();
                 let (arm_sign_x, arm_sign_y) = ip.arm_axis_signs();
                 let imu_diag = ip.diagnostics();
                 drop(ip);
-                if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
-                    error!("Failed to move cursor: {e:#}");
+
+                let fusion_decision =
+                    fusion_state
+                        .lock()
+                        .await
+                        .handle_myo_motion(fusion::MyoMotionSample {
+                            dx: raw_dx,
+                            dy: raw_dy,
+                            mouse_active,
+                            engaged,
+                        });
+                let (dx, dy) = (fusion_decision.dx, fusion_decision.dy);
+                match fusion_decision.action {
+                    FusionAction::LeftClick if pointer_active => {
+                        let mut out = mouse.lock().await;
+                        if let Err(e) = out.left_button(true).and_then(|_| out.left_button(false)) {
+                            error!("Failed to emit Leap click action: {e:#}");
+                        }
+                    }
+                    FusionAction::LeftClick => {}
+                    FusionAction::SuppressMyoMotion => {}
+                    FusionAction::None => {
+                        if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
+                            error!("Failed to move cursor: {e:#}");
+                        }
+                    }
                 }
                 (dx, dy, bias, at_rest, arm_sign_x, arm_sign_y, imu_diag)
             };
@@ -966,6 +1010,7 @@ async fn handle_control(
     leap_width: u32,
     leap_height: u32,
     telemetry_tx: &broadcast::Sender<Telemetry>,
+    leap_intent_tx: &mpsc::Sender<fusion::LeapIntentSample>,
 ) {
     match ctl {
         ControlMsg::SetMode(target) => {
@@ -1058,6 +1103,7 @@ async fn handle_control(
                                 leap_height,
                                 telemetry_tx.clone(),
                                 state.clone(),
+                                leap_intent_tx.clone(),
                             ));
                         }
                     }
@@ -1327,6 +1373,7 @@ mod tests {
         let mut myo_task = None;
         let mut leap_task = None;
         let telemetry_rx = telemetry_tx.subscribe();
+        let (leap_intent_tx, _leap_intent_rx) = mpsc::channel(1);
 
         handle_control(
             ctl,
@@ -1344,6 +1391,7 @@ mod tests {
             640,
             240,
             &telemetry_tx,
+            &leap_intent_tx,
         )
         .await;
 
@@ -1363,6 +1411,7 @@ mod tests {
             command_tx,
             join: tokio::spawn(async {}),
         });
+        let (leap_intent_tx, _leap_intent_rx) = mpsc::channel(1);
 
         handle_control(
             ControlMsg::LeapCalibration(LeapCalibrationCommand::Start),
@@ -1380,6 +1429,7 @@ mod tests {
             640,
             240,
             &telemetry_tx,
+            &leap_intent_tx,
         )
         .await;
 
@@ -1588,6 +1638,7 @@ mod tests {
             control_test_context(live_cfg, processor_imu);
         let mut myo_task = None;
         let mut leap_task = None;
+        let (leap_intent_tx, _leap_intent_rx) = mpsc::channel(1);
 
         handle_control(
             ControlMsg::SetImuConfig(incoming),
@@ -1605,6 +1656,7 @@ mod tests {
             640,
             240,
             &telemetry_tx,
+            &leap_intent_tx,
         )
         .await;
 

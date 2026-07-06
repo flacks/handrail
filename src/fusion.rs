@@ -1,3 +1,5 @@
+use crate::spatial::{LeapTrackingState, LeapTrackingTelemetry};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapIntentKind {
     None,
@@ -28,6 +30,7 @@ pub struct MyoMotionSample {
 pub struct FusionConfig {
     pub intent_threshold: f32,
     pub click_suppression_frames: u8,
+    pub leap_hover_suppression_frames: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,7 @@ impl Default for FusionConfig {
         Self {
             intent_threshold: 0.75,
             click_suppression_frames: 3,
+            leap_hover_suppression_frames: 1,
         }
     }
 }
@@ -83,7 +87,17 @@ impl FusionState {
         {
             self.pending_click_confidence = Some(intent.confidence);
             self.suppression_remaining = self.config.click_suppression_frames;
+        } else if matches!(
+            intent.kind,
+            LeapIntentKind::Hover | LeapIntentKind::GrabCandidate | LeapIntentKind::ScrollCandidate
+        ) && intent.confidence >= self.config.intent_threshold
+        {
+            self.suppression_remaining = self.config.leap_hover_suppression_frames;
         }
+    }
+
+    pub fn observe_leap_tracking(&mut self, tracking: &LeapTrackingTelemetry) {
+        self.observe_leap(leap_intent_from_tracking(tracking));
     }
 
     pub fn handle_myo_motion(&mut self, motion: MyoMotionSample) -> FusionDecision {
@@ -95,12 +109,22 @@ impl FusionState {
                 } else {
                     (FusionAction::SuppressMyoMotion, self.last_intent.confidence)
                 };
+            let label = if matches!(action, FusionAction::LeftClick) {
+                "leap_click_suppressed_myo"
+            } else {
+                match self.last_intent.kind {
+                    LeapIntentKind::Hover => "leap_hover_suppressed_myo",
+                    LeapIntentKind::GrabCandidate => "leap_grab_suppressed_myo",
+                    LeapIntentKind::ScrollCandidate => "leap_scroll_suppressed_myo",
+                    _ => "leap_intent_suppressed_myo",
+                }
+            };
             return FusionDecision {
                 action,
                 dx: 0,
                 dy: 0,
                 confidence,
-                label: "leap_click_suppressed_myo",
+                label,
             };
         }
 
@@ -115,6 +139,25 @@ impl FusionState {
             },
             label: "myo_passthrough",
         }
+    }
+}
+
+pub fn leap_intent_from_tracking(tracking: &LeapTrackingTelemetry) -> LeapIntentSample {
+    let kind = match tracking.state {
+        LeapTrackingState::Pointing if tracking.fingertip.is_some() && tracking.mouse_locked => {
+            LeapIntentKind::Hover
+        }
+        LeapTrackingState::Palm if tracking.mouse_locked => LeapIntentKind::GrabCandidate,
+        LeapTrackingState::Uncertain => LeapIntentKind::Presence,
+        LeapTrackingState::TrackingLost => LeapIntentKind::HandLeavingFrame,
+        LeapTrackingState::NoHand | LeapTrackingState::Pointing | LeapTrackingState::Palm => {
+            LeapIntentKind::None
+        }
+    };
+
+    LeapIntentSample {
+        kind,
+        confidence: tracking.confidence,
     }
 }
 
@@ -234,6 +277,7 @@ mod tests {
         let mut fusion = FusionState::new(FusionConfig {
             intent_threshold: 0.75,
             click_suppression_frames: 3,
+            leap_hover_suppression_frames: 1,
         });
         fusion.observe_leap(LeapIntentSample {
             kind: LeapIntentKind::PinchConfirmed,
@@ -257,5 +301,57 @@ mod tests {
         assert_eq!(fourth.action, FusionAction::None);
         assert_eq!(fourth.dx, 4);
         assert_eq!(fourth.dy, -2);
+    }
+
+    fn tracking(
+        state: LeapTrackingState,
+        confidence: f32,
+        fingertip: bool,
+    ) -> LeapTrackingTelemetry {
+        LeapTrackingTelemetry {
+            frame: 1,
+            state,
+            reason: String::new(),
+            shape_score: confidence,
+            stereo_score: confidence,
+            temporal_score: confidence,
+            confidence,
+            fingertip: fingertip.then_some(crate::spatial::LeapFingerTarget { x: 0.5, y: 0.5 }),
+            calibration_step: crate::spatial::LeapCalibrationStep::Complete,
+            calibration_progress: 1.0,
+            mouse_locked: true,
+            capture_fps: 60.0,
+            tracking_fps: 60.0,
+            preview_fps: 30.0,
+        }
+    }
+
+    #[test]
+    fn leap_pointing_hover_temporarily_suppresses_myo_motion() {
+        let mut fusion = FusionState::new(FusionConfig::default());
+        fusion.observe_leap_tracking(&tracking(LeapTrackingState::Pointing, 0.9, true));
+
+        let first = fusion.handle_myo_motion(motion(5, -2));
+        let second = fusion.handle_myo_motion(motion(4, -1));
+
+        assert_eq!(first.action, FusionAction::SuppressMyoMotion);
+        assert_eq!(first.dx, 0);
+        assert_eq!(first.dy, 0);
+        assert_eq!(first.label, "leap_hover_suppressed_myo");
+        assert_eq!(second.action, FusionAction::None);
+        assert_eq!(second.dx, 4);
+        assert_eq!(second.dy, -1);
+    }
+
+    #[test]
+    fn incomplete_pointing_tracking_does_not_claim_myo_motion() {
+        let mut fusion = FusionState::new(FusionConfig::default());
+        fusion.observe_leap_tracking(&tracking(LeapTrackingState::Pointing, 0.95, false));
+
+        let decision = fusion.handle_myo_motion(motion(5, -2));
+
+        assert_eq!(decision.action, FusionAction::None);
+        assert_eq!(decision.dx, 5);
+        assert_eq!(decision.dy, -2);
     }
 }
