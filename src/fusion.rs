@@ -31,12 +31,17 @@ pub struct FusionConfig {
     pub intent_threshold: f32,
     pub click_suppression_frames: u8,
     pub leap_hover_suppression_frames: u8,
+    pub leap_pointer_activation_frames: u8,
+    pub leap_pointer_release_frames: u8,
+    pub leap_pointer_pixels_per_unit: f32,
+    pub leap_pointer_max_delta: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FusionAction {
     None,
     SuppressMyoMotion,
+    LeapPointerMove,
     LeftClick,
 }
 
@@ -55,6 +60,10 @@ pub struct FusionState {
     suppression_remaining: u8,
     pending_click_confidence: Option<f32>,
     last_intent: LeapIntentSample,
+    leap_pointer_active: bool,
+    leap_pointer_stable_frames: u8,
+    leap_pointer_missing_frames: u8,
+    last_leap_fingertip: Option<crate::spatial::LeapFingerTarget>,
 }
 
 impl Default for FusionConfig {
@@ -63,6 +72,10 @@ impl Default for FusionConfig {
             intent_threshold: 0.75,
             click_suppression_frames: 3,
             leap_hover_suppression_frames: 1,
+            leap_pointer_activation_frames: 2,
+            leap_pointer_release_frames: 4,
+            leap_pointer_pixels_per_unit: 2400.0,
+            leap_pointer_max_delta: 180,
         }
     }
 }
@@ -77,6 +90,10 @@ impl FusionState {
                 kind: LeapIntentKind::None,
                 confidence: 0.0,
             },
+            leap_pointer_active: false,
+            leap_pointer_stable_frames: 0,
+            leap_pointer_missing_frames: 0,
+            last_leap_fingertip: None,
         }
     }
 
@@ -98,6 +115,71 @@ impl FusionState {
 
     pub fn observe_leap_tracking(&mut self, tracking: &LeapTrackingTelemetry) {
         self.observe_leap(leap_intent_from_tracking(tracking));
+    }
+
+    pub fn handle_leap_tracking(
+        &mut self,
+        tracking: &LeapTrackingTelemetry,
+    ) -> Option<FusionDecision> {
+        self.observe_leap_tracking(tracking);
+        let Some(fingertip) = tracking.fingertip else {
+            self.observe_missing_leap_pointer();
+            return None;
+        };
+
+        if !matches!(tracking.state, LeapTrackingState::Pointing)
+            || !tracking.mouse_locked
+            || tracking.confidence < self.config.intent_threshold
+        {
+            self.observe_missing_leap_pointer();
+            return None;
+        }
+
+        self.leap_pointer_missing_frames = 0;
+        self.leap_pointer_stable_frames = self.leap_pointer_stable_frames.saturating_add(1);
+        if self.leap_pointer_stable_frames < self.config.leap_pointer_activation_frames {
+            self.last_leap_fingertip = Some(fingertip);
+            return None;
+        }
+
+        if !self.leap_pointer_active {
+            self.leap_pointer_active = true;
+            self.last_leap_fingertip = Some(fingertip);
+            return None;
+        }
+
+        let previous = self.last_leap_fingertip.replace(fingertip)?;
+        let dx = leap_pointer_delta(
+            fingertip.x - previous.x,
+            self.config.leap_pointer_pixels_per_unit,
+            self.config.leap_pointer_max_delta,
+        );
+        let dy = leap_pointer_delta(
+            fingertip.y - previous.y,
+            self.config.leap_pointer_pixels_per_unit,
+            self.config.leap_pointer_max_delta,
+        );
+
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+
+        Some(FusionDecision {
+            action: FusionAction::LeapPointerMove,
+            dx,
+            dy,
+            confidence: tracking.confidence,
+            label: "leap_pointer_move",
+        })
+    }
+
+    fn observe_missing_leap_pointer(&mut self) {
+        self.leap_pointer_missing_frames = self.leap_pointer_missing_frames.saturating_add(1);
+        if self.leap_pointer_missing_frames >= self.config.leap_pointer_release_frames {
+            self.leap_pointer_active = false;
+            self.leap_pointer_stable_frames = 0;
+            self.last_leap_fingertip = None;
+        }
     }
 
     pub fn handle_myo_motion(&mut self, motion: MyoMotionSample) -> FusionDecision {
@@ -140,6 +222,12 @@ impl FusionState {
             label: "myo_passthrough",
         }
     }
+}
+
+fn leap_pointer_delta(delta: f32, pixels_per_unit: f32, max_delta: i32) -> i32 {
+    (delta * pixels_per_unit)
+        .round()
+        .clamp(-(max_delta as f32), max_delta as f32) as i32
 }
 
 pub fn leap_intent_from_tracking(tracking: &LeapTrackingTelemetry) -> LeapIntentSample {
@@ -278,6 +366,10 @@ mod tests {
             intent_threshold: 0.75,
             click_suppression_frames: 3,
             leap_hover_suppression_frames: 1,
+            leap_pointer_activation_frames: 2,
+            leap_pointer_release_frames: 4,
+            leap_pointer_pixels_per_unit: 2400.0,
+            leap_pointer_max_delta: 180,
         });
         fusion.observe_leap(LeapIntentSample {
             kind: LeapIntentKind::PinchConfirmed,
@@ -353,5 +445,110 @@ mod tests {
         assert_eq!(decision.action, FusionAction::None);
         assert_eq!(decision.dx, 5);
         assert_eq!(decision.dy, -2);
+    }
+
+    #[test]
+    fn stable_index_pointing_produces_relative_leap_pointer_motion() {
+        let mut fusion = FusionState::new(FusionConfig {
+            intent_threshold: 0.75,
+            click_suppression_frames: 3,
+            leap_hover_suppression_frames: 1,
+            leap_pointer_activation_frames: 2,
+            leap_pointer_release_frames: 2,
+            leap_pointer_pixels_per_unit: 2000.0,
+            leap_pointer_max_delta: 160,
+        });
+
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.50, 0.50, 0.90))
+                .is_none()
+        );
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.52, 0.50, 0.90))
+                .is_none()
+        );
+
+        let decision = fusion
+            .handle_leap_tracking(&tracking_at(0.55, 0.48, 0.90))
+            .expect("active pointing should produce pointer motion after acquisition");
+
+        assert_eq!(decision.action, FusionAction::LeapPointerMove);
+        assert_eq!(decision.dx, 60);
+        assert_eq!(decision.dy, -40);
+        assert_eq!(decision.label, "leap_pointer_move");
+    }
+
+    #[test]
+    fn leap_pointer_clamps_large_relative_motion_for_comfortable_wide_desktops() {
+        let mut fusion = FusionState::new(FusionConfig {
+            intent_threshold: 0.75,
+            click_suppression_frames: 3,
+            leap_hover_suppression_frames: 1,
+            leap_pointer_activation_frames: 1,
+            leap_pointer_release_frames: 2,
+            leap_pointer_pixels_per_unit: 4000.0,
+            leap_pointer_max_delta: 120,
+        });
+
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.20, 0.20, 0.90))
+                .is_none()
+        );
+        let decision = fusion
+            .handle_leap_tracking(&tracking_at(0.95, 0.95, 0.90))
+            .expect("large fingertip delta should be clamped, not discarded");
+
+        assert_eq!(decision.action, FusionAction::LeapPointerMove);
+        assert_eq!(decision.dx, 120);
+        assert_eq!(decision.dy, 120);
+    }
+
+    #[test]
+    fn leap_pointer_releases_after_missing_fingertip_without_jump() {
+        let mut fusion = FusionState::new(FusionConfig {
+            intent_threshold: 0.75,
+            click_suppression_frames: 3,
+            leap_hover_suppression_frames: 1,
+            leap_pointer_activation_frames: 1,
+            leap_pointer_release_frames: 2,
+            leap_pointer_pixels_per_unit: 2000.0,
+            leap_pointer_max_delta: 160,
+        });
+
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.50, 0.50, 0.90))
+                .is_none()
+        );
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking(LeapTrackingState::Pointing, 0.90, false))
+                .is_none()
+        );
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking(LeapTrackingState::Pointing, 0.90, false))
+                .is_none()
+        );
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.90, 0.90, 0.90))
+                .is_none()
+        );
+
+        let decision = fusion
+            .handle_leap_tracking(&tracking_at(0.92, 0.89, 0.90))
+            .expect("newly reacquired pointer should only move after a fresh stable baseline");
+        assert_eq!(decision.dx, 40);
+        assert_eq!(decision.dy, -20);
+    }
+
+    fn tracking_at(x: f32, y: f32, confidence: f32) -> LeapTrackingTelemetry {
+        let mut tracking = tracking(LeapTrackingState::Pointing, confidence, true);
+        tracking.fingertip = Some(crate::spatial::LeapFingerTarget { x, y });
+        tracking
     }
 }

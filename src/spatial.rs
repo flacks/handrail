@@ -462,6 +462,23 @@ pub fn leap_tracking_event(tracking: &LeapTrackingTelemetry) -> InteractionEvent
     }
 }
 
+pub fn fusion_pointer_event(
+    dx: i32,
+    dy: i32,
+    confidence: f32,
+    label: impl Into<String>,
+) -> InteractionEvent {
+    InteractionEvent {
+        kind: InteractionKind::Motion,
+        source: DeviceKind::Leap,
+        coordinate_space: CoordinateSpace::Desktop,
+        confidence,
+        label: label.into(),
+        dx,
+        dy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +593,19 @@ mod tests {
         assert_eq!(event.label, "Fist");
         assert_eq!(event.dx, 0);
         assert_eq!(event.dy, 0);
+    }
+
+    #[test]
+    fn fusion_pointer_event_reports_leap_desktop_motion() {
+        let event = fusion_pointer_event(12, -8, 0.91, "leap_pointer_move");
+
+        assert_eq!(event.kind, InteractionKind::Motion);
+        assert_eq!(event.source, DeviceKind::Leap);
+        assert_eq!(event.coordinate_space, CoordinateSpace::Desktop);
+        assert_eq!(event.dx, 12);
+        assert_eq!(event.dy, -8);
+        assert_eq!(event.label, "leap_pointer_move");
+        assert!((event.confidence - 0.91).abs() < f32::EPSILON);
     }
 
     #[test]

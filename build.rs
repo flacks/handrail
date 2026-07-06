@@ -68,6 +68,7 @@ fn with_qt_qml_pkg_config_flags(builder: CxxQtBuilder) -> CxxQtBuilder {
     unsafe {
         builder.cc_builder(|cc| {
             cc.file("src/gui/qml_registration.cpp");
+            cc.opt_level(1);
 
             for flag in cflags.split_whitespace() {
                 if let Some(include_dir) = flag.strip_prefix("-I") {

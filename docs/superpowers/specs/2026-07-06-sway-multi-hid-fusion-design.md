@@ -74,25 +74,45 @@ This design's first code slice wires Leap tracking intent into the daemon's Myo 
 
 ## Next Implementation Tasks
 
-### Task 1: Add fused interaction telemetry
+### Task 1: Add Leap index-finger relative pointer mode
 
-Objective: The GUI/TUI should show whether a Myo delta passed through or was suppressed by Leap.
+Objective: Let stable Leap index pointing drive the fused uinput cursor directly, with Myo motion suppressed while Leap owns the pointer.
 
 Files:
 
-- Modify: `src/spatial.rs`
-- Modify: `src/ipc.rs`
+- Modify: `src/fusion.rs`
 - Modify: `src/main.rs`
-- Tests: existing IPC roundtrip and motion telemetry tests
+- Modify: `src/spatial.rs`
+- Tests: `cargo test fusion -- --nocapture`
 
 Steps:
 
-1. Add a stable `InteractionKind::Fusion` or a fusion-specific label convention.
-2. Emit `Telemetry::Interaction` with `source = Leap` or a new source only if schema allows it; otherwise use labels such as `fusion_myo_passthrough`, `fusion_leap_hover_suppressed_myo`.
-3. Add a test that a hover intent plus Myo motion emits a suppressed/fused event.
-4. Run `nix develop -c cargo test fusion -- --nocapture` and focused IPC tests.
+1. Add red tests for stable fingertip acquisition, large-delta clamping, and missing-fingertip release.
+2. Add a pure fusion pointer path that converts normalized fingertip deltas into desktop-relative cursor deltas.
+3. Clamp large deltas so a comfortable small hand range can cover multiple monitors without unsafe jumps.
+4. Route full Leap tracking telemetry into the daemon fusion state, not just `LeapIntentSample`, so Leap can move the pointer even when Myo has no IMU event.
+5. Emit fused Leap pointer telemetry labels such as `leap_pointer_move`.
+6. Run `nix develop -c cargo test fusion -- --nocapture` and `nix develop -c cargo check --features 'gui tui'`.
 
-### Task 2: Add Sway validation command notes
+### Task 2: Add tray / Waybar control surface
+
+Objective: Provide a persistent status icon with fast right-click actions for the daemon during Sway testing.
+
+Files:
+
+- Modify/Create: GUI/tray binary or Qt application entry point under `src/bin` / `src/gui`
+- Modify: NixOS/Home Manager packaging if a new binary/service is added
+- Tests: focused IPC command tests plus GUI compile check
+
+Steps:
+
+1. Prefer StatusNotifier/AppIndicator-compatible tray integration so Waybar's tray module can show it on Sway.
+2. Show daemon state from IPC: Myo enabled/disabled/streaming, Leap enabled/disabled/streaming, active mode, and calibration status.
+3. Right-click menu actions: enable/disable Myo, enable/disable Leap, set mode disabled/mouse, open calibration GUI, restart user daemon, open logs/status.
+4. Keep the tray thin: it should call existing IPC/control paths rather than own device logic.
+5. Add NixOS module/Home Manager wiring so ruin starts the tray with the user session when enabled.
+
+### Task 3: Add Sway validation command notes
 
 Objective: Make the out-of-box Sway path easy to verify on real hardware.
 
@@ -107,7 +127,7 @@ Steps:
 3. Document `libinput debug-events --show-keycodes` for compositor-level validation.
 4. Mention NixOS requirements: `hardware.uinput.enable = true`, user in `uinput`, Leap `/dev/video*` access.
 
-### Task 3: Introduce click/pinch source once Leap can detect pinch
+### Task 4: Introduce click/pinch source once Leap can detect pinch
 
 Objective: Make Leap pinch produce a click while suppressing Myo drift.
 
@@ -123,7 +143,7 @@ Steps:
 2. Ensure fusion emits `FusionAction::LeftClick` once and suppresses configured drift frames.
 3. Verify with `RecordingOutput` or a new test seam that button press/release is emitted without cursor movement.
 
-### Task 4: Tune suppression windows from real Sway sessions
+### Task 5: Tune suppression windows from real Sway sessions
 
 Objective: Calibrate defaults against typing, pointing, and hand-leaving-frame behavior.
 
