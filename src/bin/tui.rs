@@ -1,6 +1,6 @@
 /// handrail-tui: terminal calibration UI for the handrail daemon.
 ///
-/// Connects to the daemon's Unix capnp socket. Same role as the Qt/QML GUI —
+/// Connects to the daemon's Unix capnp socket. Same role as the GTK4 GUI —
 /// flip OperatingMode, watch IMU live, recenter, save config — but in a
 /// keyboard-driven panel that's pleasant over SSH.
 ///

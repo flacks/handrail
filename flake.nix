@@ -64,60 +64,52 @@
             dbus
           ];
 
-          qtNativeBuildInputs = with pkgs; [
-            qt6.wrapQtAppsHook
+          gtkNativeBuildInputs = with pkgs; [
+            wrapGAppsHook4
           ];
 
-          qtBuildInputs = [
-            pkgs.qt6.qtbase
-            pkgs.qt6.qtdeclarative
-          ]
-          ++ lib.optional (pkgs.qt6 ? qtquickcontrols2) pkgs.qt6.qtquickcontrols2;
-
-          qtCxxQtPrefix = pkgs.symlinkJoin {
-            name = "handrail-cxx-qt-prefix";
-            paths = qtBuildInputs;
-          };
-
-          qtCxxQtQmake = pkgs.writeShellScript "handrail-qmake" ''
-            if [ "$1" = "-query" ]; then
-              case "$2" in
-                QT_HOST_BINS|QT_INSTALL_BINS)
-                  echo ${qtCxxQtPrefix}/bin
-                  exit 0
-                  ;;
-                QT_HOST_LIBEXECS|QT_INSTALL_LIBEXECS)
-                  echo ${qtCxxQtPrefix}/libexec
-                  exit 0
-                  ;;
-                QT_HOST_PREFIX|QT_INSTALL_PREFIX)
-                  echo ${qtCxxQtPrefix}
-                  exit 0
-                  ;;
-                QT_INSTALL_LIBS)
-                  echo ${qtCxxQtPrefix}/lib
-                  exit 0
-                  ;;
-              esac
-            fi
-
-            exec ${pkgs.qt6.qtbase}/bin/qmake "$@"
-          '';
+          gtkBuildInputs = with pkgs; [
+            gtk4
+            libadwaita
+          ];
 
           libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
           bindgenExtraClangArgs = "-I${pkgs.linuxHeaders}/include -I${pkgs.glibc.dev}/include";
+          fontconfigFile = pkgs.writeText "handrail-fonts.conf" ''
+            <?xml version="1.0"?>
+            <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+            <fontconfig>
+              <dir>${pkgs.adwaita-fonts}</dir>
+              <dir>${pkgs.dejavu_fonts}</dir>
+              <dir prefix="xdg">fonts</dir>
+              <cachedir prefix="xdg">fontconfig</cachedir>
+              <match target="pattern">
+                <test name="family" compare="eq"><string>sans</string></test>
+                <edit name="family" mode="assign" binding="strong"><string>Adwaita Sans</string></edit>
+              </match>
+              <match target="pattern">
+                <test name="family" compare="eq"><string>serif</string></test>
+                <edit name="family" mode="assign" binding="strong"><string>DejaVu Serif</string></edit>
+              </match>
+              <match target="pattern">
+                <test name="family" compare="eq"><string>monospace</string></test>
+                <edit name="family" mode="assign" binding="strong"><string>Adwaita Mono</string></edit>
+              </match>
+              <match target="font">
+                <edit name="antialias" mode="assign"><bool>true</bool></edit>
+                <edit name="hinting" mode="assign"><bool>true</bool></edit>
+                <edit name="hintstyle" mode="assign"><const>hintslight</const></edit>
+                <edit name="rgba" mode="assign"><const>none</const></edit>
+                <edit name="lcdfilter" mode="assign"><const>lcddefault</const></edit>
+              </match>
+            </fontconfig>
+          '';
 
           # craneLib.cleanCargoSource keeps only Rust/Cargo files; build.rs
-          # also needs Cap'n Proto schemas and Qt/QML resources.
+          # also needs the Cap'n Proto schema.
           src = lib.cleanSourceWith {
             src = ./.;
-            filter =
-              path: type:
-              (lib.hasSuffix ".capnp" path)
-              || (lib.hasSuffix ".cpp" path)
-              || (lib.hasSuffix ".qml" path)
-              || (lib.hasSuffix ".qrc" path)
-              || (craneLib.filterCargoSources path type);
+            filter = path: type: (lib.hasSuffix ".capnp" path) || (craneLib.filterCargoSources path type);
             name = "source";
           };
 
@@ -133,12 +125,8 @@
             commonArgs
             // {
               cargoExtraArgs = "--features gui";
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
-              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
-              QMAKE = qtCxxQtQmake;
-              preBuild = ''
-                export QMAKE=${qtCxxQtQmake}
-              '';
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ gtkNativeBuildInputs;
+              buildInputs = commonArgs.buildInputs ++ gtkBuildInputs;
             }
           );
 
@@ -161,11 +149,10 @@
             // {
               cargoArtifacts = cargoArtifactsGui;
               cargoExtraArgs = "--features gui --bin handrail-gui";
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ qtNativeBuildInputs;
-              buildInputs = commonArgs.buildInputs ++ qtBuildInputs;
-              QMAKE = qtCxxQtQmake;
-              preBuild = ''
-                export QMAKE=${qtCxxQtQmake}
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ gtkNativeBuildInputs;
+              buildInputs = commonArgs.buildInputs ++ gtkBuildInputs;
+              preFixup = ''
+                gappsWrapperArgs+=(--set FONTCONFIG_FILE "${fontconfigFile}")
               '';
             }
           );
@@ -261,8 +248,8 @@
 
           # ── dev shell ────────────────────────────────────────────────────
           devShells.default = pkgs.mkShell {
-            nativeBuildInputs = nativeBuildInputs ++ qtNativeBuildInputs ++ [ config.treefmt.build.wrapper ];
-            buildInputs = buildInputs ++ qtBuildInputs;
+            nativeBuildInputs = nativeBuildInputs ++ gtkNativeBuildInputs ++ [ config.treefmt.build.wrapper ];
+            buildInputs = buildInputs ++ gtkBuildInputs;
 
             packages = [
               rustToolchain
@@ -280,20 +267,18 @@
               pkgs.cargo-watch
               pkgs.cargo-expand
 
-              # Qt/QML dev tools
-              pkgs.qt6.qttools
+              # Headless GTK smoke testing
+              pkgs.xvfb-run
             ];
 
             PKG_CONFIG_PATH = "${pkgs.dbus.dev}/lib/pkgconfig";
             LIBCLANG_PATH = libclangPath;
             BINDGEN_EXTRA_CLANG_ARGS = bindgenExtraClangArgs;
-            QMAKE = qtCxxQtQmake;
-
+            FONTCONFIG_FILE = fontconfigFile;
             shellHook = ''
               # Install git-hooks into .git/hooks once per checkout. Idempotent.
               ${config.pre-commit.installationScript}
 
-              export QMAKE=${qtCxxQtQmake}
 
               echo ""
               echo "handrail dev shell"
@@ -302,6 +287,7 @@
               echo "  nix flake check                    run pre-commit + clippy + tests"
               echo "  cargo watch -x 'run -- --help'     rebuild & run on save"
               echo "  cargo test --features 'gui tui'    run all unit tests"
+              echo "  xvfb-run cargo run --features gui --bin handrail-gui -- --smoke-test"
               echo ""
               echo "  sudo btmon                         sniff raw BLE traffic"
               echo "  bluetoothctl                       pair / inspect Myo"
@@ -324,6 +310,16 @@
               // {
                 inherit cargoArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- -D warnings";
+              }
+            );
+
+            clippyGui = craneLib.cargoClippy (
+              commonArgs
+              // {
+                cargoArtifacts = cargoArtifactsGui;
+                cargoClippyExtraArgs = "--features gui --lib --bin handrail-gui -- -D warnings";
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ gtkNativeBuildInputs;
+                buildInputs = commonArgs.buildInputs ++ gtkBuildInputs;
               }
             );
 
@@ -369,7 +365,7 @@
         nixosModules.handrail = import ./nixos/module.nix;
 
         # ── Hydra CI ─────────────────────────────────────────────────────
-        # Linux x86_64 only — bluer pulls in BlueZ and Qt GUI packaging is
+        # Linux x86_64 only — bluer pulls in BlueZ and GTK GUI packaging is
         # validated only on this target. Each entry is what Hydra builds and
         # reports on. Constrained the values to a single system to match.
         hydraJobs = {

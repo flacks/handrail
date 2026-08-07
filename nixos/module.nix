@@ -72,7 +72,7 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Install the Qt/QML calibration GUI (`handrail-gui`) into the user's
+        Install the GTK4/libadwaita calibration GUI (`handrail-gui`) into the user's
         environment. Off by default to keep the closure small.
       '';
     };

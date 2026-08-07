@@ -26,8 +26,8 @@ required-features = ["tui"]
 
 [features]
 default = []
-# Build the Qt/QML GUI.
-gui = ["dep:cxx", "dep:cxx-qt", "dep:cxx-qt-lib"]
+# Build the GTK4/libadwaita GUI.
+gui = ["dep:gtk", "dep:adw"]
 # Build the ratatui terminal UI.
 tui = ["ratatui", "crossterm"]
 
@@ -71,10 +71,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "1"
 
-# Qt/QML GUI via CXX-Qt.
-cxx = { version = "1.0.95", optional = true }
-cxx-qt = { version = "0.8", optional = true }
-cxx-qt-lib = { version = "0.8", features = ["qt_full"], optional = true }
+# GTK4/libadwaita GUI. These are generated Rust bindings; Handrail owns no
+# custom C/C++ bridge or FFI surface.
+gtk = { package = "gtk4", version = "0.11", features = [
+  "v4_20",
+], optional = true }
+adw = { package = "libadwaita", version = "0.9", features = [
+  "gtk_v4_20",
+  "v1_8",
+], optional = true }
 
 # TUI (optional — built only with --features tui)
 ratatui = { version = "0.29", optional = true }
@@ -82,7 +87,6 @@ crossterm = { version = "0.28", features = ["event-stream"], optional = true }
 
 [build-dependencies]
 capnpc = "0.20"
-cxx-qt-build = { version = "0.8", features = ["link_qt_object_files"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
