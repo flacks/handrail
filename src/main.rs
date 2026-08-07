@@ -221,6 +221,17 @@ fn spawn_myo_task(
     MyoTaskHandle { join, command_tx }
 }
 
+struct LeapCaptureLoop {
+    device_path: Option<String>,
+    width: u32,
+    height: u32,
+    telemetry_tx: broadcast::Sender<Telemetry>,
+    state: Arc<Mutex<SharedState>>,
+    cancel: Arc<AtomicBool>,
+    command_rx: std_mpsc::Receiver<LeapCalibrationCommand>,
+    tracking_tx: mpsc::Sender<spatial::LeapTrackingTelemetry>,
+}
+
 fn spawn_leap_task(
     leap_device_path: Option<String>,
     leap_width: u32,
@@ -233,16 +244,16 @@ fn spawn_leap_task(
     let task_cancel = cancel.clone();
     let (command_tx, command_rx) = std_mpsc::channel::<LeapCalibrationCommand>();
     let join = tokio::task::spawn_blocking(move || {
-        run_leap_capture_loop(
-            leap_device_path,
-            leap_width,
-            leap_height,
+        run_leap_capture_loop(LeapCaptureLoop {
+            device_path: leap_device_path,
+            width: leap_width,
+            height: leap_height,
             telemetry_tx,
             state,
-            task_cancel,
+            cancel: task_cancel,
             command_rx,
-            leap_tracking_tx,
-        );
+            tracking_tx: leap_tracking_tx,
+        });
     });
     LeapTaskHandle {
         cancel,
@@ -251,16 +262,17 @@ fn spawn_leap_task(
     }
 }
 
-fn run_leap_capture_loop(
-    leap_device_path: Option<String>,
-    leap_width: u32,
-    leap_height: u32,
-    telemetry_tx: broadcast::Sender<Telemetry>,
-    state: Arc<Mutex<SharedState>>,
-    cancel: Arc<AtomicBool>,
-    command_rx: std_mpsc::Receiver<LeapCalibrationCommand>,
-    leap_tracking_tx: mpsc::Sender<spatial::LeapTrackingTelemetry>,
-) {
+fn run_leap_capture_loop(loop_state: LeapCaptureLoop) {
+    let LeapCaptureLoop {
+        device_path: leap_device_path,
+        width: leap_width,
+        height: leap_height,
+        telemetry_tx,
+        state,
+        cancel,
+        command_rx,
+        tracking_tx: leap_tracking_tx,
+    } = loop_state;
     if cancel.load(Ordering::Relaxed) {
         return;
     }
