@@ -1,4 +1,4 @@
-use crate::spatial::{LeapCalibrationStep, LeapTrackingState, LeapTrackingTelemetry};
+use crate::spatial::{LeapTrackingState, LeapTrackingTelemetry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapIntentKind {
@@ -121,10 +121,6 @@ impl FusionState {
         &mut self,
         tracking: &LeapTrackingTelemetry,
     ) -> Option<FusionDecision> {
-        if tracking.calibration_step != LeapCalibrationStep::Complete {
-            self.clear_leap_output_claim();
-            return None;
-        }
         self.observe_leap_tracking(tracking);
         let Some(fingertip) = tracking.fingertip else {
             self.observe_missing_leap_pointer();
@@ -186,19 +182,6 @@ impl FusionState {
         }
     }
 
-    fn clear_leap_output_claim(&mut self) {
-        self.suppression_remaining = 0;
-        self.pending_click_confidence = None;
-        self.last_intent = LeapIntentSample {
-            kind: LeapIntentKind::None,
-            confidence: 0.0,
-        };
-        self.leap_pointer_active = false;
-        self.leap_pointer_stable_frames = 0;
-        self.leap_pointer_missing_frames = 0;
-        self.last_leap_fingertip = None;
-    }
-
     pub fn handle_myo_motion(&mut self, motion: MyoMotionSample) -> FusionDecision {
         if self.suppression_remaining > 0 {
             self.suppression_remaining = self.suppression_remaining.saturating_sub(1);
@@ -248,13 +231,6 @@ fn leap_pointer_delta(delta: f32, pixels_per_unit: f32, max_delta: i32) -> i32 {
 }
 
 pub fn leap_intent_from_tracking(tracking: &LeapTrackingTelemetry) -> LeapIntentSample {
-    if tracking.calibration_step != LeapCalibrationStep::Complete {
-        return LeapIntentSample {
-            kind: LeapIntentKind::None,
-            confidence: 0.0,
-        };
-    }
-
     let kind = match tracking.state {
         LeapTrackingState::Pointing if tracking.fingertip.is_some() && tracking.mouse_locked => {
             LeapIntentKind::Hover
@@ -469,24 +445,6 @@ mod tests {
         assert_eq!(decision.action, FusionAction::None);
         assert_eq!(decision.dx, 5);
         assert_eq!(decision.dy, -2);
-    }
-
-    #[test]
-    fn incomplete_calibration_cannot_claim_output_through_fusion() {
-        let mut fusion = FusionState::new(FusionConfig {
-            leap_pointer_activation_frames: 1,
-            ..FusionConfig::default()
-        });
-        let mut sample = tracking_at(0.50, 0.50, 0.95);
-        sample.calibration_step = crate::spatial::LeapCalibrationStep::PointFinger;
-
-        assert!(fusion.handle_leap_tracking(&sample).is_none());
-        sample.fingertip = Some(crate::spatial::LeapFingerTarget { x: 0.55, y: 0.48 });
-        assert!(fusion.handle_leap_tracking(&sample).is_none());
-
-        let myo = fusion.handle_myo_motion(motion(5, -2));
-        assert_eq!(myo.action, FusionAction::None);
-        assert_eq!((myo.dx, myo.dy), (5, -2));
     }
 
     #[test]
