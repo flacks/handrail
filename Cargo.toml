@@ -24,6 +24,10 @@ name = "handrail-tui"
 path = "src/bin/tui.rs"
 required-features = ["tui"]
 
+[[bin]]
+name = "handrail-leap-replay"
+path = "src/bin/leap-replay.rs"
+
 [features]
 default = []
 # Build the GTK4/libadwaita GUI.
@@ -57,6 +61,7 @@ clap = { version = "4", features = ["derive"] }
 
 # Config file (TOML)
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
 
 # IPC: Cap'n Proto framed messages over a Unix domain socket.
