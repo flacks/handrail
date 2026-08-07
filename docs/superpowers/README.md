@@ -7,6 +7,7 @@ This directory holds durable design and implementation notes for Handrail. They 
 - [Hand Tracking Feature Parity CV Design](specs/2026-06-25-hand-tracking-feature-parity-cv-design.md)
 - [Iced Myo Autosave Bug Fix Design](specs/2026-06-05-iced-myo-autosave-bugfix-design.md)
 - [Qt/QML GUI Migration Design](specs/2026-06-06-qt-qml-gui-migration-design.md)
+- [GTK4 UX Reimagining Design](specs/2026-08-06-gtk4-ux-reimagining-design.md)
 - [Myo And Leap Orientation Controls Design](specs/2026-06-06-myo-leap-orientation-controls-design.md)
 - [Leap Diagnostics Instrument Deck Design](specs/2026-06-04-leap-diagnostics-instrument-deck-design.md)
 - [Myo + Leap Fusion Mission Control Design](specs/2026-06-04-myo-leap-fusion-mission-control-design.md)

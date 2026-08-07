@@ -8,9 +8,11 @@
 # truth is flake.nix; this file is regenerated automatically.
 /.pre-commit-config.yaml
 
-# Local Qt/QML language-server state. The buildDir is machine- and target-dir
-# specific, so keep it developer-local rather than versioning it.
+# Legacy local language-server state from the retired frontend. Keep developer
+# leftovers and Syncthing temporary files out of source control during the GTK
+# migration.
 /.qmlls.ini
+/.syncthing..qmlls.ini.tmp
 
 # Hardware-specific Myo metadata files (mac address, calibration state,
 # user-specific notes). Each device's own pairing data is not source.
