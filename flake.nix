@@ -138,15 +138,6 @@
             }
           );
 
-          handrail-leap-replay = craneLib.buildPackage (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              cargoExtraArgs = "--bin handrail-leap-replay";
-              meta.mainProgram = "handrail-leap-replay";
-            }
-          );
-
           handrail-gui = pkgs.runCommand "handrail-gui" { } ''
             mkdir -p $out/bin
             ln -s ${handrail-with-gui}/bin/handrail-gui $out/bin/handrail-gui
@@ -253,7 +244,6 @@
             default = handrail;
             daemon = handrail;
             gui = handrail-gui;
-            replay = handrail-leap-replay;
           };
 
           # ── dev shell ────────────────────────────────────────────────────

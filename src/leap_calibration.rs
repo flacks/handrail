@@ -1,15 +1,13 @@
 use crate::spatial::{
     LeapCalibrationStep, LeapFingerTarget, LeapTrackingState, LeapTrackingTelemetry,
 };
-use serde::{Deserialize, Serialize};
 
 const FOREGROUND_DELTA: u8 = 36;
 const MIN_STEREO_SCORE: f32 = 0.60;
 const REQUIRED_STABLE_FRAMES: usize = 3;
 const TRACKING_LOST_GRACE_FRAMES: u8 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapCalibrationCommand {
     Start,
     Cancel,
