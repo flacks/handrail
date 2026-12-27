@@ -82,9 +82,24 @@ handrail-skeleton --record "$trial"
 handrail-skeleton --replay "$trial"
 ```
 
-Choose a new filename each time. The recorder creates a private file with mode 0600 and refuses to overwrite it. Allow about 320 MiB of free space. Remove recordings when they're no longer needed. The example uses the user's temporary runtime directory. No upload is involved.
+For a standalone `--record` command, choose a new filename each time. The recorder creates a private file with mode 0600 and refuses to overwrite it. Allow about 320 MiB of free space. Remove recordings when they're no longer needed. The example uses the user's temporary runtime directory. No upload is involved.
 
 Replay uses the original timestamps, runs the same worker and gesture rules without opening the camera, and reports the duration of the recording. It does not measure live inference latency. Original 16-second trials use the same format. A `handrail-1` header specifies the device, geometry and stereo layout. Each frame stores the monotonic millisecond offset and sequence as two little-endian 64-bit integers, then 307,200 interleaved infrared bytes.
+
+### Compare hands and retry a take
+
+Close the sandbox. On ruin, run `handrail-record-hands`. From a checkout with `handrail-skeleton` on your path, run `bash tools/skeleton/handrail-record-hands.sh`. The helper uses Bash, flock and GNU coreutils. It saves two private 32-second stereo recordings under `$XDG_RUNTIME_DIR/handrail-hands`. Both views include the room around your hand. Allow about 1 GiB for two accepted takes and a replacement in progress.
+
+1. Start with hands away. Press **Enter** to record the named hand, **S** to skip it or **Q** to quit. Keep the other hand outside the camera view. Use the same position and height on both sides.
+2. After the take, press **Enter** to save it, **R** to discard it and retry that hand, or **Q** to discard it and quit. The previous file stays in place until the new recording completes and you accept it.
+3. To retake just one side, run `handrail-record-hands left` or `handrail-record-hands right`. After an interruption, run the same command again.
+
+```sh
+handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-hands/left.ir"
+handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-hands/right.ir"
+```
+
+Compare the timing and duration of all three holds. The same candidate count can hide a late pickup or an early release. Run `bash tools/skeleton/test_record_hands.sh` to check retry and replacement behaviour without a camera.
 
 ## Reading the results
 
