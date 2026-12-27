@@ -1,7 +1,8 @@
 import unittest
 
-import mercury as m
 import numpy as np
+
+import mercury as m
 
 
 class ProjectionTest(unittest.TestCase):
@@ -119,6 +120,122 @@ class PinchTest(unittest.TestCase):
         self.assertEqual(m.best_pair(hypotheses, lambda _: None), (invalid, None))
         self.assertEqual(m.best_pair([], verify), (None, None))
 
+    def test_consistent_knuckle_order_breaks_a_mirror_ambiguity(self):
+        palm = np.zeros((21, 2))
+        palm[5], palm[17] = [20.0, -40.0], [-20.0, -40.0]
+        reversed_view = palm * [-1, 1]
+        edge = palm * [0.02, 1]
+        same = ((0, 0), 0.98, 0.60, None, palm, palm)
+        flipped = ((0, 0), 0.98, 0.65, None, reversed_view, reversed_view)
+
+        def pick(left, right):
+            return m.best_pair([same, flipped], lambda _: True, (left, right))[0]
+
+        self.assertIs(pick(palm, palm), same)
+        self.assertIs(pick(edge, edge), flipped)
+        self.assertIs(pick(palm, edge), flipped)
+        self.assertIs(pick(reversed_view, reversed_view), flipped)
+        self.assertIs(pick(None, None), flipped)
+        # A lone implausible mirror should trigger refitting, not a new hand.
+        _, value = m.best_pair([flipped], lambda _: True, (palm, palm))
+        self.assertIsNone(value)
+
+
+class StereoDetectorTest(unittest.TestCase):
+    @staticmethod
+    def reflect(pair):
+        result = pair[::-1].copy()
+        result[:, 1] *= -1
+        return result
+
+    def setUp(self):
+        # Unequal horizontal centres carry disparity. The second pass sees
+        # the same palm through a different detector output channel.
+        self.native = np.array(
+            [
+                [[0.98, 0.14, 0.20, 0.21], [0.71, -0.40, 0.10, 0.17]],
+                [[0.96, -0.02, 0.22, 0.20], [0.73, -0.45, 0.11, 0.18]],
+            ]
+        )
+        self.reflected = np.array(
+            [
+                [[0.18, 0.38, 0.06, 0.13], [0.95, -0.10, 0.18, 0.22]],
+                [[0.21, 0.40, 0.08, 0.14], [0.97, 0.04, 0.19, 0.24]],
+            ]
+        )
+
+    def test_corresponding_native_crops_follow_reflection_and_eye_exchange(self):
+        self.assertIsNone(m.choose_slot(self.native, 0, None)[0])
+        slot, boxes, ambiguous = m.native_boxes(self.native, self.reflected, None)
+        self.assertEqual(slot, 0)
+        self.assertFalse(ambiguous)
+        mirrored, other, ambiguous = m.native_boxes(
+            self.reflected[::-1], self.native[::-1], None
+        )
+        self.assertFalse(ambiguous)
+        self.assertEqual(mirrored, 1)
+        np.testing.assert_allclose(boxes[:, 1:], self.reflect(other)[:, 1:])
+        self.assertGreater(boxes[0, 1], boxes[1, 1])
+
+    def tracked_pair(self):
+        class Detector(m.Tracker):
+            def __init__(self, boxes):
+                self.boxes = iter(boxes)
+
+            def locate(self, small, rotation):
+                return next(self.boxes)
+
+        detector = Detector([*self.native, *self.reflected])
+        prior = [
+            np.tile((box[1:3] + 1) * 320 - [0, 80], (21, 1))
+            for box in self.native[:, 0]
+        ]
+        previous = ((0, 0), 0.99, 0.55, None, *prior)
+        return detector.detect_pair(
+            [np.array([[1, 2]]), np.array([[3, 4]])], 0, previous
+        )
+
+    def test_fresh_track_still_checks_native_competitors_and_can_fall_back(self):
+        self.native[:, 1, 0] = 0.92
+        self.assertTrue(self.tracked_pair()[2])
+        self.native[:, 1, 0] = 0.15
+        self.reflected[:, :, 0] = 0.18
+        slot, boxes, ambiguous = self.tracked_pair()
+        self.assertFalse(ambiguous)
+        self.assertEqual(slot, 0)
+        np.testing.assert_allclose(boxes, self.native[:, 0])
+
+    def test_unmatched_strong_proposal_from_reflected_pass_blocks_motion(self):
+        self.native[:, 1, 0] = 0.1
+        self.reflected[:, 1, 0] = 0.2
+        self.reflected[:, 0, 0] = 0.89
+        self.assertTrue(self.tracked_pair()[2])
+
+    def test_vertical_mismatch_needs_independent_confirmation_of_same_palm(self):
+        self.native[:, 1, 0] = 0.78
+        self.native[1, 1, 2] += 0.20
+        self.assertTrue(m.native_boxes(self.native, self.reflected, None)[2])
+        slot, _, ambiguous = self.tracked_pair()
+        self.assertEqual(slot, 0)
+        self.assertFalse(ambiguous)
+        self.reflected[:, 0, 0] = 0.86
+        self.assertTrue(self.tracked_pair()[2])
+
+    def test_mirror_cannot_hide_two_hands_or_merge_unrelated_boxes(self):
+        self.native[:, 1, 0] = 0.88
+        self.assertTrue(m.native_boxes(self.native, self.reflected, None)[2])
+        self.native[:, 1, 0] = 0.12
+        self.reflected[:, 0, 0] = 0.96
+        self.assertTrue(m.native_boxes(self.native, self.reflected, None)[2])
+        self.reflected[:, 0, 0] = 0.12
+        self.reflected[0, 1, 1] = 0.73
+        self.assertTrue(m.native_boxes(self.native, self.reflected, None)[2])
+
+    def test_no_pooling_a_miss_in_one_eye_with_the_other_detector_pass(self):
+        self.native[0, :, 0] = 0.15
+        self.reflected[1, :, 0] = 0.15
+        self.assertIsNone(m.native_boxes(self.native, self.reflected, None)[0])
+
 
 class MotionTest(unittest.TestCase):
     def test_binned_stereo_crop_interpolates_and_preserves_mirror_and_rotation(self):
@@ -177,6 +294,39 @@ class MotionTest(unittest.TestCase):
         # Translating the thumb away as a whole doesn't change segment lengths.
         coords[1:5, 0] += 120
         self.assertFalse(m.unstable_depth(coords))
+
+    def test_distorted_thumb_can_trigger_refit_even_when_tips_seem_close(self):
+        xyz = np.zeros((21, 3))
+        xyz[17, 0] = 60
+        xyz[2, 2] = 56
+        self.assertTrue(m.unstable_depth(xyz))
+        self.assertTrue(m.unstable_depth(2 * xyz))
+        self.assertIsNone(m.refit_scale(xyz, hinted=True))
+        self.assertGreater(m.refit_scale(xyz, hinted=False), 1.0)
+        self.assertEqual(m.refit_scale(None, hinted=False), 0.9)
+        xyz[2, 2] = 25
+        self.assertIsNone(m.refit_scale(xyz, hinted=False))
+
+    def test_a_grossly_stretched_fingertip_cannot_start_a_pinch(self):
+        eye = {
+            "focal_length": 300,
+            "offset": [0, 0],
+            "rotation": [0, 0, 0],
+            "radial": [0] * 6,
+            "tangential": [0, 0],
+        }
+        cal = {"left": eye, "right": eye, "baseline_mm": 40.0}
+        left = np.column_stack([np.linspace(290, 390, 21), np.full(21, 240.0)])
+        right = left - [40, 0]
+        # A bad disparity on the index joint stretches its tip segment
+        # to 100 mm on a 60 mm palm despite a plausible thumb-index gap.
+        right[7, 0] += 10
+        result = ((0, 0), 0.97, 0.80, np.full(21, 0.8), left, right)
+        from collections import Counter
+
+        reasons = Counter()
+        self.assertIsNone(m.candidate_joints(result, cal, reasons))
+        self.assertEqual(reasons["anatomy"], 1)
 
     def test_slot_continuity_cannot_jump_to_another_hand(self):
         points = np.tile([320.0, 240.0], (21, 1))

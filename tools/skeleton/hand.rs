@@ -139,6 +139,17 @@ impl Aperture {
             && ((self.larger <= 0.70 && self.thumb_to_knuckle <= 0.60 && gap_mm <= 95.)
                 || (self.larger <= 0.45 && self.thumb_to_knuckle <= 0.75 && gap_mm <= 50.))
     }
+
+    // One projection has just left the hold range. Require a tucked thumb,
+    // a tighter second view and plausible depth before tolerating the frame.
+    fn marginal_closure(self, gap_mm: f32) -> bool {
+        self.larger > 0.70
+            && self.larger <= 0.75
+            && self.smaller <= 0.65
+            && self.thumb_to_knuckle <= 0.50
+            && self.extension >= 1.30
+            && gap_mm <= 80.
+    }
 }
 
 // Keep depth disagreement separate from visible opening. A momentary
@@ -285,15 +296,24 @@ impl Preview {
                 return Some(self.pinched);
             }
         }
+        let previous_closed = self
+            .last
+            .is_some_and(|(_, ms)| self.last_closed_ms == Some(ms));
         self.last = Some((h.id, t));
         self.observe_pose(h, gap);
+        let marginal = h.aperture.is_some_and(|view| view.marginal_closure(gap));
         self.last_closed_ms = match h.aperture {
-            Some(_) if self.pinched && closed => Some(t),
-            // A tight projected pinch with conflicting depth may keep its
-            // previous deadline. It cannot confirm a return or renew it.
-            Some(view) if self.pinched && view.depth_conflict(gap) => self.last_closed_ms,
+            _ if !self.pinched || self.opening => None,
+            Some(_) if closed => Some(t),
+            // Only an isolated marginal view immediately after reliable
+            // closure can borrow the existing deadline. It cannot renew it.
+            Some(view) if view.depth_conflict(gap) || (marginal && previous_closed) => {
+                self.last_closed_ms
+            }
             _ => None,
         };
+        // Suppress palm motion without starting the opening timers.
+        self.opening |= self.pinched && marginal;
         Some(self.pinched)
     }
 
@@ -328,11 +348,12 @@ impl Preview {
             } else {
                 self.open_since = None;
             }
+            // A rotated thumb can touch the index farther from the
+            // knuckle. Require tight agreement in both images and depth.
             let close = self.armed
-                && view.larger <= 0.62
-                && view.thumb_to_knuckle <= 0.55
                 && view.extension >= 1.30
-                && gap <= 65.;
+                && ((view.larger <= 0.62 && view.thumb_to_knuckle <= 0.55 && gap <= 65.)
+                    || (view.larger <= 0.25 && view.thumb_to_knuckle <= 0.70 && gap <= CLOSE_MM));
             // Both images showing a clear opening ends the pinch immediately.
             // Only tolerate contradictory observations on an established
             // pinch while both eyes still see a hand.
@@ -488,6 +509,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_thumb_needs_close_tips_in_both_views_and_in_depth() {
+        for (gap, ratios, expect) in [
+            (14., [0.14, 0.21, 0.56, 1.71], true),
+            (10., [0.10, 0.15, 0.66, 1.65], true),
+            (25., [0.10, 0.15, 0.66, 1.65], false),
+            (10., [0.10, 0.28, 0.66, 1.65], false),
+            (10., [0.10, 0.15, 0.74, 1.65], false),
+            (10., [0.10, 0.15, 0.66, 1.20], false),
+        ] {
+            let mut p = Preview::default();
+            for t in [0, 50] {
+                assert_eq!(p.update(t, Some(&stereo(t, gap, ratios))), Some(false));
+            }
+            for t in [100, 160] {
+                p.update(t, Some(&stereo(t, 110., [1.05, 1.20, 0.8, 1.70])));
+            }
+            for t in [200, 236] {
+                assert_eq!(p.update(t, Some(&stereo(t, gap, ratios))), Some(false));
+            }
+            assert_eq!(p.update(272, Some(&stereo(272, gap, ratios))), Some(expect));
+        }
+    }
+
+    #[test]
     fn apparent_overlap_fist_and_weak_geometry_do_not_arm_a_pinch() {
         for (gap, ratios) in [
             (20., [0.12, 0.92, 0.42, 1.6]),
@@ -608,6 +653,60 @@ mod tests {
 
     fn closed(ms: u64) -> Hand {
         stereo(ms, 52., [0.41, 0.52, 0.38, 1.68])
+    }
+
+    fn marginal(ms: u64) -> Hand {
+        stereo(ms, 74., [0.628, 0.741, 0.424, 1.79])
+    }
+
+    #[test]
+    fn isolated_marginal_view_keeps_only_the_last_reliable_deadline() {
+        for (arrival, recovered) in [(330, true), (331, false)] {
+            let mut p = holding();
+            assert_eq!(p.update(165, Some(&marginal(165))), Some(true));
+            assert_eq!(p.update(200, None), None);
+            assert!(p.frozen());
+            assert_eq!(p.update(235, Some(&closed(235))), None);
+            assert_eq!(p.update(240, Some(&closed(235))), None);
+            assert_eq!(p.update(250, None), None);
+            assert_eq!(p.update(275, Some(&closed(275))), None);
+            assert!(p.frozen());
+            assert_eq!(p.expired(arrival), !recovered);
+            assert_eq!(p.update(arrival, Some(&closed(310))), Some(recovered));
+        }
+    }
+
+    #[test]
+    fn repeated_marginal_views_or_opening_cues_prevent_recovery() {
+        for h in [
+            marginal(200),
+            stereo(200, 74., [0.74, 0.76, 0.58, 1.56]),
+            stereo(200, 35., [0.23, 0.32, 0.65, 1.6]),
+            stereo(200, 110., [1., 1.2, 0.81, 1.6]),
+        ] {
+            let mut p = holding();
+            p.update(165, Some(&marginal(165)));
+            p.update(200, Some(&h));
+            p.update(235, None);
+            assert!(!p.frozen());
+            for ms in [270, 305] {
+                assert_eq!(p.update(ms, Some(&closed(ms))), Some(false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_marginal_view_or_replacement_cannot_confirm_a_return() {
+        let mut replacement = closed(270);
+        replacement.id += 1;
+        for h in [marginal(270), replacement] {
+            let mut p = holding();
+            p.update(165, Some(&marginal(165)));
+            p.update(200, None);
+            assert_eq!(p.update(235, Some(&closed(235))), None);
+            assert_eq!(p.update(270, Some(&h)), Some(false));
+            assert!(!p.frozen());
+        }
     }
 
     #[test]

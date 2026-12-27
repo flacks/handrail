@@ -101,6 +101,19 @@ handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-hands/right.ir"
 
 Compare the timing and duration of all three holds. The same candidate count can hide a late pickup or an early release. Run `bash tools/skeleton/test_record_hands.sh` to check retry and replacement behaviour without a camera.
 
+### Reproduce an interruption or change the hand orientation
+
+On ruin, `handrail-check-replay` runs the installed tracker without opening the camera. It streams a transformed copy of a recording through a pipe. The original file and camera calibration stay unchanged.
+
+```sh
+take="$XDG_RUNTIME_DIR/handrail-hands/right.ir"
+handrail-check-replay "$take"
+handrail-check-replay "$take" --mirror
+handrail-check-replay "$take" --blank-ms 27870
+```
+
+`--mirror` reflects both images horizontally, exchanges the two eyes and reflects their calibration to preserve stereo depth. `--blank-ms` replaces the first pair at or after the requested time with a black frame. Combine the flags to test both at once. The helper reports the actual capture timestamp. From a checkout, use `python3 -B tools/skeleton/check_replay.py "$take" --lab "$lab" --preview target/release/examples/leap_skeleton` in the worker's Python environment and append the same flags.
+
 ## Reading the results
 
 | Result                           | Interpretation                                                                                            |
@@ -112,6 +125,8 @@ Compare the timing and duration of all three holds. The same candidate count can
 | `outside`                        | At least one joint fell off an image.                                                                     |
 | `stereo`                         | Rays disagree vertically or imply implausible depth.                                                      |
 | `span`                           | Width across the four fingers is implausible.                                                             |
+| `anatomy`                        | A short thumb or index segment exceeds 1.25 times the palm width.                                         |
+| `orientation`                    | Both eyes show a sudden reversal of the tracked knuckle order.                                            |
 | `foreshortened`                  | The wrist and middle knuckle are too close in an image to estimate hand scale.                            |
 | Usable skeleton                  | All 21 positions passed geometry checks and the sample was fresh.                                         |
 | Position frozen                  | A held pinch lost reliable tracking. Position updates stop during the search.                             |
@@ -122,9 +137,16 @@ Compare the timing and duration of all three holds. The same candidate count can
 
 The tracker measures new landmarks in both images for every accepted sample. It gives the model a hint from the last verified hand when the same detector slot stays nearby in both views. The worker transforms the previous positions into the new crop, including rotation and reflection. When the track is lost, time goes backwards, or the gap exceeds 100 ms, that hint expires. A weak second proposal cannot claim an existing track. Competing strong detections block acquisition.
 
-Both views use a common vertical crop position and scale. Bilinear sampling reduces abrupt pixel changes during motion. The distance between corresponding horizontal positions is preserved for depth. When a strong detection fails geometry checks the worker tries an independent fit without the hint. It also tries this if the apparent gap exceeds 95 mm and a short finger segment looks implausibly long relative to the hand width. Old joint positions never substitute for a missing observation.
+For the unrotated desk view, the worker compares detector boxes from the original and horizontally flipped images. When they agree on the same palm, it uses the same detector output channel for either hand and transforms the boxes back to camera coordinates. An established track already using that channel needs only one pass. The tracker rejects competing hands. It can ignore a second region on an existing track only if the region fails stereo alignment and the other pass strongly supports the original palm with no matching competitor.
 
-Each eye uses the projected distance from wrist to middle knuckle as one palm length. Both eyes must show an extended hand with a gap of at least 0.85 palm lengths for 60 ms to arm. Closing requires both gaps at or below 0.62 for 40 ms, the thumb near the index knuckle, at least two other fingers extended in each view and a 3D gap at most 65 mm.
+Both views share the crop height and scale, preserving horizontal disparity for depth. With a recent fit the knuckles must keep a consistent order in both eyes unless the palm turns edge-on. A stretched thumb or index segment can trigger a fresh fit without a hint. On reacquisition the worker can widen the crop to include more of the hand. A severely stretched segment invalidates that fit.
+
+Both eyes must see extended fingers and an opening of at least 0.85 palm lengths for 60 ms to arm. Closing requires at least two other fingers extended in each view and 40 ms of agreement. One palm length runs from the wrist to the middle knuckle.
+
+| Closure cue                   | Maximum thumb–index gap in either eye | Maximum thumb–index knuckle distance | Maximum 3D tip gap |
+| ----------------------------- | ------------------------------------: | -----------------------------------: | -----------------: |
+| Standard                      |                            0.62 palms |                           0.55 palms |              65 mm |
+| Rotated thumb with close tips |                            0.25 palms |                           0.70 palms |              24 mm |
 
 The preview now reports the hold duration and distinguishes a release from a tracking reset. A clear opening in both eyes releases immediately. A wide gap in either eye or a loss of finger extension takes 50 ms to confirm. A partial opening takes 120 ms. Conflicting depth alone needs 180 ms. These durations apply only to fresh, valid observations of the same hand. The millimetre estimate still jumps when fingertips overlap, so use the printed gesture state to judge a hold.
 
@@ -134,11 +156,23 @@ Only an established optical pinch can survive a brief tracking gap. A missed pai
 
 The worker searches afresh without a stale landmark hint. Both returning observations must match the same pre-loss detector orientation and slot. It checks the median displacement of the wrist and four knuckles in 3D and in each camera view. Displacement is limited to three quarters of the old palm width, capped at 45 mm in space and 40 pixels per view. Palm width can change by up to 30%. This geometry is a heuristic. A similar hand in the same location could still fool it.
 
-Both fresh observations must show the extended fingers and a closed pinch within **200 ms of the last reliable closure**. A clear opening, competing strong detections, a different track, a stale skeleton or expiry cancels the hold. A single tight projected pinch with inconsistent depth can preserve the old deadline but cannot extend it or confirm a return. The two returns must be at most 100 ms apart. A successful return preserves the original start time and adds one recovery to the summary.
+Both fresh observations must show the extended fingers and a closed pinch within **200 ms of the last reliable closure**. A clear opening, competing strong detections, a different track, a stale skeleton or expiry cancels the hold. A tight projected pinch with conflicting depth can preserve the old deadline. So can a single borderline view immediately after reliable closure, provided the thumb is still tucked and the other fingers remain extended. The cursor pauses during that borderline view. Neither case extends the deadline or counts toward confirming a return. The two returns must be at most 100 ms apart. A successful return preserves the original start time and adds one recovery to the summary.
 
 Live mode includes inference time in the deadline. Replay uses the saved capture clock. The controller polls the clock and clutch during capture and inference waits. An expired hold cancels even if no further camera frame arrives. The independent desktop watchdog protects against a stalled controller.
 
 ## Replay results on ruin
+
+### Orientation and recovery
+
+The two labelled trials each contained three holds. Compare the original and reflected views at the same capture timestamps. For the final hold, try dropping one stereo pair at 26800, 27870 and 27970 ms in separate replays. A successful run should show **Pinch resumed**, with no extra grab or early release. These timestamps refer to the development recordings and will vary after a retake.
+
+All four tuning recordings produced three pinch candidates each, both as recorded and reflected. On the moving trial, the second reflected hold increased from 0.44 s to 4.06 s, matching the original. The anatomy check rejected one extra frame between holds, leaving 658 of 868 usable on the original take.
+
+All 12 one-frame interruptions above resumed within 108–111 ms in the labelled clips, with the same eventual release times. One right-hand scenario needed another brief pause when the fitted knuckles reversed. A separate 340 ms blackout and an open hand on return both cancelled the hold. Trials starting closed, with one eye blank or with swapped eyes produced no pinches. These are offline measurements on a small tuning set. They do not measure end-to-end latency or establish equal performance on new hands.
+
+### Earlier tracking and release measurements
+
+The following results predate the orientation and anatomy checks.
 
 The second guided recording included hand movement during and between pinches. Run the following while these private samples are still in the runtime directory.
 

@@ -72,6 +72,10 @@ def triangulate(left, right, calibration):
         return np.column_stack([(a + b) * (depth[:, None] * 0.5), depth])
 
 
+COMPETING = 0.75
+CONFIDENT = 0.90
+
+
 def single_slot(scores):
     # A weak second proposal is common near a forearm. Do not select between
     # two plausible hands or let one eye compensate for a miss in the other.
@@ -102,20 +106,51 @@ def aperture(left, right):
     return min(gap), max(gap), max(thumb), min(extension)
 
 
-def unstable_depth(coords):
+def unstable_depth(coords, limit=0.8):
     # A disparity error can stretch one short finger segment nearly across
     # the palm. Rank a second solution by anatomy, never by pinch distance.
     width = np.linalg.norm(coords[5] - coords[17])
-    lengths = np.linalg.norm(coords[[3, 6, 7]] - coords[[4, 7, 8]], axis=1)
-    return lengths.max() > 0.8 * width
+    lengths = np.linalg.norm(coords[[2, 3, 6, 7]] - coords[[3, 4, 7, 8]], axis=1)
+    return lengths.max() > limit * width
 
 
-def best_pair(hypotheses, verify):
-    """Try both mirror hypotheses in order, retaining the best rejection for reporting."""
+def refit_scale(coords, hinted):
+    if coords is None:
+        return 0.9
+    # An unhinted fit can confuse an occluded tip with part of the palm.
+    # Give it more surrounding context before using it to resume a hold.
+    if not hinted:
+        return 1.20 if unstable_depth(coords) else None
+    # Preserve a consistent track through modest depth noise. A stretched
+    # segment with conflicting depth merits a fresh, tighter fit.
+    wide = np.linalg.norm(coords[4] - coords[8]) > 95
+    return 0.9 if unstable_depth(coords, limit=0.8 if wide else 1.10) else None
+
+
+def palm_order(points):
+    """Signed angle cue from wrist to index and little knuckles."""
+    a, b = points[5] - points[0], points[17] - points[0]
+    area = a[0] * b[1] - a[1] * b[0]
+    length = np.linalg.norm(a) * np.linalg.norm(b)
+    if length == 0 or abs(area) < 0.35 * length:
+        return 0  # Edge-on palms do not distinguish mirror hypotheses.
+    return 1 if area > 0 else -1
+
+
+def best_pair(hypotheses, verify, prior=(None, None)):
+    """Prefer a consistent palm orientation, subject to stereo verification."""
     if not hypotheses:
         return None, None
+    order = 0
+    if prior[0] is not None:
+        a, b = map(palm_order, prior)
+        if a == b:
+            order = a
+
     ranked = sorted(hypotheses, key=lambda result: result[2], reverse=True)
     for proposal in ranked:
+        if order and all(palm_order(eye) == -order for eye in proposal[4:6]):
+            continue
         coords = verify(proposal)
         if coords is not None:
             return proposal, coords
@@ -184,13 +219,84 @@ def choose_slot(detections, rotation, previous):
         old = previous[0][1]
         other = 1 - old
         if (
-            scores[old] >= 0.90
-            and scores[other] < 0.75
+            scores[old] >= CONFIDENT
+            and scores[other] < COMPETING
             and nearby([d[old] for d in detections], rotation, previous[4:6])
             and not nearby([d[other] for d in detections], rotation, previous[4:6])
         ):
             slot = old
     return slot, scores
+
+
+def unmirror_boxes(detections):
+    other = detections[:, ::-1].copy()
+    other[:, :, 1] *= -1
+    return other
+
+
+def misaligned(boxes):
+    """A desk-view stereo pair should agree vertically within half a box."""
+    return abs(boxes[0, 2] - boxes[1, 2]) > abs(boxes[:, 3]).mean() * 0.5
+
+
+def extends_track(previous, slot, boxes, alternate, competitor):
+    """Only a known palm can outlast a vertically inconsistent second proposal."""
+    if previous is None or previous[0] != (0, slot):
+        return False
+    points = previous[4:6]
+    return (
+        misaligned(competitor)
+        and not nearby(competitor, 0, points)
+        and not misaligned(boxes)
+        and not misaligned(alternate)
+        and nearby(boxes, 0, points)
+        and nearby(alternate, 0, points)
+    )
+
+
+def native_boxes(native, reflected, previous):
+    """Reconcile stereo proposals without pooling confidence between views."""
+    slot, scores = choose_slot(native, 0, previous)
+    conflict = (None, None, True)
+    fallback = (
+        conflict
+        if scores.min() >= COMPETING
+        else (slot, native[:, slot] if slot is not None else None, False)
+    )
+    if reflected is None:
+        return fallback
+
+    other = unmirror_boxes(reflected)
+    alt, strength = choose_slot(other, 0, previous)
+    if strength.min() >= COMPETING:
+        return conflict
+    agreement = min(scores.max(), strength.max())
+    if agreement < COMPETING:
+        return fallback
+
+    proposed = int(scores.argmax())
+    a, b = native[:, proposed], other[:, proposed]
+    separation = np.linalg.norm(a[:, 1:3] - b[:, 1:3], axis=1)
+    if proposed != strength.argmax() or np.any(
+        separation > np.maximum(abs(a[:, 3]), abs(b[:, 3]))
+    ):
+        return conflict
+    if agreement < CONFIDENT or (slot is None and alt is None):
+        return fallback
+
+    # A forearm can trigger a second proposal that doesn't line up in
+    # stereo. Require both detectors to agree on the previously tracked
+    # palm and the independent pass to reject the apparent competitor.
+    if scores.min() >= COMPETING and not (
+        scores.min() < CONFIDENT
+        and strength.min() < 0.50
+        and extends_track(previous, proposed, a, b, native[:, 1 - proposed])
+    ):
+        return conflict
+
+    # Use detector channel 1 for both physical hands. Keep the track
+    # slot and coordinates in the original camera frame.
+    return proposed, a if proposed == 1 else b, False
 
 
 def fresh_prior(previous, last_ms, ms):
@@ -321,6 +427,33 @@ class Tracker:
             offsets[:, 0] *= -1
         return turn(offsets + center, -rotation) - [0, 80], confidence
 
+    def detect_pair(self, small, rot, previous):
+        def pair(flip):
+            left, right = (image[:, ::-1] for image in small) if flip else small
+            a = self.locate(left, rot)
+            if a is None or a[:, 0].max() < 0.4:
+                return None
+            b = self.locate(right, rot)
+            return None if b is None else np.stack([a, b])
+
+        detections = pair(False)
+        if detections is None:
+            return None, None, False
+        if rot == 0:
+            # A native channel 1 track already has the desired crop. For
+            # channel 0 retain the unreflected ambiguity and fallback checks.
+            check = previous is None or previous[0] == (0, 0)
+            reflected = (
+                pair(True)
+                if check and detections[:, :, 0].min(0).max() >= COMPETING
+                else None
+            )
+            return native_boxes(detections, reflected, previous)
+        slot, scores = choose_slot(detections, rot, previous)
+        if scores.min() >= COMPETING:
+            return None, None, True
+        return slot, detections[:, slot] if slot is not None else None, False
+
     def estimate(self, eyes, rotations, calibration, previous=None):
         # Consider only a single matching detector slot seen by both eyes.
         self.ambiguous = False
@@ -329,29 +462,18 @@ class Tracker:
         if any(image is None for image in small):
             return None, None
         for rot in rotations:
-            left = self.locate(small[0], rot)
-            if left is None or left[:, 0].max() < 0.4:
-                continue
-            right = self.locate(small[1], rot)
-            if right is None:
-                continue
-            detections = (left, right)
-            slot, scores = choose_slot(detections, rot, previous)
-            if scores.min() >= 0.75:
-                # A rotated view must not turn two strong hands into one.
-                self.ambiguous = True
+            slot, raw, self.ambiguous = self.detect_pair(small, rot, previous)
+            if self.ambiguous:
                 return None, None
             if slot is not None:
-                candidates.append((scores[slot], rot, slot, detections))
-                # Prefer a confident native camera view over a near-tie with
-                # a rotated crop. A stable orientation reduces depth jitter.
-                if rot == 0 and scores[slot] >= 0.90:
+                score = raw[:, 0].min()
+                candidates.append((score, rot, slot, raw))
+                if rot == 0 and score >= CONFIDENT:
                     break
         if not candidates:
             return None, None
-        score, rot, slot, detections = max(candidates, key=lambda x: x[0])
+        score, rot, slot, raw = max(candidates, key=lambda x: x[0])
 
-        raw = np.array([det[slot] for det in detections])
         boxes = align_boxes(raw, rot)
         priors = (None, None)
         if (
@@ -394,27 +516,24 @@ class Tracker:
                     )
             return pairs
 
-        result, coords = best_pair(hypotheses(boxes, priors, 1.0), verify)
-        # A missing skeleton or a stretched segment during an apparent
-        # separation merits a fresh fit from the detector boxes without
-        # previous landmarks. Try a wider crop only if both fits failed.
+        result, coords = best_pair(hypotheses(boxes, priors, 1.0), verify, priors)
+        # Refit a stretched digit without the temporal hint even when
+        # the fingertips appear close together.
         if (
             calibration is not None
             and result is not None
             and score >= 0.8
             and result[2] >= 0.35
-            and (
-                coords is None
-                or (
-                    np.linalg.norm(coords[4] - coords[8]) > 95
-                    and unstable_depth(coords)
-                )
-            )
         ):
-            alternative, retry = best_pair(hypotheses(raw, (None, None), 0.9), verify)
+            scale = refit_scale(coords, hinted=priors[0] is not None)
+            if scale is None:
+                return result, coords
+            alternative, retry = best_pair(
+                hypotheses(raw, (None, None), scale), verify, priors
+            )
             if coords is None and retry is None:
                 alternative, retry = best_pair(
-                    hypotheses(raw, (None, None), 1.10), verify
+                    hypotheses(raw, (None, None), 1.10), verify, priors
                 )
             if retry is not None and (coords is None or not unstable_depth(retry)):
                 return alternative, retry
@@ -442,6 +561,8 @@ def candidate_joints(result, calibration, rejected=None):
     span = np.linalg.norm(coords[5] - coords[17])
     if not 30 < span < 120:
         return reject("span")
+    if unstable_depth(coords, limit=1.25):
+        return reject("anatomy")
     return coords
 
 
@@ -479,8 +600,12 @@ def run():
             track.miss(tracker.ambiguous)
             print("ambiguous" if tracker.ambiguous else "none", flush=True)
             continue
-        if coords is None:
-            candidate_joints(result, calibration, rejected)
+        if (
+            coords is None
+            and candidate_joints(result, calibration, rejected) is not None
+        ):
+            # Valid geometry can still reverse the palm in a single frame.
+            rejected["orientation"] += 1
         ratios = aperture(result[4], result[5]) if coords is not None else None
         if coords is not None and ratios is None:
             rejected["foreshortened"] += 1

@@ -357,6 +357,27 @@ mod tests {
     }
 
     #[test]
+    fn marginal_pinch_then_tracking_loss_keeps_drag_stationary_until_confirmed() {
+        let mut c = dragging();
+        c.observe(210, Some(&pose(210, true, 0., 0.)), false);
+        let mut joints = *pose(245, true, -11., 6.).joints_mm();
+        joints[8][0] = joints[4][0] + 74.;
+        let marginal = Hand::from_mm(1, 245, joints)
+            .unwrap()
+            .with_aperture([0.628, 0.741, 0.424, 1.79])
+            .unwrap();
+        for (ms, hand, state) in [
+            (245, Some(marginal), Some(true)),
+            (280, None, None),
+            (315, Some(pose(315, true, -18., 12.)), None),
+            (350, Some(pose(350, true, -20., 12.)), Some(true)),
+        ] {
+            assert_eq!(c.observe(ms, hand.as_ref(), false), (state, [0; 3]));
+            assert!(c.down && c.board.grab.is_some());
+        }
+    }
+
+    #[test]
     fn freeze_rebases_drag_then_release_scores_exactly_once() {
         let mut c = dragging();
         c.observe(211, None, false);
