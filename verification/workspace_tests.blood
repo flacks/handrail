@@ -1,0 +1,169 @@
+// Abstract Myo command mode. Hold and sweep events stand for the completion
+// of the time and motion thresholds enforced in src/gestures.rs.
+namespace handrail_model
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Offline, Idle, Spreading, Armed, Carry, WaitForRest }
+
+@derive(Copy, Eq, Hash)
+priv enum Input { Connect, Disconnect, Stale, Rest, Spread, Hold, Fist, Left, Right, Expire }
+
+@derive(Copy, Eq, Hash)
+priv enum Command { Previous, Next, MovePrevious, MoveNext }
+
+@derive(Copy, Eq, Hash)
+priv struct Workspace {
+    priv phase: Phase
+    priv sent: Option<Command>
+    // Monitor the input history independently of the recognizer.
+    priv online: bool
+    priv spread_seen: bool
+    priv hold_seen: bool
+    priv commands: u8
+}
+
+@derive(Copy)
+priv struct WorkspaceModel {}
+
+impl verify.Named<Input> for WorkspaceModel {
+    fn action_name(_m: Self, e: Input) -> str {
+        match e {
+            .Connect => "connect",
+            .Disconnect => "disconnect",
+            .Stale => "stale IMU",
+            .Rest => "rest",
+            .Spread => "spread",
+            .Hold => "spread hold elapsed",
+            .Fist => "fist",
+            .Left => "left sweep",
+            .Right => "right sweep",
+            .Expire => "command window expired",
+        }
+    }
+}
+
+impl verify.Model<Workspace, Input> for WorkspaceModel {
+    fn init(_m: Self, mut out: Vec<Workspace>) {
+        out.push(Workspace {
+            phase: .Offline, sent: .None, online: false,
+            spread_seen: false, hold_seen: false, commands: 0u8,
+        })
+    }
+
+    fn actions(_m: Self, s: Workspace, mut out: Vec<Input>) {
+        if !s.online {
+            out.push(.Connect)
+        } else {
+            out.push(.Disconnect)
+            out.push(.Stale)
+            out.push(.Expire)
+        }
+        // Even while disconnected, consider arriving pose and motion events.
+        out.push(.Rest)
+        out.push(.Spread)
+        out.push(.Hold)
+        out.push(.Fist)
+        out.push(.Left)
+        out.push(.Right)
+    }
+
+    fn step(_m: Self, s: Workspace, e: Input) -> Option<Workspace> {
+        let next = s
+        next.sent = .None
+        if e is .Connect { next.online = true }
+        if e is .Disconnect { next.online = false }
+        if s.phase is .Offline {
+            if e is .Connect { next.phase = .Idle }
+            return .Some(next)
+        }
+        match e {
+            .Connect => return .None,
+            .Disconnect => next.phase = .Offline,
+            .Stale | .Rest => next.phase = .Idle,
+            .Spread => {
+                if s.phase is .Idle { next.phase = .Spreading }
+                if s.phase is .Carry { next.phase = .WaitForRest }
+            },
+            .Hold => {
+                if s.phase is .Spreading { next.phase = .Armed }
+            },
+            .Fist => {
+                if (s.phase is .Armed) || (s.phase is .Carry) {
+                    next.phase = .Carry
+                } else {
+                    next.phase = .WaitForRest
+                }
+            },
+            .Left | .Right => {
+                if s.phase is .Armed {
+                    next.sent = if e is .Left { .Some(.Previous) } else { .Some(.Next) }
+                }
+                if s.phase is .Carry {
+                    next.sent = if e is .Left { .Some(.MovePrevious) } else { .Some(.MoveNext) }
+                }
+                if next.sent is .Some(_) { next.phase = .WaitForRest }
+            },
+            .Expire => {
+                if !(s.phase is .Idle) { next.phase = .WaitForRest }
+            },
+        }
+
+        // This monitor sees inputs and outputs only. A duplicate spread does
+        // not replenish the one command allowed between rest or reset events.
+        match e {
+            .Disconnect | .Stale | .Rest => {
+                next.spread_seen = false
+                next.hold_seen = false
+                next.commands = 0u8
+            },
+            .Expire => {
+                next.spread_seen = false
+                next.hold_seen = false
+            },
+            .Spread => next.spread_seen = true,
+            .Hold => next.hold_seen = s.spread_seen,
+            _ => (),
+        }
+        if next.sent is .Some(_) { next.commands += 1u8 }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Workspace, mut broken: Vec<verify.FailureId>) {
+        if s.online == (s.phase is .Offline) {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("stream_state_disagrees")))
+        }
+        if s.commands > 1 {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("repeat_without_rest")))
+        }
+        if ((s.phase is .Armed) || (s.phase is .Carry) || (s.sent is .Some(_))) && !s.hold_seen {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("no_fresh_hold")))
+        }
+        if s.sent is .Some(_) && !(s.phase is .WaitForRest) {
+            broken.push(verify.FailureId.invariant("workspace", .Custom("missing_rearm_latch")))
+        }
+    }
+}
+
+test "workspace rearming and source loss preserve safety and all commands remain reachable" {
+    let sp = verify.spec<WorkspaceModel, Workspace, Input>(WorkspaceModel {})
+    let graph = sp.explore(.{ max_states: .Some(128u64), deadlock: true })
+    assert graph.is_exhausted()
+    assert graph.states_len() == 15u64
+    assert graph.generated_edges() == 133u64
+    let previous = false
+    let next = false
+    let carry_left = false
+    let carry_right = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) {
+            match s.sent {
+                .Some(.Previous) => previous = true,
+                .Some(.Next) => next = true,
+                .Some(.MovePrevious) => carry_left = true,
+                .Some(.MoveNext) => carry_right = true,
+                .None => (),
+            }
+        }
+    }
+    assert previous && next && carry_left && carry_right
+}

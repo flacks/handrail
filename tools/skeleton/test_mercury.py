@@ -1,0 +1,281 @@
+import unittest
+
+import mercury as m
+import numpy as np
+
+
+class ProjectionTest(unittest.TestCase):
+    def test_no_frames_or_wrong_stride(self):
+        for packet in (b"", bytes(640 * 240 * 2 - 1)):
+            with self.assertRaises(ValueError):
+                m.stereo(packet)
+        left, right = m.stereo(b"\x18\x7f" * (640 * 240))
+        self.assertEqual(left.shape, (240, 640))
+        self.assertTrue(np.all(left == 24))
+        self.assertTrue(np.all(right == 127))
+
+    def test_subpixel_peak_and_flat_map(self):
+        heat = np.zeros((21, 22, 22), dtype=np.float32)
+        heat[1:, 14, 6:8] = 1
+        xy, scores = m.peaks(heat)
+        np.testing.assert_allclose(xy[1:], np.tile([7.0, 14.5], (20, 1)))
+        self.assertEqual(scores[0], 0)
+
+    def test_camera_grid_survives_rotation(self):
+        xy = np.array([[120.0, 54.0], [507.0, 268.0]])
+        for rot in range(4):
+            np.testing.assert_allclose(m.turn(m.turn(xy, rot), -rot), xy, atol=0.0001)
+
+    def test_converging_rays_and_invalid_geometry(self):
+        # Ideal rectified pair with 40 mm baseline, f=300, object at 300 mm.
+        eye = {
+            "focal_length": 300,
+            "offset": [0, 0],
+            "rotation": [0, 0, 0],
+            "radial": [0] * 6,
+            "tangential": [0, 0],
+        }
+        cal = {"left": eye, "right": eye, "baseline_mm": 40.0}
+        l = np.tile([340.0, 240.0], (21, 1))
+        r = np.tile([300.0, 240.0], (21, 1))
+        pts = m.triangulate(l, r, cal)
+        np.testing.assert_allclose(pts, np.tile([0, 0, 300], (21, 1)), atol=0.0001)
+        self.assertIsNone(m.triangulate(l, l, cal))
+        self.assertIsNone(m.triangulate(r, l, cal))
+        self.assertIsNone(m.triangulate(l, r + [0, 50], cal))
+
+    def test_dark_frames_have_no_detections(self):
+        self.assertIsNone(m.normalize(np.full((160, 160), 20, dtype=np.float32)))
+
+    def test_weak_matches_cannot_become_3d_pinches(self):
+        eye = {
+            "focal_length": 300,
+            "offset": [0, 0],
+            "rotation": [0, 0, 0],
+            "radial": [0] * 6,
+            "tangential": [0, 0],
+        }
+        cal = {"left": eye, "right": eye, "baseline_mm": 40.0}
+        quality = np.full(21, 0.5)
+        left = np.column_stack([np.linspace(290, 390, 21), np.full(21, 240.0)])
+        result = ((2, 0), 0.9, 0.5, quality, left, left - [40, 0])
+        self.assertEqual(m.candidate_joints(result, cal).shape, (21, 3))
+        from collections import Counter
+
+        counts = Counter()
+        self.assertIsNone(m.candidate_joints(result, None, counts))
+        self.assertIsNone(m.candidate_joints((*result[:4], left, left), cal, counts))
+        self.assertIsNone(
+            m.candidate_joints((*result[:4], left - 500, left), cal, counts)
+        )
+        self.assertIsNone(
+            m.candidate_joints((*result[:4], left, left - [18, 0]), cal, counts)
+        )
+        quality[4] = np.nan
+        self.assertIsNone(m.candidate_joints(result, cal, counts))
+        self.assertEqual(
+            counts,
+            {"uncalibrated": 1, "stereo": 1, "outside": 1, "span": 1, "landmarks": 1},
+        )
+        quality[4] = 0.001
+        self.assertIsNone(m.candidate_joints(result, cal))
+
+
+class PinchTest(unittest.TestCase):
+    def test_secondary_weak_slot_does_not_hide_a_clear_stereo_match(self):
+        self.assertEqual(m.single_slot(np.array([0.46, 0.98])), 1)
+        self.assertEqual(m.single_slot(np.array([0.92, 0.55])), 0)
+        self.assertIsNone(m.single_slot(np.array([0.81, 0.94])))
+        self.assertIsNone(m.single_slot(np.array([0.47, 0.53])))
+        self.assertIsNone(m.single_slot(np.array([0.13, 0.3])))
+
+    def test_projected_pose_checks_both_eyes_relative_to_palm_length(self):
+        left = np.zeros((21, 2))
+        left[[4, 5, 8, 9]] = [[10, 90], [30, 90], [50, 90], [0, 100]]
+        left[[12, 16, 20], 1] = [152, 160, 170]
+        right = left.copy()
+        right[8] = [65, 90]
+        right[16, 1] = 132
+        a = m.aperture(left, right)
+        np.testing.assert_allclose(a, [0.4, 0.55, 0.2, 1.52])
+        np.testing.assert_allclose(m.aperture(2 * left + 25, right * 1.5), a)
+        right[9] = right[0]
+        self.assertIsNone(m.aperture(left, right))
+
+    def test_an_inconsistent_mirror_cannot_outvote_valid_depth(self):
+        result = ((0, 0), 0.97, 0.54, None, None, None)
+        invalid = ((0, 0), 0.97, 0.61, None, None, None)
+        hypotheses = [result, invalid]
+        calls = []
+
+        def verify(proposal):
+            calls.append(proposal)
+            return None if proposal is invalid else "valid"
+
+        chosen, value = m.best_pair(hypotheses, verify)
+        self.assertIs(chosen, result)
+        self.assertEqual(value, "valid")
+        self.assertEqual(calls, [invalid, result])
+        self.assertEqual(m.best_pair(hypotheses, lambda _: None), (invalid, None))
+        self.assertEqual(m.best_pair([], verify), (None, None))
+
+
+class MotionTest(unittest.TestCase):
+    def test_binned_stereo_crop_interpolates_and_preserves_mirror_and_rotation(self):
+        # The centre lies halfway between four pixel centres in this ramp.
+        row, col = np.indices((240, 640))
+        frame = (row + col).astype(np.uint8)
+        # Stay inside a single monotonic portion of the ramp.
+        centre = np.array([320.0, 320.0])
+        reference = m.sample_crop(frame, centre, 64.0, 0, False)
+        self.assertAlmostEqual(
+            reference[64, 64], 320 + 0.25 - 0.5 + 120 + 0.125 - 0.5 - 256
+        )
+        for rot in range(4):
+            for flip in (False, True):
+                actual = m.sample_crop(frame, centre, 64.0, rot, flip)
+                expected = np.rot90(reference, rot)
+                np.testing.assert_allclose(
+                    actual, expected[:, ::-1] if flip else expected
+                )
+        self.assertFalse(m.sample_crop(frame, [-80.0, -80.0], 32.0, 0, False).any())
+
+    def test_previous_landmarks_follow_the_current_crop_transform(self):
+        landmarks = np.tile([332.0, 210.0], (21, 1))
+        for rot in range(4):
+            for flip in (False, True):
+                centre = m.turn(np.array([[300.0, 285.0]]), rot)[0]
+                points = m.prior_input(landmarks, centre, 128.0, rot, flip)
+                self.assertEqual(points.shape, (1, 42))
+                self.assertEqual(points.dtype, np.float32)
+                relative = points.reshape(21, 2) * 64
+                if flip:
+                    relative[:, 0] *= -1
+                unrotated = m.turn(relative + centre, -rot) - [0, 80]
+                np.testing.assert_allclose(unrotated, landmarks)
+        self.assertIsNone(m.prior_input(landmarks, [570, 320], 64.0, 0, False))
+
+    def test_stereo_crop_matches_vertical_axis_preserving_disparity(self):
+        boxes = np.array([[0.95, 0.1, 0.12, 0.22], [0.9, -0.1, 0.16, 0.18]])
+        for rot in range(4):
+            adjusted = m.align_boxes(boxes, rot)
+            depth_axis = 2 if rot % 2 else 1
+            np.testing.assert_allclose(adjusted[:, depth_axis], boxes[:, depth_axis])
+            np.testing.assert_allclose(
+                adjusted[:, 3 - depth_axis], boxes[:, 3 - depth_axis].mean()
+            )
+            np.testing.assert_allclose(adjusted[:, 3], 0.20)
+
+    def test_recovery_uses_finger_geometry_and_never_the_desired_pose(self):
+        coords = np.zeros((21, 3))
+        coords[17, 0] = 60
+        coords[7, 2] = 75
+        coords[8, 2] = 88
+        self.assertTrue(m.unstable_depth(coords))
+        coords[7:9, 2] -= 57
+        self.assertFalse(m.unstable_depth(coords))
+        # Translating the thumb away as a whole doesn't change segment lengths.
+        coords[1:5, 0] += 120
+        self.assertFalse(m.unstable_depth(coords))
+
+    def test_slot_continuity_cannot_jump_to_another_hand(self):
+        points = np.tile([320.0, 240.0], (21, 1))
+        previous = ((0, 1), 0.97, 0.6, None, points, points)
+        proposals = np.array([[0.71, -0.4, 0.4, 0.16], [0.98, 0.01, 0.01, 0.15]])
+        self.assertIsNone(m.choose_slot([proposals] * 2, 0, None)[0])
+        self.assertEqual(m.choose_slot([proposals] * 2, 0, previous)[0], 1)
+        self.assertIsNone(m.choose_slot([proposals] * 2, 1, previous)[0])
+        proposals[0, 0] = 0.92
+        self.assertIsNone(m.choose_slot([proposals] * 2, 0, previous)[0])
+        proposals[0, 0] = 0.71
+        proposals[1, 1] = 0.5
+        self.assertIsNone(m.choose_slot([proposals] * 2, 0, previous)[0])
+
+    def test_capture_gap_keeps_only_a_recent_monotonic_prior(self):
+        key = object()
+        self.assertIsNone(m.fresh_prior(key, None, 100))
+        self.assertIsNone(m.fresh_prior(key, 80, 80))
+        self.assertIsNone(m.fresh_prior(key, 81, 80))
+        self.assertIs(m.fresh_prior(key, 80, 180), key)
+        self.assertIsNone(m.fresh_prior(key, 80, 181))
+
+
+class ContinuityTest(unittest.TestCase):
+    def palm(self, shift=0, slot=0):
+        xy = np.tile([300.0, 240.0], (21, 1))
+        xy[[5, 9, 13, 17], 0] += [-21, -7, 7, 21]
+        xy[0, 1] += 50
+        xyz = np.column_stack([xy - [300, 240], np.full(21, 260.0)])
+        xyz[:, 0] += shift
+        return ((0, slot), 0.94, 0.5, None, xy + shift, xy + shift - [20, 0]), xyz
+
+    def test_no_stale_hint_or_identity_renewal_from_missing_frames(self):
+        track = m.Track()
+        ident = track.accept(0, *self.palm())
+        self.assertIsNotNone(track.prior(35))
+        track.miss()
+        self.assertIsNone(track.prior(70))
+        track.miss()
+        self.assertEqual(track.accept(111, *self.palm(8)), ident)
+        track.miss()
+        self.assertNotEqual(track.accept(312, *self.palm(8)), ident)
+
+    def test_capture_skip_requires_a_match_and_no_competing_hand(self):
+        for variant in [
+            "near",
+            "other",
+            "far",
+            "depth",
+            "scale",
+            "right_eye",
+            "ambiguous",
+            "backwards",
+        ]:
+            with self.subTest(variant=variant):
+                track = m.Track()
+                ident = track.accept(50, *self.palm())
+                result, xyz = self.palm(5, int(variant == "other"))
+                if variant == "far":
+                    xyz[:, 0] += 65
+                if variant == "depth":
+                    xyz[:, 2] -= 65
+                if variant == "scale":
+                    xyz[5, 0] -= 40
+                if variant == "right_eye":
+                    result[5][:, 0] += 60
+                if variant == "ambiguous":
+                    track.miss(ambiguous=True)
+                new = track.accept(40 if variant == "backwards" else 170, result, xyz)
+                self.assertEqual(ident == new, variant == "near")
+
+    def test_both_returns_must_match_the_original_palm(self):
+        for interrupt in (True, False):
+            track = m.Track()
+            ident = track.accept(130, *self.palm())
+            track.miss()
+            self.assertEqual(track.accept(204, *self.palm(8)), ident)
+            if interrupt:
+                track.miss()
+            self.assertNotEqual(track.accept(241, *self.palm(34)), ident)
+        track = m.Track()
+        ident = track.accept(130, *self.palm())
+        track.miss()
+        self.assertEqual(track.accept(204, *self.palm(8)), ident)
+        self.assertNotEqual(track.accept(241, *self.palm(55)), ident)
+
+    def test_two_hands_block_rotated_reacquisition(self):
+        class Detector(m.Tracker):
+            def __init__(self):
+                pass
+
+            def locate(self, small, rotation):
+                if rotation == 2:
+                    return np.array([[0.91, 0, 0, 0.2], [0.89, 0.3, 0, 0.2]])
+                return None
+
+        detector = Detector()
+        image = np.arange(240 * 640, dtype=np.uint8).reshape(240, 640)
+        self.assertEqual(
+            detector.estimate([image, image], range(4), None), (None, None)
+        )
+        self.assertTrue(detector.ambiguous)

@@ -1,0 +1,200 @@
+# Handrail stereo controls
+
+On **ruin**, close other Handrail sessions and camera clients, then run the commands one at a time.
+
+```sh
+handrail --leap-probe
+handrail-skeleton --seconds 30
+```
+
+1. Hold one hand palm down, centred about 20–30 cm above the Leap. Spread the fingers until **Ready to pinch** appears.
+2. Bring thumb and index together, keeping the other fingers extended. Look for **Pinch candidate**. Keep touching for a moment, then open again to release and rearm.
+3. Repeat while moving your wrist slightly. A short interruption may show **Position frozen** followed by **Pinch resumed**. The hold timer continues through recovery.
+4. Take the hand away for half a second, then bring it back still pinched. The old gesture should be gone. Spread again to start another pinch.
+
+The preview prints the estimated 3D gap in millimetres and the larger of the two camera views' gaps in palm lengths. These quantities can disagree when one fingertip partly obscures another. A candidate represents an intentional closing motion. It cannot establish physical contact. The preview emits no desktop input and saves no images. The older calibrated 2D pointer is separate.
+
+The installed wrapper runs a local CPU worker with the models and lens parameters in `~/.local/share/handrail/mercury-37a8a81`. It uses Python packages currently in ruin's Nix store. A future store cleanup may require rebuilding that environment.
+
+## Practice in the sandbox
+
+Open **Handrail Sandbox** from the app launcher on ruin, or use one of these commands from a graphical terminal. The default duration is two minutes. A sensitivity of 70 worked well on the moving-hand replay.
+
+```sh
+handrail-skeleton --sandbox --gain 70
+handrail-skeleton --sandbox --myo --gain 70
+handrail-skeleton --sandbox --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir" --gain 70
+```
+
+- Spread until the white cursor appears. Aim for the mint puck and pinch to grab. Move it to the gold ring and open to score. The target moves after a successful drop. **R** resets the board and gesture. **Esc** or closing the window stops the trial.
+- Use `--gain` from 25 to 200 percent to adjust travel. For the tested desk orientation, decreasing camera X moves the cursor right and increasing camera Y moves it down. The sandbox and desktop mouse share this mapping. Use `--invert-x` to restore the previous horizontal direction or `--invert-y` to reverse vertical travel. On a desk, move parallel to the camera plane. Raising your hand changes depth and can disturb the fit.
+- The window receives positions, clutch mode and practice results over a private pipe. It never receives infrared images. Playback uses the original capture times and cannot enable the Myo or desktop output. The interactive replay can run slowly on a busy CPU.
+- With `--myo`, wear the unplugged band, wake it and wait for connection. Double-tap to engage (short pulse) or disengage (medium pulse). Relax between taps. Spread after engagement. Holding either wave pose for 120 ms enters scroll mode. Keep the tracked hand open, then move vertically and watch the scroll count. Release the wave and spread again for pointing. A stale IMU, lock, sync loss or disconnect disarms control.
+
+### Experimental COSMIC mouse
+
+Only after testing both sandbox modes, try the next command on an empty workspace with a disposable window. The default config must contain the armband address. Stop other controllers first.
+
+```sh
+handrail-skeleton --desktop --myo --gain 70 --seconds 30
+```
+
+The command creates a real relative mouse and starts disarmed. Engagement uses the same clutch and optical rules as practice. Pinch and open for left click or hold and move to drag. **Releasing a button on loss can still commit a click or drop.** Disarm with a Myo double-tap and use Ctrl+C to exit. Physical mouse buttons, focus and compositor acceleration affect behavior. The `handrail --workspaces` pilot remains separate.
+
+The controller verifies the pinned local, unlocked COSMIC Wayland session on seat0 at startup, before new presses and periodically during use. It rechecks the clutch and data age after verification. Session checks and event delivery are separate operations. If the controller stalls, the independent mouse owner attempts a button release after 180 ms without a heartbeat, then shuts down. Loss of control or Myo engagement also releases any held button. There is no keyboard injection in this path.
+
+### Motion and validation
+
+The wrist and four knuckles supply median displacement in two axes. A One Euro filter adapts to hand speed, with a 1.2 mm deadband. Motion pauses while the pinch is being confirmed and rebases on grab, release, recovery and ownership changes. This avoids playing back motion that occurred while tracking was unreliable. The same integer deltas drive the practice cursor and the opt-in mouse.
+
+Tests cover a full virtual pickup, frozen hold, resumed drag and scored release, along with interrupted control, delayed inference, partial output failure, a session change and a stalled output heartbeat. The moving recording was also replayed through the installed GTK window on an isolated Wayland output. New live hand movements, Myo recognition and real compositor delivery still need wearer validation.
+
+## Optional guided recording and offline replay
+
+**Only use `--record` if you want a file containing both infrared views and their surroundings.** Start with hands away. There is a three-second countdown, followed by eight four-second steps. Hold each pose until the next prompt. The terminal also shows what comes next.
+
+```sh
+trial="$XDG_RUNTIME_DIR/handrail-trial.ir"
+handrail-skeleton --record "$trial"
+handrail-skeleton --replay "$trial"
+```
+
+Choose a new filename each time. The recorder creates a private file with mode 0600 and refuses to overwrite it. Allow about 320 MiB of free space. Remove recordings when they're no longer needed. The example uses the user's temporary runtime directory. No upload is involved.
+
+Replay uses the original timestamps, runs the same worker and gesture rules without opening the camera, and reports the duration of the recording. It does not measure live inference latency. Original 16-second trials use the same format. A `handrail-1` header specifies the device, geometry and stereo layout. Each frame stores the monotonic millisecond offset and sequence as two little-endian 64-bit integers, then 307,200 interleaved infrared bytes.
+
+## Reading the results
+
+| Result                           | Interpretation                                                                                            |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Few processed pairs              | Check the probe first. Inference skips frames while busy.                                                 |
+| Few paired detections            | The two eyes must agree on a detector slot. Centre one hand and try changing its distance or orientation. |
+| `uncalibrated`                   | The model directory lacks lens.json.                                                                      |
+| `landmarks`                      | The joint peaks are too weak, including at the wrist or fingertips needed for a pinch.                    |
+| `outside`                        | At least one joint fell off an image.                                                                     |
+| `stereo`                         | Rays disagree vertically or imply implausible depth.                                                      |
+| `span`                           | Width across the four fingers is implausible.                                                             |
+| `foreshortened`                  | The wrist and middle knuckle are too close in an image to estimate hand scale.                            |
+| Usable skeleton                  | All 21 positions passed geometry checks and the sample was fresh.                                         |
+| Position frozen                  | A held pinch lost reliable tracking. Position updates stop during the search.                             |
+| Pinch resumed                    | Two fresh observations matched the old pinch. This continues one candidate.                               |
+| Pinch cancelled or Tracking lost | The gesture is cleared. Spread again to rearm.                                                            |
+
+## Holding a pinch while moving
+
+The tracker measures new landmarks in both images for every accepted sample. It gives the model a hint from the last verified hand when the same detector slot stays nearby in both views. The worker transforms the previous positions into the new crop, including rotation and reflection. When the track is lost, time goes backwards, or the gap exceeds 100 ms, that hint expires. A weak second proposal cannot claim an existing track. Competing strong detections block acquisition.
+
+Both views use a common vertical crop position and scale. Bilinear sampling reduces abrupt pixel changes during motion. The distance between corresponding horizontal positions is preserved for depth. When a strong detection fails geometry checks the worker tries an independent fit without the hint. It also tries this if the apparent gap exceeds 95 mm and a short finger segment looks implausibly long relative to the hand width. Old joint positions never substitute for a missing observation.
+
+Each eye uses the projected distance from wrist to middle knuckle as one palm length. Both eyes must show an extended hand with a gap of at least 0.85 palm lengths for 60 ms to arm. Closing requires both gaps at or below 0.62 for 40 ms, the thumb near the index knuckle, at least two other fingers extended in each view and a 3D gap at most 65 mm.
+
+The preview now reports the hold duration and distinguishes a release from a tracking reset. A clear opening in both eyes releases immediately. During a held pinch, ambiguous opening or loss of finger extension needs 50 ms of evidence. Conflicting depth alone needs 180 ms. These durations apply only to fresh, valid observations of the same hand. The millimetre estimate still jumps when fingertips overlap, so use the printed gesture state to judge a hold.
+
+## Recovering a held pinch
+
+Only an established optical pinch can survive a brief tracking gap. A missed pair clears any partial attempt to arm or start a pinch. When a hold loses a frame or capture skips more than 100 ms, the preview pauses position updates. It makes no movement prediction and counts neither missing frames nor the first provisional match as usable.
+
+The worker searches afresh without a stale landmark hint. Both returning observations must match the same pre-loss detector orientation and slot. It checks the median displacement of the wrist and four knuckles in 3D and in each camera view. Displacement is limited to three quarters of the old palm width, capped at 45 mm in space and 40 pixels per view. Palm width can change by up to 30%. This geometry is a heuristic. A similar hand in the same location could still fool it.
+
+Both fresh observations must show the extended fingers and a closed pinch within **200 ms of the last reliable closure**. A clear opening, competing strong detections, a different track, a stale skeleton or expiry cancels the hold. A single tight projected pinch with inconsistent depth can preserve the old deadline but cannot extend it or confirm a return. The two returns must be at most 100 ms apart. A successful return preserves the original start time and adds one recovery to the summary.
+
+Live mode includes inference time in the deadline. Replay uses the saved capture clock. The controller polls the clock and clutch during capture and inference waits. An expired hold cancels even if no further camera frame arrives. The independent desktop watchdog protects against a stalled controller.
+
+## Replay results on ruin
+
+The second guided recording included hand movement during and between pinches. Run the following while these private samples are still in the runtime directory.
+
+```sh
+handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-pinch.ir"
+handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir"
+```
+
+| Recording                      | Usable frames before | Usable frames after | Pinch candidates after |
+| ------------------------------ | -------------------: | ------------------: | ---------------------: |
+| First take, 16 s               |            338 / 432 |           338 / 432 |                      3 |
+| Moving hand, 32 s              |            632 / 868 |           659 / 868 |                      3 |
+| Moving hand, every other frame |                    — |           330 / 434 |                      3 |
+
+The totals include deliberate empty-camera periods. The moving take had 21 losses followed by reacquisition before the final withdrawal. The updated tracker kept a single continuous track from 5.20 to 29.53 seconds and released on each opening. The three holds ran from 9.51 to 13.97 s, 16.81 to 20.87 s and 24.85 to 29.06 s. A separate 118-frame stress test started closed and included left and right camera occlusion and swapped views. It produced zero candidates.
+
+### Deliberate interruptions
+
+These tests streamed altered frames directly to offline replay on ruin. The source files stayed unchanged. The five short gaps below all resumed without another pinch candidate and released at the original times. Each window includes the start and excludes the end.
+
+| Take   | Interval in ms | Interruption                   |
+| ------ | -------------- | ------------------------------ |
+| First  | 5650–5720      | Both views blank               |
+| First  | 6190–6230      | Left view blank                |
+| Moving | 10620–10690    | Right view blank               |
+| Moving | 11890–11950    | Both views blank               |
+| Moving | 12860–12930    | Skip frames, retain timestamps |
+
+For a wider check, blank both views for 68 ms in separate replays of the moving take. Each clip starts at the indicated capture time and runs until 350 ms after the interruption starts.
+
+| Clip start in ms | Resumed at these interruption starts in ms | Cancelled at these starts in ms |
+| ---------------- | ------------------------------------------ | ------------------------------- |
+| 8720             | 10120, 11350, 12280, 13300                 | —                               |
+| 15700            | 19020                                      | 17200, 18100, 20250             |
+| 23700            | 25250, 26230, 28400                        | 27100                           |
+
+That gives 13 recoveries in 17 short interruptions. The four misses involved displacement, unreliable depth or insufficient fresh observations before expiry. Separate trials with a 340 ms blackout, an open hand on return and an abrupt 50-pixel shift all cancelled the old hold.
+
+Both takes informed the changes. The results measure replay behavior only. Before connecting clicks, check natural movement, reaching, typing, other fingers, lighting changes and different wrist angles on new live trials. Measure misses and unintentional candidates separately.
+
+## Reproduce from the repository root
+
+Use the project's Rust build environment, Git LFS, Python with NumPy and ONNX Runtime, and the original f182:0003 camera. On ruin the worker ran under Python 3.14 with NumPy 2.5.4 and ONNX Runtime 1.27.1. Create a separate model directory for a new setup.
+
+```sh
+set -eu
+umask 077
+lab="$HOME/.local/share/handrail/mercury-test"
+GIT_LFS_SKIP_SMUDGE=1 git clone https://gitlab.freedesktop.org/monado/utilities/hand-tracking-models.git "$lab"
+git -C "$lab" lfs install --local
+GIT_LFS_SKIP_SMUDGE=1 git -C "$lab" checkout 37a8a81bc8f433ac6cbdf2471909d2bac74beca1
+git -C "$lab" lfs pull -I 'grayscale_detection_160x160.onnx,grayscale_keypoint_jan18.onnx'
+(cd "$lab" && sha256sum -c - <<'SUMS'
+1f1a039a266e13dc186bb884430ebd9c8216bdda680ab08a533d4c671f27ed36  grayscale_detection_160x160.onnx
+40c0daa598cedb993b54fff17685231b7465d6db342656c401b01c2029efd1d5  grayscale_keypoint_jan18.onnx
+SUMS
+)
+cp tools/skeleton/mercury.py tools/skeleton/sandbox.py "$lab/"
+(cd tools/skeleton && python3 -B -m unittest test_mercury calibration)
+cargo test --locked --example leap_skeleton
+cargo run --locked --release --example leap_skeleton -- --lab "$lab" --seconds 20
+```
+
+The visual window also needs GTK 4, PyGObject with Cairo support and Pycairo in the same Python environment, with GI typelibs matching the installed GTK and GLib. Run `(cd tools/skeleton && python3 -B -m unittest test_sandbox)` for the window drawing tests. Add `--sandbox` to the example invocation to open the practice window.
+
+Without calibration the last command can only show paired detections. On ruin reuse its existing directory for this particular camera by passing `--lab "$HOME/.local/share/handrail/mercury-37a8a81"` or use the installed wrapper.
+
+## Read calibration on a different unit
+
+Lens data is per camera. Stop all camera clients first. With one original Leap attached, try the normal V4L2 controls. Use the same shell and lab directory as above.
+
+```sh
+(cd tools/skeleton && python3 -B -c 'import calibration,json; print(json.dumps(calibration.read_calibration()))') > "$lab/lens.json.new" && mv "$lab/lens.json.new" "$lab/lens.json"
+```
+
+On ruin the kernel returned a constant 76 for saturation, similar to [LeapUVC issue 13](https://github.com/leapmotion/leapuvc/issues/13). In that case use the fallback below with libusb development headers and access to the specific USB device. It briefly detaches the kernel driver from the camera control interface, reads the selectors twice in opposite directions, restores the selector and releases the interface. Do not run this during capture. Check the camera is back afterwards. No firmware update is involved.
+
+```sh
+set -eu
+umask 077
+node=/dev/v4l/by-id/usb-Leap_Motion_Leap_Motion_Controller-video-index0
+usb=/sys/class/video4linux/$(basename "$(readlink -f "$node")")/device/..
+test "$(cat "$usb/idVendor"):$(cat "$usb/idProduct")" = f182:0003
+cc -O2 -Wall -Wextra -o "$lab/read_calibration" tools/skeleton/read_calibration.c $(pkg-config --cflags --libs libusb-1.0)
+"$lab/read_calibration" "$(cat "$usb/busnum")" "$(cat "$usb/devnum")" > "$lab/lens-record"
+(cd tools/skeleton && python3 -B -c 'import calibration,json,sys; print(json.dumps(calibration.decode_calibration(sys.stdin.buffer.read())))') < "$lab/lens-record" > "$lab/lens.json.new"
+mv "$lab/lens.json.new" "$lab/lens.json"
+rm "$lab/lens-record"
+```
+
+The reader checks agreement and plausible intrinsics. It does not validate a vendor checksum. The unit on ruin returned a 40 mm baseline and focal lengths around 143 pixels at a 640 × 480 reference size. The inverse lens model in [mercury.py](mercury.py) is experimental. Test known distances and orientations before treating any position as accurate.
+
+## Design and sources
+
+[The Rust example](../../examples/leap_skeleton.rs) accepts only complete stereo frames and passes a new frame over a private pipe when the worker is ready. The Rust example and Python worker must be updated together. Their private `stereo-3` protocol passes capture time before the pixels and distinguishes competing hands from ordinary misses. The recording format is unchanged. Python separates the interleaved infrared views, searches four orientations, tests mirrored crops and triangulates landmarks. [The preview state machine](hand.rs) uses capture time and a single hand identity. The 2D pointer path is separate.
+
+The camera control layout is described in [LeapUVC](https://github.com/leapmotion/leapuvc/blob/master/Python/leapuvc.py). The tracker uses [Collabora and Monado's Mercury models](https://gitlab.freedesktop.org/monado/utilities/hand-tracking-models) with reference to [Monado's model code](https://gitlab.freedesktop.org/monado/monado/-/blob/main/src/xrt/tracking/hand/mercury/hg_model.cpp) and [OpenLeap's desk-camera experiments](https://github.com/julianjc84/OpenLeap/blob/dd7ccdc4a88df313645f69a230aad094d33566ee/tracking/FINDINGS.md). The desk view differs from the head-mounted perspective the models were designed for. This experiment uses its own crop and stereo geometry. Model files and proprietary software are excluded from this repository.

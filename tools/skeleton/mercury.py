@@ -1,0 +1,499 @@
+"""IR stereo lab using Monado's open Mercury models. No desktop input."""
+
+import sys
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+
+
+def stereo(packet):
+    """YUYV is just the container. Even and odd bytes are the two IR eyes."""
+    pixels = np.frombuffer(packet, np.uint8).reshape(240, 640, 2)
+    return pixels[:, :, 0], pixels[:, :, 1]
+
+
+def normalize(src):
+    values = src.astype(np.float32)
+    spread = values.std()
+    if spread < 1:
+        return None
+    return ((values - values.mean()) * (0.25 / spread) + 0.5)[None, None]
+
+
+def peaks(heat):
+    """Refine each model peak with a local, positive-weight centroid."""
+    n, h, w = heat.shape
+    y, x = np.divmod(heat.reshape(n, -1).argmax(1), w)
+    py, px = np.ogrid[:h, :w]
+    local = (abs(px - x[:, None, None]) <= 3) & (abs(py - y[:, None, None]) <= 3)
+    weights = np.maximum(0, heat) * local
+    sums = weights.sum((1, 2)).clip(min=1e-8)
+    xy = np.stack(
+        [(weights * axis).sum((1, 2)) / sums + 0.5 for axis in (px, py)], axis=1
+    )
+    return xy, heat.max((1, 2))
+
+
+def turn(points, quarter_turns):
+    """Rotate coordinates in a 640-pixel square around its centre."""
+    for _ in range(quarter_turns % 4):
+        points = np.stack([points[:, 1], 640 - points[:, 0]], axis=1)
+    return points
+
+
+def rays(points, eye):
+    """Experimental central-field inverse lens map, in 640 x 480 coordinates."""
+    x, y = ((points - [320, 240] - eye["offset"]) / eye["focal_length"]).T
+    r = x * x + y * y
+    a, b, c, d, e, f = eye["radial"]
+    scale = (1 + r * (a + r * (b + r * c))) / (1 + r * (d + r * (e + r * f)))
+    p, q = eye["tangential"]
+    u = x * scale - 2 * p * x * y - q * (r + 2 * x * x)
+    v = y * scale - 2 * q * x * y - p * (r + 2 * y * y)
+    i, j, k = eye["rotation"]
+    skew = np.array([[0, -k, j], [k, 0, -i], [-j, i, 0]])
+    rot = np.linalg.solve(np.eye(3) + skew, np.eye(3) - skew)
+    axes = np.stack([u, v, np.ones_like(u)], axis=1) @ rot.T
+    return axes[:, :2] / axes[:, 2:]
+
+
+def triangulate(left, right, calibration):
+    """Reject inconsistent pairs. Never substitute estimated depth for a lost joint."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a, b = (
+            rays(xy, calibration[eye]) for xy, eye in [(left, "left"), (right, "right")]
+        )
+        depth = calibration["baseline_mm"] / (a[:, 0] - b[:, 0])
+        error = np.abs(a[:, 1] - b[:, 1]) * depth
+        if not np.all((depth > 60) & (depth < 700) & (error < 18)):
+            return None
+        return np.column_stack([(a + b) * (depth[:, None] * 0.5), depth])
+
+
+def single_slot(scores):
+    # A weak second proposal is common near a forearm. Do not select between
+    # two plausible hands or let one eye compensate for a miss in the other.
+    slot = int(scores.argmax())
+    best, other = scores[slot], scores[1 - slot]
+    if best >= 0.4 and (other < 0.4 or (best >= 0.8 and best - other >= 0.30)):
+        return slot
+    return None
+
+
+def aperture(left, right):
+    """Measure closure separately in the two square-pixel image planes.
+
+    The wrist-to-middle-knuckle length supplies a scale for each view. Keep
+    the less convincing view of each cue. No assumed hand size or depth.
+    """
+    gap = []
+    thumb = []
+    extension = []
+    for eye in (left, right):
+        length = np.linalg.norm(eye[9] - eye[0])
+        if not np.isfinite(length) or length < 8:
+            return None
+        gap.append(np.linalg.norm(eye[4] - eye[8]) / length)
+        thumb.append(np.linalg.norm(eye[4] - eye[5]) / length)
+        fingers = np.linalg.norm(eye[[12, 16, 20]] - eye[0], axis=1)
+        extension.append(np.median(fingers) / length)
+    return min(gap), max(gap), max(thumb), min(extension)
+
+
+def unstable_depth(coords):
+    # A disparity error can stretch one short finger segment nearly across
+    # the palm. Rank a second solution by anatomy, never by pinch distance.
+    width = np.linalg.norm(coords[5] - coords[17])
+    lengths = np.linalg.norm(coords[[3, 6, 7]] - coords[[4, 7, 8]], axis=1)
+    return lengths.max() > 0.8 * width
+
+
+def best_pair(hypotheses, verify):
+    """Try both mirror hypotheses in order, retaining the best rejection for reporting."""
+    if not hypotheses:
+        return None, None
+    ranked = sorted(hypotheses, key=lambda result: result[2], reverse=True)
+    for proposal in ranked:
+        coords = verify(proposal)
+        if coords is not None:
+            return proposal, coords
+    return ranked[0], None
+
+
+def sample_crop(frame, center, edge, rotation, flip):
+    """Bilinear sampling at pixel centres, with zero padding beyond either edge."""
+    line = (np.arange(128) - 63.5) * edge / 128
+    # Quarter turns either swap the axes or reflect them. Each source axis
+    # therefore needs only a 128-element lookup, even for the rotated views.
+    x, y = turn(np.column_stack((line, line)) + center, -rotation).T
+    x, y = x - 0.5, (y - 80) / 2 - 0.5
+    ix, iy = np.floor(x).astype(int), np.floor(y).astype(int)
+    wx = (x - ix).astype(np.float32)
+    wy = (y - iy).astype(np.float32)[:, None]
+
+    def sample(col, row):
+        valid = (col >= 0) & (col < 640) & ((row >= 0) & (row < 240))[:, None]
+        return frame[row.clip(0, 239)[:, None], col.clip(0, 639)] * valid
+
+    top = sample(ix, iy) * (1 - wx) + sample(ix + 1, iy) * wx
+    bottom = sample(ix, iy + 1) * (1 - wx) + sample(ix + 1, iy + 1) * wx
+    image = top * (1 - wy) + bottom * wy
+    if rotation % 2:
+        image = image.T
+    return image[:, ::-1] if flip else image
+
+
+def prior_input(landmarks, center, edge, rotation, flip):
+    """Reproject last frame's measured landmarks into the new 128 px crop."""
+    points = (turn(landmarks + [0, 80], rotation) - center) * (2 / edge)
+    if not np.isfinite(points).all() or abs(points).max() >= 1.25:
+        return None
+    if flip:
+        points[:, 0] *= -1
+    return points.astype(np.float32).reshape(1, 42)
+
+
+def align_boxes(boxes, rotation):
+    """Match crop scale and vertical position across views. Retain horizontal disparity."""
+    adjusted = boxes.copy()
+    vertical = 1 if rotation % 2 else 2
+    adjusted[:, vertical] = boxes[:, vertical].mean()
+    adjusted[:, 3] = boxes[:, 3].mean()
+    return adjusted
+
+
+def nearby(boxes, rotation, old_points):
+    # Reject a jump in either image before asking the model for any
+    # continuation. Use the projected hand extent rather than wrist depth.
+    for box, points in zip(boxes, old_points):
+        xy = turn(points + [0, 80], rotation)
+        center = (xy.max(0) + xy.min(0)) * 0.5
+        if np.linalg.norm(center - (box[1:3] + 1) * 320) > abs(box[3]) * 320:
+            return False
+    return True
+
+
+def choose_slot(detections, rotation, previous):
+    scores = np.minimum(detections[0][:, 0], detections[1][:, 0])
+    slot = single_slot(scores)
+    if slot is None and previous is not None and previous[0][0] == rotation:
+        # Continue a strong track past a weaker, spatially distinct proposal.
+        # Never use this rule for initial acquisition or competing strong hands.
+        old = previous[0][1]
+        other = 1 - old
+        if (
+            scores[old] >= 0.90
+            and scores[other] < 0.75
+            and nearby([d[old] for d in detections], rotation, previous[4:6])
+            and not nearby([d[other] for d in detections], rotation, previous[4:6])
+        ):
+            slot = old
+    return slot, scores
+
+
+def fresh_prior(previous, last_ms, ms):
+    """Use capture time even during offline replay. Match Rust's 100 ms limit."""
+    if last_ms is None or not 0 < ms - last_ms <= 100:
+        return None
+    return previous
+
+
+def same_palm(old, new, limit):
+    """Compare the wrist and four knuckles. Occluded fingertips move independently."""
+    before, after = (p[[0, 5, 9, 13, 17]] for p in (old, new))
+    width = np.linalg.norm(before[1] - before[-1])
+    span = np.linalg.norm(after[1] - after[-1])
+    delta = np.linalg.norm(after - before, axis=1)
+    return (
+        width > 0
+        and 0.7 * width <= span <= 1.3 * width
+        and np.median(delta) <= min(limit, 0.75 * width)
+    )
+
+
+class Track:
+    """Keep a short identity reference separate from the model's frame hint."""
+
+    def __init__(self):
+        self.identity = 0
+        self.latest = None
+        self.anchor = None
+
+    def prior(self, ms):
+        if self.latest is None:
+            return None
+        last_ms, result, _ = self.latest
+        return fresh_prior(result, last_ms, ms)
+
+    def miss(self, ambiguous=False):
+        self.anchor = None if ambiguous else self.anchor or self.latest
+        self.latest = None
+
+    def matches(self, ms, result, coords):
+        reference = self.anchor or self.latest
+        if reference is None:
+            return False
+        last_ms, last_result, last_coords = reference
+        if last_result[0] != result[0] or not 0 < ms - last_ms <= 200:
+            return False
+        if np.linalg.norm(last_coords[0] - coords[0]) > 75:
+            return False
+        if self.anchor is None:
+            return True
+        # Compare both confirmations to the same pre-loss hand. The first
+        # return cannot move the search area or buy more time.
+        return (
+            same_palm(last_coords, coords, 45)
+            and same_palm(last_result[4], result[4], 40)
+            and same_palm(last_result[5], result[5], 40)
+        )
+
+    def accept(self, ms, result, coords):
+        if self.prior(ms) is None:
+            self.miss()
+        if not self.matches(ms, result, coords):
+            self.identity += 1
+            self.anchor = None
+        elif self.latest is not None:
+            # Two consecutive fresh observations have now matched.
+            self.anchor = None
+        self.latest = (ms, result, coords)
+        return self.identity
+
+
+class Tracker:
+    def __init__(self, folder):
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        self.detector, self.landmarks = (
+            ort.InferenceSession(
+                str(folder / f"grayscale_{tag}.onnx"),
+                opts,
+                providers=["CPUExecutionProvider"],
+            )
+            for tag in ["detection_160x160", "keypoint_jan18"]
+        )
+
+    @staticmethod
+    def downsample(frame):
+        # Restore square-pixel geometry by accounting for vertical binning.
+        # Binning 4 columns by 2 rows produces a 160 x 120 detector input.
+        if np.ptp(frame[1:-1]) < 8:
+            return None
+        small = frame.reshape(120, 2, 160, 4).mean((1, 3), dtype=np.float32)
+        return np.pad(small, ((20, 20), (0, 0)))
+
+    def locate(self, small, rotation):
+        tensor = normalize(np.rot90(small, rotation))
+        if tensor is None:
+            return None
+        outputs = self.detector.run(
+            ["hand_exists", "cx", "cy", "size"], {"inputImg": tensor}
+        )
+        return np.column_stack([output[0] for output in outputs])
+
+    def pose(self, crop, rotation, flip, prior):
+        image, center, edge = crop
+        tensor = normalize(image[:, ::-1] if flip else image)
+        if tensor is None:
+            return None
+        keys = (
+            prior_input(prior, center, edge, rotation, flip)
+            if prior is not None
+            else None
+        )
+        heat = self.landmarks.run(
+            ["heatmap_xy"],
+            {
+                "inputImg": tensor,
+                "lastKeypoints": keys
+                if keys is not None
+                else np.zeros((1, 42), np.float32),
+                "useLastKeypoints": np.array([keys is not None], np.float32),
+            },
+        )[0][0]
+        xy, confidence = peaks(heat)
+        offsets = (xy / heat.shape[-1] - 0.5) * edge
+        if flip:
+            offsets[:, 0] *= -1
+        return turn(offsets + center, -rotation) - [0, 80], confidence
+
+    def estimate(self, eyes, rotations, calibration, previous=None):
+        # Consider only a single matching detector slot seen by both eyes.
+        self.ambiguous = False
+        candidates = []
+        small = [self.downsample(eye) for eye in eyes]
+        if any(image is None for image in small):
+            return None, None
+        for rot in rotations:
+            left = self.locate(small[0], rot)
+            if left is None or left[:, 0].max() < 0.4:
+                continue
+            right = self.locate(small[1], rot)
+            if right is None:
+                continue
+            detections = (left, right)
+            slot, scores = choose_slot(detections, rot, previous)
+            if scores.min() >= 0.75:
+                # A rotated view must not turn two strong hands into one.
+                self.ambiguous = True
+                return None, None
+            if slot is not None:
+                candidates.append((scores[slot], rot, slot, detections))
+                # Prefer a confident native camera view over a near-tie with
+                # a rotated crop. A stable orientation reduces depth jitter.
+                if rot == 0 and scores[slot] >= 0.90:
+                    break
+        if not candidates:
+            return None, None
+        score, rot, slot, detections = max(candidates, key=lambda x: x[0])
+
+        raw = np.array([det[slot] for det in detections])
+        boxes = align_boxes(raw, rot)
+        priors = (None, None)
+        if (
+            previous is not None
+            and previous[0] == (rot, slot)
+            and nearby(boxes, rot, previous[4:6])
+        ):
+            priors = previous[4:6]
+
+        def verify(proposal):
+            return candidate_joints(proposal, calibration)
+
+        def hypotheses(source, hints, scale):
+            # Both mirror hypotheses use identical sample locations.
+            crops = []
+            for image, box in zip(eyes, source.copy()):
+                box[3] *= scale
+                _, cx, cy, size = box
+                edge = np.clip(abs(size) * 640 * 1.60, 48, 620)
+                center = np.array([cx + 1, cy + 1]) * 320
+                crops.append(
+                    (sample_crop(image, center, edge, rot, False), center, edge)
+                )
+            pairs = []
+            for flip in (False, True):
+                pair = [
+                    self.pose(crop, rot, flip, hint) for crop, hint in zip(crops, hints)
+                ]
+                if all(v is not None for v in pair):
+                    quality = np.minimum(pair[0][1], pair[1][1])
+                    pairs.append(
+                        (
+                            (rot, slot),
+                            score,
+                            quality.mean(),
+                            quality,
+                            pair[0][0],
+                            pair[1][0],
+                        )
+                    )
+            return pairs
+
+        result, coords = best_pair(hypotheses(boxes, priors, 1.0), verify)
+        # A missing skeleton or a stretched segment during an apparent
+        # separation merits a fresh fit from the detector boxes without
+        # previous landmarks. Try a wider crop only if both fits failed.
+        if (
+            calibration is not None
+            and result is not None
+            and score >= 0.8
+            and result[2] >= 0.35
+            and (
+                coords is None
+                or (
+                    np.linalg.norm(coords[4] - coords[8]) > 95
+                    and unstable_depth(coords)
+                )
+            )
+        ):
+            alternative, retry = best_pair(hypotheses(raw, (None, None), 0.9), verify)
+            if coords is None and retry is None:
+                alternative, retry = best_pair(
+                    hypotheses(raw, (None, None), 1.10), verify
+                )
+            if retry is not None and (coords is None or not unstable_depth(retry)):
+                return alternative, retry
+        return result, coords
+
+
+def candidate_joints(result, calibration, rejected=None):
+    def reject(reason):
+        if rejected is not None:
+            rejected[reason] += 1
+
+    _, _, mean, quality, left, right = result
+    # Keep weak landmarks observable as a paired detection, never as a pinch.
+    if calibration is None:
+        return reject("uncalibrated")
+    if not (
+        np.isfinite(quality).all() and mean >= 0.18 and quality[[0, 4, 8]].min() >= 0.13
+    ):
+        return reject("landmarks")
+    if not all(np.all((p >= 0) & (p < [640, 480])) for p in (left, right)):
+        return reject("outside")
+    coords = triangulate(left, right, calibration)
+    if coords is None:
+        return reject("stereo")
+    span = np.linalg.norm(coords[5] - coords[17])
+    if not 30 < span < 120:
+        return reject("span")
+    return coords
+
+
+def run():
+    import json
+
+    lens = Path("lens.json")
+    calibration = json.loads(lens.read_text()) if lens.exists() else None
+    if calibration is None:
+        print("Missing lens.json. Reporting paired detections only.", file=sys.stderr)
+    tracker = Tracker(Path("."))
+    track = Track()
+    rejected = Counter()
+    print("ready stereo-3", flush=True)
+    while True:
+        timestamp = sys.stdin.buffer.read(8)
+        if not timestamp:
+            if rejected:
+                print(
+                    "Rejected paired detections",
+                    *[f"{reason}={count}" for reason, count in rejected.most_common()],
+                    file=sys.stderr,
+                )
+            return
+        if len(timestamp) != 8:
+            raise ValueError("Incomplete capture timestamp")
+        ms = int.from_bytes(timestamp, "little")
+        previous = track.prior(ms)
+        packet = sys.stdin.buffer.read(307200)
+        rotations = range(4) if previous is None else [previous[0][0]]
+        result, coords = tracker.estimate(
+            stereo(packet), rotations, calibration, previous
+        )
+        if result is None:
+            track.miss(tracker.ambiguous)
+            print("ambiguous" if tracker.ambiguous else "none", flush=True)
+            continue
+        if coords is None:
+            candidate_joints(result, calibration, rejected)
+        ratios = aperture(result[4], result[5]) if coords is not None else None
+        if coords is not None and ratios is None:
+            rejected["foreshortened"] += 1
+        if coords is None or ratios is None:
+            track.miss()
+            print("pair", flush=True)
+            continue
+        identity = track.accept(ms, result, coords)
+        print("xyz", identity, *coords.ravel(), *ratios, flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except KeyboardInterrupt:
+        pass

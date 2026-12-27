@@ -1,0 +1,120 @@
+// Reduced model of Handrail's default Myo bindings in commit 889d369.
+// FistHeld represents the timer firing, assuming successful delivery of each button event.
+// Observing a spread while mouse mode is off is intentional for calibration.
+namespace handrail_model
+
+@derive(Copy, Eq, Hash)
+priv struct State {
+    priv online: bool
+    priv mouse: bool
+    priv held: bool
+    priv engaged: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Event { FistHeld, Spread, Rest, Disconnect, DisableSource, Connect, EnableMouse, DisableMouse }
+
+@derive(Copy)
+priv struct Policy {
+    priv release_drag: bool
+    priv clear_engagement: bool
+}
+
+impl verify.Named<Event> for Policy {
+    fn action_name(_m: Self, e: Event) -> str {
+        match e {
+            .FistHeld => "fist held",
+            .Spread => "spread",
+            .Rest => "rest",
+            .Disconnect => "disconnect",
+            .DisableSource => "disable source",
+            .Connect => "connect",
+            .EnableMouse => "enable mouse",
+            .DisableMouse => "disable mouse",
+        }
+    }
+}
+
+impl verify.Model<State, Event> for Policy {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State { online: true, mouse: true, held: false, engaged: false })
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Event>) {
+        if s.online {
+            out.push(.FistHeld)
+            out.push(.Spread)
+            out.push(.Rest)
+            out.push(.Disconnect)
+            out.push(.DisableSource)
+        } else {
+            out.push(.Connect)
+        }
+        if s.mouse { out.push(.DisableMouse) } else { out.push(.EnableMouse) }
+    }
+
+    fn step(m: Self, s: State, e: Event) -> Option<State> {
+        let next = s
+        match e {
+            .FistHeld | .Spread | .Rest => {
+                if !s.online { return .None }
+                next.held = s.mouse && e is .FistHeld
+                next.engaged = e is .Spread
+            },
+            .Disconnect | .DisableSource => {
+                if !s.online { return .None }
+                next.online = false
+                if m.release_drag { next.held = false }
+                if m.clear_engagement { next.engaged = false }
+            },
+            .Connect => {
+                if s.online { return .None }
+                next.online = true
+            },
+            .DisableMouse => {
+                if !s.mouse { return .None }
+                next.mouse = false
+                next.held = false
+                next.engaged = false
+            },
+            .EnableMouse => {
+                if s.mouse { return .None }
+                next.mouse = true
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.held && (!s.online || !s.mouse) {
+            broken.push(verify.FailureId.invariant("input", .Custom("stuck_button")))
+        }
+        if s.engaged && !s.online {
+            broken.push(verify.FailureId.invariant("input", .Custom("stale_engagement")))
+        }
+    }
+}
+
+test "historical 889d369 policy admits a held button after disconnect" {
+    let sp = verify.spec<Policy, State, Event>(Policy { release_drag: false, clear_engagement: false })
+    let proof = sp.try_explore(.{ deadlock: true }).verdict
+    assert proof is .Violated { id, witness: .Trace { steps, .. }, .. }
+        && id.kind == .Custom("stuck_button")
+        && steps.len() == 2 && steps[0] is .FistHeld && steps[1] is .Disconnect
+}
+
+test "historical policy with button release only can leave the pointer engaged" {
+    let sp = verify.spec<Policy, State, Event>(Policy { release_drag: true, clear_engagement: false })
+    let proof = sp.try_explore(.{ deadlock: true }).verdict
+    assert proof is .Violated { id, witness: .Trace { steps, .. }, .. }
+        && id.kind == .Custom("stale_engagement")
+        && steps.len() == 2 && steps[0] is .Spread && steps[1] is .Disconnect
+}
+
+test "releasing and disengaging on source loss in the reduced model protects both invariants" {
+    let sp = verify.spec<Policy, State, Event>(Policy { release_drag: true, clear_engagement: true })
+    let graph = sp.explore(.{ deadlock: true })
+    assert graph.is_exhausted()
+    assert graph.states_len() == 7
+    assert graph.generated_edges() == 34
+}
