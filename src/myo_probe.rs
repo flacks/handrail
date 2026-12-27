@@ -77,19 +77,18 @@ async fn probe(address: &str, comparing: bool) -> Result<()> {
         } => result?,
     };
 
-    // Keep subscriptions alive until the disable command finishes. Dropping
+    // Keep subscriptions alive until the stop command finishes. Dropping
     // them earlier could race BlueZ's StopNotify calls against the write.
     finish(
         result,
         async {
             if let Some(probe) = active {
-                let stop =
-                    protocol::cmd_set_mode(EmgMode::None, ImuMode::None, ClassifierMode::Disabled);
+                let stop = protocol::cmd_stop_sensor_streams();
                 probe
                     .command
                     .write(&stop)
                     .await
-                    .context("Cannot disable Myo streams")?;
+                    .context("Cannot stop Myo sensor streams")?;
             }
             Ok(())
         },

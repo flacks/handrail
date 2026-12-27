@@ -200,7 +200,7 @@ async fn connect_and_run(
         && device.is_connected().await.unwrap_or(false)
     {
         for command in [
-            protocol::cmd_set_mode(EmgMode::None, ImuMode::None, ClassifierMode::Disabled),
+            protocol::cmd_stop_sensor_streams(),
             protocol::cmd_unlock(protocol::UnlockType::Lock),
             protocol::cmd_set_sleep_mode(SleepMode::Normal),
         ] {
@@ -334,16 +334,17 @@ async fn stream(
                 match parse_classifier_event(&data) {
                     Ok(evt) => {
                         let received = Instant::now();
-                        // Re-send set_mode on arm sync — the Myo resets streaming state
-                        // after sync and needs to be told to resume IMU data.
-                        if matches!(evt, ClassifierEvent::ArmSynced { .. }) {
+                        // Report sync before either GATT write. Waiting here can
+                        // age a valid event past STALE_AFTER and delay release.
+                        let synced = matches!(evt, ClassifierEvent::ArmSynced { .. });
+                        if tx.send((received, MyoEvent::Classifier(evt))).await.is_err() {
+                            bail!("Event channel closed");
+                        }
+                        if synced {
                             info!("Arm synced — re-sending set_mode to resume IMU stream");
                             if let Err(e) = resend_mode(&cmd_char).await {
                                 warn!("Failed to resend mode after arm sync: {e}");
                             }
-                        }
-                        if tx.send((received, MyoEvent::Classifier(evt))).await.is_err() {
-                            bail!("Event channel closed");
                         }
                     }
                     Err(e) => {

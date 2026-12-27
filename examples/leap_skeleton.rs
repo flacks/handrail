@@ -40,7 +40,7 @@ struct Cli {
     /// Show a ghost cursor and drag targets in a private window. No desktop input.
     #[arg(long, conflicts_with_all=["record","desktop"])]
     sandbox: bool,
-    /// Require Myo double-tap engagement. Hold either wave to scroll.
+    /// Tap thumb to middle finger twice to engage the Myo. Hold a wave to scroll.
     #[arg(long, conflicts_with_all=["record","replay"])]
     myo: bool,
     /// Enable a real COSMIC mouse. Requires --myo and a live camera.
@@ -186,17 +186,26 @@ fn main() -> Result<()> {
         let mut started = Duration::ZERO;
         let mut report = Duration::ZERO;
         let mut last = Duration::ZERO;
-        if args.desktop {
+        if args.myo {
+            if args.desktop {
+                println!("COSMIC mouse enabled. Ctrl+C stops the controller.");
+            } else {
+                println!("Preview only. No desktop input.");
+            }
             println!(
-                "COSMIC mouse enabled. Double-tap to engage or disarm. Ctrl+C stops the controller."
+                "The first Myo pulse means connected. On the banded arm, tap thumb to middle finger twice quickly, then relax."
             );
+            println!(
+                "If no poses appear, gently flex the wrist outward and hold for vibration. Retry the double tap."
+            );
+            println!(
+                "After engagement, spread over the Leap to aim. Pinch thumb and index to drag, then open to release."
+            );
+            println!("Hold either wave and move vertically to scroll. Double-tap again to pause.");
         } else if replay.is_none() {
             println!(
                 "Preview only. Hold one open hand above the centre of the Leap. Spread until ready, then touch thumb to index with the other fingers extended."
             );
-        }
-        if args.myo {
-            println!("Double-tap to toggle control. Hold a wave and move vertically to scroll.");
         }
         loop {
             let (at, bytes) = if let Some(file) = &mut replay {

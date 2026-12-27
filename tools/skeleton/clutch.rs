@@ -24,11 +24,71 @@ pub enum State {
     Scroll,
 }
 
+/// The band can reconnect with working gestures without repeating ArmSynced.
+/// Never infer sync from a working motion stream alone.
+#[derive(Default)]
+enum ArmSync {
+    #[default]
+    Unconfirmed,
+    Synced,
+    Lost,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    Connecting,
+    NoMotion,
+    Locked,
+    Unsynced,
+    SyncFailed,
+    Waiting,
+    Synced,
+    Poses,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub mode: State,
+    pub band: Band,
+    pub pose: Option<Pose>,
+}
+
+impl Status {
+    pub fn pose_name(self) -> String {
+        match self.pose {
+            None => "none".into(),
+            Some(Pose::Custom(_)) => "custom".into(),
+            Some(pose) => pose.default_name(),
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self.band {
+            Band::Connecting => "Connecting. Wake the unplugged band and close other Myo clients.",
+            Band::NoMotion => "Waiting for motion data.",
+            Band::Locked => "Band locked. If it stays locked, restart the controller.",
+            Band::Unsynced => {
+                "Arm sync needed. Flex your wrist outward gently and hold until the band vibrates."
+            }
+            Band::SyncFailed => "Sync failed. Relax, then try a gentler outward wrist flex.",
+            Band::Waiting => {
+                "Motion data only. Tap thumb to middle finger twice quickly. If no poses appear, sync the band."
+            }
+            Band::Synced | Band::Poses => match self.mode {
+                State::Armed => "Myo engaged. Spread your fingers over the Leap to aim.",
+                State::Scroll => "Wave held. Move vertically to scroll.",
+                _ => "Myo paused. Tap thumb to middle finger twice quickly, then relax.",
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct Gate {
     streaming: bool,
     locked: bool,
-    unsynced: bool,
+    sync: ArmSync,
     last_imu: Option<Instant>,
     last_pose: Option<(Pose, Instant)>,
     armed: bool,
@@ -41,18 +101,46 @@ impl Gate {
         self.armed = false;
     }
 
+    // Never carry a tap or a scroll pose through loss of the input stream.
+    // Ordinary tap-to-pause still needs duplicate suppression until release.
+    fn interrupt(&mut self) {
+        self.disarm();
+        self.last_pose = None;
+    }
+
     fn expire(&mut self, now: Instant) {
         if self
             .last_imu
             .is_some_and(|t| now.saturating_duration_since(t) >= STALE_AFTER)
         {
-            self.disarm();
+            self.interrupt();
             self.last_imu = None;
         }
     }
 
+    fn band(&self) -> Band {
+        match self.sync {
+            _ if !self.streaming => Band::Connecting,
+            ArmSync::Lost => Band::Unsynced,
+            ArmSync::Failed => Band::SyncFailed,
+            _ if self.locked => Band::Locked,
+            _ if self.last_imu.is_none() => Band::NoMotion,
+            ArmSync::Synced => Band::Synced,
+            ArmSync::Unconfirmed if self.last_pose.is_some() => Band::Poses,
+            ArmSync::Unconfirmed => Band::Waiting,
+        }
+    }
+
     fn ready(&self) -> bool {
-        self.streaming && !self.locked && !self.unsynced && self.last_imu.is_some()
+        matches!(self.band(), Band::Waiting | Band::Synced | Band::Poses)
+    }
+
+    fn status(&mut self, now: Instant) -> Status {
+        Status {
+            mode: self.read(now),
+            band: self.band(),
+            pose: self.last_pose.map(|(pose, _)| pose),
+        }
     }
 
     // Even two taps between frames must deliver a release to the pointer.
@@ -87,30 +175,41 @@ impl Gate {
             MyoEvent::Battery(_) => {}
             _ if !self.streaming => {}
             MyoEvent::Classifier(ClassifierEvent::Locked) => {
-                self.disarm();
+                self.interrupt();
                 self.locked = true;
             }
-            MyoEvent::Classifier(ClassifierEvent::ArmUnsynced | ClassifierEvent::SyncFailed) => {
-                self.disarm();
-                self.unsynced = true;
+            MyoEvent::Classifier(ClassifierEvent::ArmUnsynced) => {
+                self.interrupt();
+                self.sync = ArmSync::Lost;
+            }
+            MyoEvent::Classifier(ClassifierEvent::SyncFailed) => {
+                self.interrupt();
+                self.sync = ArmSync::Failed;
             }
             _ if at > now || now - at >= STALE_AFTER => {
-                self.disarm();
+                self.interrupt();
                 self.last_imu = None;
             }
             MyoEvent::Imu(_) => self.last_imu = Some(at),
             MyoEvent::Classifier(ClassifierEvent::Unlocked) => self.locked = false,
             MyoEvent::Classifier(ClassifierEvent::ArmSynced { arm, .. }) => {
-                self.disarm();
-                self.unsynced = arm == Arm::Unknown;
+                self.interrupt();
+                self.sync = if arm == Arm::Unknown {
+                    ArmSync::Lost
+                } else {
+                    ArmSync::Synced
+                };
                 self.last_imu = None;
             }
             MyoEvent::Classifier(ClassifierEvent::Pose(pose)) => {
+                if !self.ready() {
+                    return None;
+                }
                 if self.last_pose.is_some_and(|(previous, _)| previous == pose) {
                     return None;
                 }
                 self.last_pose = Some((pose, at));
-                if pose == Pose::DoubleTap && self.ready() {
+                if pose == Pose::DoubleTap {
                     if self.armed {
                         self.disarm();
                         return Some(VibrationKind::Medium);
@@ -161,10 +260,15 @@ impl Clutch {
     }
 
     /// Poll from a single controller, including during camera stalls.
-    pub fn state(&self) -> State {
-        self.gate
-            .lock()
-            .map_or(State::Offline, |mut gate| gate.read(Instant::now()))
+    pub fn status(&self) -> Status {
+        self.gate.lock().map_or(
+            Status {
+                mode: State::Offline,
+                band: Band::Connecting,
+                pose: None,
+            },
+            |mut gate| gate.status(Instant::now()),
+        )
     }
 }
 
@@ -239,6 +343,98 @@ mod tests {
         );
         assert_eq!(gate.read(now), State::Armed);
         gate
+    }
+
+    #[test]
+    fn status_separates_motion_pose_sync_and_engagement() {
+        use ClassifierEvent::{ArmSynced, ArmUnsynced, Locked, SyncFailed, Unlocked};
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert_eq!(gate.status(now).band, Band::Connecting);
+        gate.event(now, now, MyoEvent::Streaming([0; 6].into()));
+        assert_eq!(gate.status(now).band, Band::NoMotion);
+        gate.event(now, now, imu());
+        assert_eq!(gate.status(now).band, Band::Waiting);
+        gate.event(now, now, pose(Pose::FingersSpread));
+        let seen = gate.status(now);
+        assert_eq!(seen.mode, State::Disarmed);
+        assert_eq!(seen.band, Band::Poses);
+        assert_eq!(seen.pose, Some(Pose::FingersSpread));
+        for (event, band) in [
+            (Locked, Band::Locked),
+            (ArmUnsynced, Band::Unsynced),
+            (SyncFailed, Band::SyncFailed),
+        ] {
+            gate.event(now, now, MyoEvent::Classifier(event));
+            let status = gate.status(now);
+            assert_eq!(status.mode, State::Offline);
+            assert_eq!(status.band, band);
+            assert_eq!(status.pose, None);
+        }
+        gate.event(now, now, MyoEvent::Classifier(Unlocked));
+        gate.event(
+            now,
+            now,
+            MyoEvent::Classifier(ArmSynced {
+                arm: Arm::Left,
+                x_direction: handrail::protocol::XDirection::TowardElbow,
+            }),
+        );
+        assert_eq!(gate.status(now).band, Band::NoMotion);
+        gate.event(now, now, imu());
+        assert_eq!(gate.status(now).band, Band::Synced);
+        assert_eq!(gate.status(now).mode, State::Disarmed);
+        gate.event(now, now, pose(Pose::DoubleTap));
+        assert_eq!(gate.status(now).mode, State::Armed);
+        let stale = gate.status(now + STALE_AFTER);
+        assert_eq!(stale.band, Band::NoMotion);
+        assert_eq!(stale.pose, None);
+        assert_eq!(stale.mode, State::Offline);
+    }
+
+    #[test]
+    fn ignored_early_tap_does_not_consume_the_next_real_tap() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        gate.event(now, now, MyoEvent::Streaming([0; 6].into()));
+        assert_eq!(gate.event(now, now, pose(Pose::DoubleTap)), None);
+        gate.event(now, now, imu());
+        assert_eq!(gate.read(now), State::Disarmed);
+        let later = now + Duration::from_secs(1);
+        gate.event(later, later, imu());
+        assert_eq!(
+            gate.event(later, later, pose(Pose::DoubleTap)),
+            Some(VibrationKind::Short)
+        );
+        assert_eq!(gate.read(later), State::Armed);
+    }
+
+    #[test]
+    fn sync_and_lock_transitions_clear_old_taps_without_engaging() {
+        use ClassifierEvent::{ArmSynced, ArmUnsynced, Locked, Unlocked};
+        let now = Instant::now();
+        for (lost, restored) in [
+            (Locked, Unlocked),
+            (
+                ArmUnsynced,
+                ArmSynced {
+                    arm: Arm::Right,
+                    x_direction: handrail::protocol::XDirection::TowardWrist,
+                },
+            ),
+        ] {
+            let mut gate = arm(now);
+            gate.event(now, now, MyoEvent::Classifier(lost));
+            gate.event(now, now, pose(Pose::DoubleTap));
+            assert_eq!(gate.read(now), State::Offline);
+            gate.event(now, now, MyoEvent::Classifier(restored));
+            gate.event(now, now, imu());
+            assert_eq!(gate.read(now), State::Disarmed);
+            assert_eq!(
+                gate.event(now, now, pose(Pose::DoubleTap)),
+                Some(VibrationKind::Short)
+            );
+        }
     }
 
     #[test]

@@ -29,7 +29,21 @@ handrail-skeleton --sandbox --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir" --gai
 - Spread until the white cursor appears. Aim for the mint puck and pinch to grab. Move it to the gold ring and open to score. The target moves after a successful drop. **R** resets the board and gesture. **Esc** or closing the window stops the trial.
 - Use `--gain` from 25 to 200 percent to adjust travel. For the tested desk orientation, decreasing camera X moves the cursor right and increasing camera Y moves it down. The sandbox and desktop mouse share this mapping. Use `--invert-x` to restore the previous horizontal direction or `--invert-y` to reverse vertical travel. On a desk, move parallel to the camera plane. Raising your hand changes depth and can disturb the fit.
 - The window receives positions, clutch mode and practice results over a private pipe. It never receives infrared images. Playback uses the original capture times and cannot enable the Myo or desktop output. The interactive replay can run slowly on a busy CPU.
-- With `--myo`, wear the unplugged band, wake it and wait for connection. Double-tap to engage (short pulse) or disengage (medium pulse). Relax between taps. Spread after engagement. Holding either wave pose for 120 ms enters scroll mode. Keep the tracked hand open, then move vertically and watch the scroll count. Release the wave and spread again for pointing. A stale IMU, lock, sync loss or disconnect disarms control.
+
+### Myo setup
+
+On ruin, open **Handrail Sandbox (Myo + Leap)** or run `handrail-skeleton --sandbox --myo --gain 70`. The original **Handrail Sandbox** launcher uses the Leap alone.
+
+1. Wear the unplugged armband, wake it and close other Myo apps. The first short pulse confirms connection. The pointer starts paused.
+2. On the banded arm, quickly tap your thumb against your **middle fingertip** twice, then relax. Wait for **Myo engaged** and a short pulse. This is the [Myo double tap](https://www.cio.com/article/247234/thalmic-labs-myo-review-gesture-control-armband.html).
+3. Spread over the Leap to aim. Pinch thumb and **index** to grab, then open to release. Hold either wave pose for 120 ms and move your open hand vertically to scroll. Relax and spread again to resume pointing.
+4. Double-tap again to pause (medium pulse). A stale motion stream, lock, lost sync or disconnect also disarms the pointer. Always re-engage after a restart.
+
+**Arm sync is separate from pointer engagement.** Try the double tap first if the band has stayed in place. If you see **Sync needed**, **Sync failed** or no pose after tapping, gently flex your wrist outward and hold until the band vibrates. Relax, then repeat the double tap. See the [archived Myo sync instructions](https://github.com/cpmpercussion/myo-to-osc/blob/master/README.md).
+
+**Motion data only** means Handrail has fresh motion packets and has yet to see a pose or an arm sync report. **Receiving poses** means the band reported a gesture without repeating the sync event. Watch **Last pose** and the terminal while trying a fist and relaxing. If those register, try the double tap again with a relaxed hand between attempts.
+
+Handrail reuses the saved Bluetooth address and the Leap's lens calibration. It stops the raw sensor streams on exit and avoids the [command that resets the onboard classifier](../../vendor/myohw.h#L194-L198). The band controls whether it retains arm sync across disconnection. Handrail never restores engagement from disk.
 
 ### Experimental COSMIC mouse
 

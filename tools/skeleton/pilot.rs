@@ -2,7 +2,7 @@
 //! The drawing process receives positions and status only, never IR frames.
 use crate::{
     Cli,
-    clutch::{Clutch, State},
+    clutch::{Clutch, State, Status},
     control::Control,
     desktop::Desktop,
 };
@@ -45,14 +45,14 @@ impl Window {
         })
     }
 
-    fn show(&mut self, c: &Control, myo: bool) -> Result<()> {
+    fn show(&mut self, c: &Control, myo: Option<Status>) -> Result<()> {
         let b = &c.board;
         let [x, y] = b.cursor;
         let [px, py] = b.puck;
         let [gx, gy] = b.target();
         let mode = if self.replay {
             "Replay"
-        } else if !myo {
+        } else if myo.is_none() {
             "Leap"
         } else {
             match c.mode {
@@ -73,9 +73,12 @@ impl Window {
         } else {
             "Spread"
         };
+        let details = myo.map_or_else(String::new, |status| {
+            format!(" {:?} {}", status.band, status.pose_name())
+        });
         writeln!(
             self.child.stdin.as_mut().unwrap(),
-            "{mode} {phase} {x} {y} {px} {py} {gx} {gy} {} {} {}",
+            "{mode} {phase} {x} {y} {px} {py} {gx} {gy} {} {} {}{details}",
             u8::from(b.grab.is_some()),
             b.score,
             b.scroll
@@ -124,6 +127,7 @@ pub struct Pilot {
     // Drop the mouse before waiting for the BLE task or UI to finish.
     desktop: Option<Desktop>,
     clutch: Option<Clutch>,
+    status: Option<Status>,
     window: Option<Window>,
     stop: mpsc::Receiver<()>,
     pub control: Control,
@@ -142,6 +146,7 @@ impl Pilot {
         let mut pilot = Self {
             desktop,
             clutch,
+            status: None,
             window,
             stop,
             start,
@@ -159,7 +164,10 @@ impl Pilot {
     pub fn send(&mut self, [dx, dy, wheel]: [i32; 3]) -> Result<()> {
         if let Some(mouse) = &mut self.desktop {
             let accepted = mouse.guarded(dx, dy, self.control.down, wheel, |needs_frame| {
-                let mode = self.clutch.as_ref().map_or(State::Offline, Clutch::state);
+                let mode = self
+                    .clutch
+                    .as_ref()
+                    .map_or(State::Offline, |clutch| clutch.status().mode);
                 let now = self.start.elapsed().as_millis() as u64;
                 mode == self.control.mode
                     && matches!(mode, State::Armed | State::Scroll)
@@ -173,7 +181,7 @@ impl Pilot {
             }
         }
         if let Some(window) = &mut self.window {
-            window.show(&self.control, self.clutch.is_some())?;
+            window.show(&self.control, self.status)?;
         }
         Ok(())
     }
@@ -196,10 +204,24 @@ impl Pilot {
             }
         }
         if self.deadline.is_some() {
-            let mode = self.clutch.as_ref().map_or(State::Armed, Clutch::state);
-            if mode != self.control.mode {
-                println!("Myo {mode:?}");
+            // Read once so diagnostics cannot consume a pending release.
+            let status = self.clutch.as_ref().map(Clutch::status);
+            if let Some(next) = status
+                && status != self.status
+            {
+                if self
+                    .status
+                    .is_none_or(|old| old.band != next.band || old.mode != next.mode)
+                {
+                    println!("Myo {:?} · {:?}. {}", next.band, next.mode, next.guidance());
+                }
+                if next.pose.is_some() && self.status.is_none_or(|old| old.pose != next.pose) {
+                    println!("Myo pose  {}", next.pose_name());
+                }
+                changed = true;
             }
+            self.status = status;
+            let mode = status.map_or(State::Armed, |s| s.mode);
             changed |= self
                 .control
                 .poll(self.start.elapsed().as_millis() as u64, mode);

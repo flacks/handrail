@@ -397,6 +397,12 @@ pub fn cmd_set_mode(emg: EmgMode, imu: ImuMode, classifier: ClassifierMode) -> V
     vec![0x01, 0x03, emg as u8, imu as u8, classifier as u8]
 }
 
+/// Stop EMG and IMU before disconnecting. Disabled would also reset the
+/// onboard pose classifier (see vendor/myohw.h, myohw_classifier_mode_t).
+pub fn cmd_stop_sensor_streams() -> Vec<u8> {
+    cmd_set_mode(EmgMode::None, ImuMode::None, ClassifierMode::Enabled)
+}
+
 /// Build a vibrate command (3 bytes).
 pub fn cmd_vibrate(kind: VibrationKind) -> Vec<u8> {
     vec![0x03, 0x01, kind as u8]
@@ -503,6 +509,11 @@ mod tests {
     fn test_cmd_set_mode() {
         let bytes = cmd_set_mode(EmgMode::None, ImuMode::SendData, ClassifierMode::Enabled);
         assert_eq!(bytes, vec![0x01, 0x03, 0x00, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn shutdown_stops_sensor_streams_without_resetting_the_classifier() {
+        assert_eq!(cmd_stop_sensor_streams(), [0x01, 0x03, 0x00, 0x00, 0x01]);
     }
 
     #[test]

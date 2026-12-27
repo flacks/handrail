@@ -13,6 +13,17 @@ QUIET = (0.63, 0.715, 0.775)
 MINT = (0.32, 0.927, 0.79)
 GOLD = (1, 0.75, 0.35)
 
+BAND_STATUS = {
+    "Connecting": "Connecting",
+    "NoMotion": "Waiting for motion data",
+    "Locked": "Band locked",
+    "Unsynced": "Sync needed",
+    "SyncFailed": "Sync failed",
+    "Waiting": "Motion data only",
+    "Synced": "Arm synced",
+    "Poses": "Receiving poses",
+}
+
 
 @dataclass(frozen=True)
 class Frame:
@@ -27,11 +38,14 @@ class Frame:
     grab: int
     score: int
     scroll: int
+    band: str = ""
+    pose: str = "none"
 
     @staticmethod
     def parse(line):
         mode, phase, *coords = line.split()
-        return Frame(mode, phase, *map(int, coords))
+        # Myo frames append band status and pose after the nine board values.
+        return Frame(mode, phase, *map(int, coords[:9]), *coords[9:])
 
     def over(self):
         return hypot(self.x - self.px, self.y - self.py) <= 58
@@ -39,11 +53,82 @@ class Frame:
     def in_target(self):
         return hypot(self.gx - self.px, self.gy - self.py) <= 58
 
+    def pose_label(self):
+        if self.pose == "none":
+            return "No pose yet"
+        return "Last pose   ·   " + self.pose.replace("_", " ").capitalize()
+
+    def setup_steps(self):
+        engage = (
+            "Use the hand on your Myo arm",
+            "Quickly tap your thumb against your middle fingertip twice, then relax.",
+        )
+        confirm = (
+            "Wait for a short pulse and “Myo engaged”",
+            "Spread your fingers over the Leap to aim. Pinch thumb and index to grab.",
+        )
+        sync = "Gently flex your wrist outward and hold until the Myo vibrates."
+        if self.mode == "Disarmed":
+            if self.band == "Synced" and self.pose == "none":
+                return (
+                    engage,
+                    confirm,
+                    (
+                        "Arm synced but no pose yet?",
+                        "Make a fist, then relax. Watch Last pose above for a response.",
+                    ),
+                )
+            if self.band in ("Synced", "Poses"):
+                return (
+                    engage,
+                    confirm,
+                    (
+                        "Missed the tap?",
+                        "Relax your hand between attempts. Watch the last pose above.",
+                    ),
+                )
+            return (
+                engage,
+                confirm,
+                ("No pose after tapping? Try syncing the band.", sync),
+            )
+        connect = (
+            "Wake the Myo on your forearm",
+            "Unplug USB and close other Myo apps. The first pulse confirms connection.",
+        )
+        first = {
+            "Locked": (
+                "The Myo is locked",
+                "Wait a moment. If it stays locked, close and reopen the sandbox.",
+            ),
+            "NoMotion": (
+                "Waiting for motion data",
+                "Keep the band awake and nearby. If this persists, reconnect the Myo.",
+            ),
+            "Unsynced": ("Sync the Myo on your forearm", sync),
+            "SyncFailed": ("Relax your hand, then try syncing again", sync),
+        }.get(self.band, connect)
+        return first, engage, confirm
+
+    def status(self):
+        if self.mode in ("Offline", "Disarmed"):
+            default = "Connecting" if self.mode == "Offline" else "Paused"
+            return BAND_STATUS.get(self.band, default)
+        if self.mode == "Scroll":
+            return f"Scroll  {self.scroll:+d}"
+        return {
+            "Lost": "Searching",
+            "Spread": "Hand found",
+            "Ready": "Ready",
+            "Pinch": "Dragging" if self.grab else "Pinched",
+            "Frozen": "Recovering",
+        }[self.phase]
+
     def hint(self):
         if self.mode == "Offline":
-            return "Wake your Myo and wait for a connection"
+            return "Set up the Myo before aiming"
         if self.mode == "Disarmed":
-            return "Double-tap your fingers to engage the Myo"
+            return "Double-tap thumb and middle finger to engage"
         if self.phase == "Frozen":
             return "Position frozen. Keep holding the pinch"
         if self.phase == "Lost":
@@ -118,6 +203,19 @@ def glow(c, x, y, r, tint, strength):
     c.fill()
 
 
+def setup(c, f):
+    for i, (heading, detail) in enumerate(f.setup_steps()):
+        y = 100 + i * 200
+        tip = i == 2 and f.mode == "Disarmed"
+        accent = GOLD if tip else MINT if i == 0 else QUIET
+        if i:
+            line(c, [(29, y - 100), (971, y - 100)], QUIET, 1, 0.23)
+        circle(c, 71, y, 28, accent, 2)
+        label(c, 71, y + 8, "?" if tip else str(i + 1), 22, accent, True, 0.5)
+        label(c, 130, y - 9, heading, 25, accent if tip else WHITE, True)
+        label(c, 130, y + 31, detail, 21, QUIET)
+
+
 def field(c, f):
     c.save()
     rounded(c, -20, -20, 1040, 640, 18)
@@ -127,6 +225,10 @@ def field(c, f):
     c.set_line_width(1.2)
     c.stroke_preserve()
     c.clip()
+    if f.mode in ("Offline", "Disarmed"):
+        setup(c, f)
+        c.restore()
+        return
     # Fixed, low-contrast points make small movements easier to judge.
     for x in range(0, 1001, 25):
         for y in range(0, 601, 25):
@@ -180,10 +282,7 @@ def field(c, f):
             circle(c, x + col * 8, y + row * 8, 1.8, INK, alpha=0.6)
     if not f.grab and distance > 155 and y < 513:
         label(c, x, y + 96, "PICK UP", 14, MINT, True, 0.5)
-    if f.phase in ("Ready", "Pinch", "Frozen") and f.mode not in (
-        "Offline",
-        "Disarmed",
-    ):
+    if f.phase in ("Ready", "Pinch", "Frozen"):
         r = 11 if f.phase == "Pinch" else 17
         ink = GOLD if f.phase == "Frozen" else WHITE
         circle(c, f.x, f.y, r, INK, 5, 0.75)
@@ -212,8 +311,10 @@ def draw(c, width, height, f):
         "Armed": "Myo engaged",
         "Scroll": "Myo scroll",
         "Disarmed": "Myo paused",
-        "Offline": "Connecting Myo",
+        "Offline": "Myo setup",
     }[f.mode]
+    if f.band:
+        label(c, 743, 50, f.pose_label(), 18, QUIET, False, 1)
     detected = f.phase not in ("Lost", "Frozen")
     accent = MINT if detected and f.mode not in ("Offline", "Disarmed") else GOLD
     circle(c, 784, 44, 5, accent)
@@ -229,19 +330,21 @@ def draw(c, width, height, f):
         1,
     )
     line(c, [(40, 81), (1080, 81)], QUIET, 1, 0.23)
-    label(c, 41, 130, f.hint(), 27, WHITE, True)
-    status = {
-        "Lost": "Searching",
-        "Spread": "Hand found",
-        "Ready": "Ready",
-        "Pinch": "Dragging" if f.grab else "Pinched",
-        "Frozen": "Recovering",
-    }[f.phase]
-    if f.mode in ("Offline", "Disarmed"):
-        status = "Paused"
-    if f.mode == "Scroll":
-        status = f"Scroll  {f.scroll:+d}"
-    label(c, 1080, 128, status, 18, accent, True, 1)
+    if f.mode in ("Armed", "Scroll"):
+        label(c, 41, 113, f.hint(), 25, WHITE, True)
+        scroll = (
+            "Relax to stop scrolling" if f.mode == "Scroll" else "Hold a wave to scroll"
+        )
+        label(
+            c,
+            41,
+            140,
+            f"{scroll}   ·   Double-tap thumb and middle finger to pause",
+            18,
+        )
+    else:
+        label(c, 41, 130, f.hint(), 27, WHITE, True)
+    label(c, 1080, 128, f.status(), 18, accent, True, 1)
     c.save()
     c.translate(60, 174)
     field(c, f)

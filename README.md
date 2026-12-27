@@ -15,7 +15,7 @@ For Myo tests, start with the armband unplugged, awake, on your forearm and disc
 | `handrail --workspaces preview`               | Log the proposed workspace action and feel the haptic feedback. Also available as **Handrail Workspace Preview** in the app launcher.                                                                                                      |
 | `handrail --leap-probe`                       | Measure actual stereo frame arrivals, incomplete images, gaps and brightness in both eyes.                                                                                                                                                 |
 | `handrail-skeleton --sandbox --gain 70`       | Practice aiming, grabbing and dropping with a ghost cursor. **Handrail Sandbox** in the launcher uses the default sensitivity of 100.                                                                                                      |
-| `handrail-skeleton --sandbox --myo --gain 70` | Add the armband as an engagement switch and practice scrolling.                                                                                                                                                                            |
+| `handrail-skeleton --sandbox --myo --gain 70` | Practice engaging and scrolling in **Handrail Sandbox (Myo + Leap)**.                                                                                                                                                                      |
 | `handrail-skeleton --seconds 20`              | Run the experimental [open stereo tracker](tools/skeleton/README.md). Spread until **Ready to pinch**, touch thumb to index with the other fingers extended, then open again. Resuming a held pinch takes two fresh matches within 200 ms. |
 
 None of these commands emits mouse or keyboard events. They do not save camera images or raw EMG. **Ctrl+C** stops the current command. The Myo probes take the saved address or `--device`. The sandbox's `--myo` option reads the saved address from the default config. An absence of pose events can mean the arm is unsynced or the classifier is quiet.
@@ -26,7 +26,9 @@ The comparison uses the average absolute signal from each 16-byte packet, a two-
 
 Start with the [sandbox](tools/skeleton/README.md). Spread, aim the white circle at the mint puck, pinch to drag it onto the gold ring, then open to drop. Press **R** to reset or **Esc** to exit. With the camera in the tested desk orientation, moving right moves the cursor right. Use `--invert-x` or `--invert-y` only if that axis runs backwards on your setup.
 
-When using `--myo`, double-tap to engage before spreading your fingers. Double-tap again to disarm. Holding wave-in or wave-out turns vertical hand travel into scrolling. The preview shows the scroll count.
+With `--myo`, the first pulse confirms the Bluetooth connection. **Myo paused** means the pointer is off. On the arm wearing the band, quickly tap your thumb against your **middle fingertip** twice, then relax. Wait for **Myo engaged** and a short pulse. Now spread over the Leap and pinch with thumb and **index**. Double-tap again to pause. Holding either wave pose turns vertical hand travel into scrolling.
+
+Each launch requires a fresh double tap. Try it before repeating arm sync. If no poses appear or the band reports sync loss, follow the [Myo setup steps](tools/skeleton/README.md#myo-setup).
 
 **Real input is opt-in.** Once you have checked the gestures in both practice modes, `handrail-skeleton --desktop --myo --gain 70 --seconds 30` enables a real virtual mouse for a short trial. Use a disposable window, keep physical mouse buttons up and stop with Ctrl+C. A pinch presses the left button immediately upon confirmation. Recovery failure releases it, which can complete a click or drop. Workspace shortcuts remain a separate controller. Run one controller at a time.
 
