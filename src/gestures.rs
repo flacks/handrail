@@ -42,6 +42,7 @@ pub enum ButtonState {
 
 struct PoseHold {
     pose: Pose,
+    action: PoseAction,
     started_at: Instant,
     fired: bool,
 }
@@ -53,10 +54,6 @@ pub struct GestureProcessor {
     lmb_pressed: bool,
     rmb_pressed: bool,
     mmb_pressed: bool,
-    /// True while a pose bound to `PoseAction::EngagePointer` is held. When
-    /// `cfg.engagement_required` is on, the daemon gates IMU cursor deltas
-    /// on this flag.
-    engaged: bool,
 }
 
 impl GestureProcessor {
@@ -68,7 +65,6 @@ impl GestureProcessor {
             lmb_pressed: false,
             rmb_pressed: false,
             mmb_pressed: false,
-            engaged: false,
         }
     }
 
@@ -76,33 +72,39 @@ impl GestureProcessor {
         self.cfg = cfg;
     }
 
+    /// Clear all transient state, leaving the configured mode unchanged.
+    /// The caller must deliver any returned releases, even on source loss.
+    pub fn reset_input(&mut self) -> Vec<Action> {
+        self.current_hold = None;
+        self.release_all_buttons()
+    }
+
     /// True when cursor motion should be applied to uinput. False means the
     /// IMU layer can still update its internal reference, but the daemon
     /// must drop the resulting (dx, dy).
     pub fn pointer_active(&self) -> bool {
-        self.mode == OperatingMode::Mouse && (!self.cfg.engagement_required || self.engaged)
+        self.mode == OperatingMode::Mouse && (!self.cfg.engagement_required || self.engaged())
     }
 
-    /// Whether the engagement pose is currently held. Surfaced for telemetry
-    /// (UIs render an "ENGAGED" indicator).
+    /// An intentional drag retains motion until the button comes up.
+    /// Only a fresh engage pose can authorize a subsequent action.
     pub fn engaged(&self) -> bool {
-        self.engaged
+        self.engage_pose_held() || (self.cfg.engagement_required && self.lmb_pressed)
     }
 
-    /// Apply an externally-chosen operating mode. On a transition out of
-    /// `Mouse`, releases any held buttons so we don't strand a press event.
+    fn engage_pose_held(&self) -> bool {
+        self.current_hold
+            .as_ref()
+            .is_some_and(|hold| hold.action == PoseAction::EngagePointer)
+    }
+
+    /// Do not carry either calibration poses or presses across a mode switch.
     pub fn set_mode(&mut self, mode: OperatingMode) -> Vec<Action> {
         if self.mode == mode {
             return Vec::new();
         }
-        let mut actions = Vec::new();
-        if self.mode == OperatingMode::Mouse {
-            actions.extend(self.release_all_buttons());
-            self.current_hold = None;
-            self.engaged = false;
-        }
         self.mode = mode;
-        actions
+        self.reset_input()
     }
 
     pub fn mode(&self) -> OperatingMode {
@@ -119,9 +121,7 @@ impl GestureProcessor {
 
         match event {
             ClassifierEvent::ArmSynced { arm, x_direction } => {
-                actions.extend(self.release_all_buttons());
-                self.current_hold = None;
-                self.engaged = false;
+                actions.extend(self.reset_input());
                 actions.push(Action::ArmDetected {
                     arm: *arm,
                     x_direction: *x_direction,
@@ -130,9 +130,7 @@ impl GestureProcessor {
             }
 
             ClassifierEvent::ArmUnsynced => {
-                actions.extend(self.release_all_buttons());
-                self.current_hold = None;
-                self.engaged = false;
+                actions.extend(self.reset_input());
                 actions.push(Action::Vibrate(VibrationKind::Long));
             }
 
@@ -140,10 +138,10 @@ impl GestureProcessor {
                 actions.extend(self.handle_pose(*pose));
             }
 
-            ClassifierEvent::Locked
-            | ClassifierEvent::Unlocked
-            | ClassifierEvent::SyncFailed
-            | ClassifierEvent::Unknown => {}
+            ClassifierEvent::Locked | ClassifierEvent::SyncFailed => {
+                actions.extend(self.reset_input())
+            }
+            ClassifierEvent::Unlocked | ClassifierEvent::Unknown => {}
         }
 
         actions
@@ -161,8 +159,8 @@ impl GestureProcessor {
             let threshold = Duration::from_millis(self.cfg.pose_hold_ms);
             if elapsed >= threshold {
                 hold.fired = true;
-                let pose = hold.pose;
-                actions.extend(self.fire_pose_action(pose));
+                let action = hold.action;
+                actions.extend(self.fire_pose_action(action));
             }
         }
 
@@ -170,32 +168,39 @@ impl GestureProcessor {
     }
 
     fn handle_pose(&mut self, pose: Pose) -> Vec<Action> {
-        let mut actions = Vec::new();
+        if self
+            .current_hold
+            .as_ref()
+            .is_some_and(|hold| hold.pose == pose)
+        {
+            return Vec::new();
+        }
+        let mut actions = self.release_all_buttons();
 
         // Engagement is edge-triggered (not hold-timer driven) so the user
         // feels instant grab/release. Resolve the previous and new pose's
         // engage-binding before mutating any state.
-        let prev_engage = self
-            .current_hold
-            .as_ref()
-            .map(|h| self.is_engage_pose(h.pose))
-            .unwrap_or(false);
-        let new_engage = self.is_engage_pose(pose);
+        let prev_engage = self.engage_pose_held();
+        let binding = self.binding_for(pose);
+        let new_engage = binding == PoseAction::EngagePointer;
 
-        // Release any held button if we're transitioning to a different pose.
-        if let Some(hold) = &self.current_hold
-            && hold.pose != pose
+        // A new pose consumes the preceding engage gesture once. Neither
+        // duplicate classifier reports nor a sequence of other poses can
+        // use the old engagement to start additional clicks or scrolling.
+        let action = if self.cfg.engagement_required
+            && !prev_engage
+            && !matches!(binding, PoseAction::EngagePointer | PoseAction::Recenter)
         {
-            actions.extend(self.release_all_buttons());
-        }
-
-        if self.current_hold.as_ref().map(|h| h.pose) != Some(pose) {
-            self.current_hold = Some(PoseHold {
-                pose,
-                started_at: Instant::now(),
-                fired: false,
-            });
-        }
+            PoseAction::None
+        } else {
+            binding
+        };
+        self.current_hold = Some(PoseHold {
+            pose,
+            action,
+            started_at: Instant::now(),
+            fired: false,
+        });
 
         // Engagement is observed in *every* mode — the calibration wizard
         // runs in Disabled mode and still needs to see `engaged=true` to
@@ -204,7 +209,6 @@ impl GestureProcessor {
         // emit the haptic + recenter so engagement always feels the same.
         match (prev_engage, new_engage) {
             (false, true) => {
-                self.engaged = true;
                 tracing::info!(
                     "engage ON — pose {} matched EngagePointer binding",
                     pose.default_name()
@@ -213,9 +217,7 @@ impl GestureProcessor {
                 actions.push(Action::Vibrate(VibrationKind::Short));
             }
             (true, false) => {
-                self.engaged = false;
                 tracing::info!("engage OFF — released to {}", pose.default_name());
-                actions.extend(self.release_all_buttons());
             }
             _ => {}
         }
@@ -226,7 +228,7 @@ impl GestureProcessor {
         // what they configured.
         if self.mode == OperatingMode::Mouse
             && self.cfg.engagement_required
-            && !self.engaged
+            && !self.engaged()
             && let Pose::Custom(raw) = pose
         {
             let bound = self
@@ -267,33 +269,28 @@ impl GestureProcessor {
         actions
     }
 
-    /// Fire the configured action for a held pose.
-    fn fire_pose_action(&mut self, pose: Pose) -> Vec<Action> {
-        if self.mode != OperatingMode::Mouse {
-            return vec![];
-        }
-
-        let action_kind = match pose {
+    fn binding_for(&self, pose: Pose) -> PoseAction {
+        match pose {
             Pose::Fist => self.cfg.bindings.fist,
             Pose::FingersSpread => self.cfg.bindings.fingers_spread,
             Pose::WaveIn => self.cfg.bindings.wave_in,
             Pose::WaveOut => self.cfg.bindings.wave_out,
-            Pose::Custom(raw) => {
-                // Look up by raw hex value among user-defined custom bindings.
-                match self
-                    .cfg
-                    .bindings
-                    .custom
-                    .iter()
-                    .find(|c| c.raw_hex == raw)
-                    .map(|c| c.action)
-                {
-                    Some(a) => a,
-                    None => return vec![],
-                }
-            }
-            Pose::Rest | Pose::DoubleTap | Pose::Unknown => return vec![],
-        };
+            Pose::Custom(raw) => self
+                .cfg
+                .bindings
+                .custom
+                .iter()
+                .find(|c| c.raw_hex == raw)
+                .map_or(PoseAction::None, |c| c.action),
+            Pose::Rest | Pose::DoubleTap | Pose::Unknown => PoseAction::None,
+        }
+    }
+
+    /// Fire the configured action for a held pose.
+    fn fire_pose_action(&mut self, action_kind: PoseAction) -> Vec<Action> {
+        if self.mode != OperatingMode::Mouse {
+            return vec![];
+        }
 
         match action_kind {
             PoseAction::None => vec![],
@@ -326,29 +323,6 @@ impl GestureProcessor {
         }
     }
 
-    /// Is the binding for `pose` configured as `PoseAction::EngagePointer`?
-    fn is_engage_pose(&self, pose: Pose) -> bool {
-        let action = match pose {
-            Pose::Fist => self.cfg.bindings.fist,
-            Pose::FingersSpread => self.cfg.bindings.fingers_spread,
-            Pose::WaveIn => self.cfg.bindings.wave_in,
-            Pose::WaveOut => self.cfg.bindings.wave_out,
-            Pose::Custom(raw) => match self
-                .cfg
-                .bindings
-                .custom
-                .iter()
-                .find(|c| c.raw_hex == raw)
-                .map(|c| c.action)
-            {
-                Some(a) => a,
-                None => return false,
-            },
-            Pose::Rest | Pose::DoubleTap | Pose::Unknown => return false,
-        };
-        matches!(action, PoseAction::EngagePointer)
-    }
-
     fn release_all_buttons(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.lmb_pressed {
@@ -364,6 +338,147 @@ impl GestureProcessor {
             actions.push(Action::MiddleButton(ButtonState::Released));
         }
         actions
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceAction {
+    Previous,
+    Next,
+    MovePrevious,
+    MoveNext,
+}
+
+/// Command mode consumes the same screen-relative deltas as pointer mode.
+/// A spread must be held before a sweep. The next command requires rest.
+#[derive(Default)]
+pub struct WorkspaceGesture {
+    phase: WorkspacePhase,
+}
+
+#[derive(Default)]
+enum WorkspacePhase {
+    #[default]
+    Idle,
+    Spreading(Instant),
+    Armed {
+        started: Instant,
+        fist: Option<Instant>,
+        sweep: Option<Sweep>,
+    },
+    WaitForRest,
+}
+
+struct Sweep {
+    started: Instant,
+    horizontal: i32,
+    vertical: u32,
+}
+
+impl WorkspaceGesture {
+    const SPREAD_HOLD: Duration = Duration::from_millis(180);
+    const COMMAND_WINDOW: Duration = Duration::from_secs(2);
+    // At 50 Hz and default Canvas Gyro gain, 125°/s maps to 18 units
+    // per sample. Require about nine such samples and at least four
+    // even for the fastest movements. Never integrate slow drift.
+    const MIN_STEP: u32 = 6;
+    const STEP_CAP: i32 = 40;
+    const SWEEP_DISTANCE: i32 = 160;
+    const MAX_VERTICAL: u32 = 60;
+    const SWEEP_WINDOW: Duration = Duration::from_millis(360);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = WorkspacePhase::Idle;
+    }
+
+    pub fn observe(&mut self, event: &ClassifierEvent, now: Instant) {
+        use WorkspacePhase::*;
+        match (&mut self.phase, event) {
+            (_, ClassifierEvent::Pose(Pose::Rest) | ClassifierEvent::ArmSynced { .. }) => {
+                self.reset()
+            }
+            (Idle, ClassifierEvent::Pose(Pose::FingersSpread)) => self.phase = Spreading(now),
+            (Idle, ClassifierEvent::Unlocked) => {}
+            (
+                Spreading(_) | Armed { fist: None, .. },
+                ClassifierEvent::Pose(Pose::FingersSpread),
+            ) => {}
+            (
+                Armed {
+                    sweep: None, fist, ..
+                },
+                ClassifierEvent::Pose(Pose::Fist),
+            ) => {
+                fist.get_or_insert(now);
+            }
+            (Armed { fist: Some(_), .. }, ClassifierEvent::Pose(Pose::Fist)) => {}
+            _ => self.phase = WaitForRest,
+        }
+    }
+
+    pub fn armed(&self) -> bool {
+        matches!(self.phase, WorkspacePhase::Armed { .. })
+    }
+
+    pub fn sample(&mut self, dx: i32, dy: i32, now: Instant) -> Option<WorkspaceAction> {
+        let still = dx.unsigned_abs().max(dy.unsigned_abs()) < Self::MIN_STEP;
+        match &mut self.phase {
+            WorkspacePhase::Spreading(started) | WorkspacePhase::Armed { started, .. }
+                if now.duration_since(*started) >= Self::SPREAD_HOLD + Self::COMMAND_WINDOW =>
+            {
+                self.phase = WorkspacePhase::WaitForRest;
+            }
+            WorkspacePhase::Spreading(started)
+                if still && now.duration_since(*started) >= Self::SPREAD_HOLD =>
+            {
+                self.phase = WorkspacePhase::Armed {
+                    started: *started,
+                    sweep: None,
+                    fist: None,
+                };
+            }
+            WorkspacePhase::Armed { sweep, fist, .. } => {
+                if fist.is_some_and(|start| now.duration_since(start) < Duration::from_millis(100))
+                {
+                    return None;
+                }
+                if sweep.is_none() && still {
+                    return None;
+                }
+                let sweep = sweep.get_or_insert(Sweep {
+                    started: now,
+                    horizontal: 0,
+                    vertical: 0,
+                });
+                sweep.vertical += dy.unsigned_abs();
+                if now.duration_since(sweep.started) > Self::SWEEP_WINDOW
+                    || sweep.vertical > Self::MAX_VERTICAL
+                    || (dx.unsigned_abs() >= Self::MIN_STEP && dx.signum() * sweep.horizontal < 0)
+                {
+                    self.phase = WorkspacePhase::WaitForRest;
+                    return None;
+                }
+                if dx.unsigned_abs() >= Self::MIN_STEP {
+                    sweep.horizontal += dx.clamp(-Self::STEP_CAP, Self::STEP_CAP);
+                }
+                if sweep.horizontal.abs() >= Self::SWEEP_DISTANCE {
+                    let action = match (fist.is_some(), sweep.horizontal > 0) {
+                        (false, false) => WorkspaceAction::Previous,
+                        (false, true) => WorkspaceAction::Next,
+                        (true, false) => WorkspaceAction::MovePrevious,
+                        (true, true) => WorkspaceAction::MoveNext,
+                    };
+                    self.phase = WorkspacePhase::WaitForRest;
+                    return Some(action);
+                }
+            }
+            _ => {}
+        }
+        None
     }
 }
 
@@ -388,6 +503,141 @@ mod tests {
             arm: Arm::Right,
             x_direction: XDirection::TowardWrist,
         }
+    }
+
+    #[test]
+    fn workspace_requires_a_still_spread_before_a_sweep() {
+        let start = Instant::now();
+        let mut gesture = WorkspaceGesture::new();
+        gesture.observe(&ClassifierEvent::Pose(Pose::FingersSpread), start);
+        for i in 1..=25 {
+            assert_eq!(
+                gesture.sample(50, 0, start + Duration::from_millis(i * 20)),
+                None
+            );
+            assert!(!gesture.armed());
+        }
+    }
+
+    #[test]
+    fn workspace_arms_normally_after_a_myo_unlock_notice() {
+        let start = Instant::now();
+        let mut gesture = WorkspaceGesture::new();
+        gesture.observe(&arm_synced(), start);
+        gesture.observe(&ClassifierEvent::Unlocked, start);
+        gesture.observe(&ClassifierEvent::Pose(Pose::FingersSpread), start);
+        gesture.sample(0, 0, start + Duration::from_millis(200));
+        assert!(gesture.armed());
+    }
+
+    #[test]
+    fn workspace_rejects_drift_diagonals_stale_and_reversed_motion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (dx, dy, interval) in [
+            (3, 0, 20),
+            (19, 17, 20),
+            (0, 80, 20),
+            (8, 0, 60),
+            (-12, 0, 20),
+        ] {
+            let mut gesture = WorkspaceGesture::new();
+            gesture.observe(&ClassifierEvent::Pose(Pose::FingersSpread), start);
+            gesture.sample(0, 0, at(200));
+            assert!(gesture.armed());
+            if dx < 0 {
+                gesture.sample(20, 0, at(210));
+            }
+            for i in 1..=50 {
+                assert_eq!(
+                    gesture.sample(dx, dy, at(200 + i * interval)),
+                    None,
+                    "dx={dx}, dy={dy}, dt={interval}"
+                );
+            }
+            if dy > 0 {
+                assert!(!gesture.armed());
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_timeout_and_reset_discard_arming_and_partial_motion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let spread = ClassifierEvent::Pose(Pose::FingersSpread);
+        let mut gesture = WorkspaceGesture::new();
+        gesture.observe(&spread, start);
+        gesture.sample(0, 0, at(200));
+        assert!(gesture.armed());
+        gesture.sample(0, 0, at(2300));
+        assert!(!gesture.armed());
+        gesture.reset();
+        gesture.observe(&spread, at(2400));
+        gesture.sample(0, 0, at(4700));
+        assert!(!gesture.armed());
+        gesture.reset();
+        gesture.observe(&spread, at(4800));
+        gesture.sample(0, 0, at(5000));
+        gesture.sample(60, 0, at(5020));
+        gesture.reset();
+        assert!(!gesture.armed());
+        for i in 1..=10 {
+            assert_eq!(gesture.sample(60, 0, at(5020 + i * 20)), None);
+        }
+    }
+
+    #[test]
+    fn workspace_fist_before_sweep_moves_window() {
+        for (dx, expected) in [
+            (-20, WorkspaceAction::MovePrevious),
+            (20, WorkspaceAction::MoveNext),
+        ] {
+            let mut gesture = WorkspaceGesture::new();
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            gesture.observe(&arm_synced(), start);
+            gesture.observe(&ClassifierEvent::Pose(Pose::FingersSpread), start);
+            gesture.sample(0, 0, at(200));
+            gesture.observe(&ClassifierEvent::Pose(Pose::Fist), at(250));
+            // Curling the hand can jerk the band. Ignore this transition.
+            for i in 1..=4 {
+                assert_eq!(gesture.sample(-80, 0, at(250 + 20 * i)), None);
+            }
+            assert!(gesture.armed());
+            let actions: Vec<_> = (1..=20)
+                .filter_map(|i| gesture.sample(dx, 1, at(350 + i * 20)))
+                .collect();
+            assert_eq!(actions, [expected]);
+        }
+    }
+
+    #[test]
+    fn workspace_spread_then_sweep_fires_once_until_rest() {
+        let mut gesture = WorkspaceGesture::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let spread = ClassifierEvent::Pose(Pose::FingersSpread);
+        gesture.observe(&spread, start);
+        assert_eq!(gesture.sample(0, 0, at(100)), None);
+        assert!(!gesture.armed());
+        assert_eq!(gesture.sample(0, 0, at(200)), None);
+        assert!(gesture.armed());
+        let actions: Vec<_> = (1..=20)
+            .filter_map(|i| gesture.sample(18, -1, at(200 + i * 20)))
+            .collect();
+        assert_eq!(actions, [WorkspaceAction::Next]);
+        assert!(!gesture.armed());
+        gesture.observe(&spread, at(700));
+        assert_eq!(gesture.sample(0, 0, at(950)), None);
+        assert!(!gesture.armed());
+        gesture.observe(&ClassifierEvent::Pose(Pose::Rest), at(1000));
+        gesture.observe(&spread, at(1050));
+        gesture.sample(0, 0, at(1250));
+        let actions: Vec<_> = (1..=20)
+            .filter_map(|i| gesture.sample(-18, 1, at(1250 + i * 20)))
+            .collect();
+        assert_eq!(actions, [WorkspaceAction::Previous]);
     }
 
     #[test]
@@ -472,6 +722,97 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::LeftButton(ButtonState::Released)))
         );
+    }
+
+    #[test]
+    fn entering_mouse_mode_never_uses_an_old_calibration_pose() {
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Disabled);
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        gp.set_mode(OperatingMode::Mouse);
+        assert!(!gp.pointer_active());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        assert!(gp.poll().is_empty());
+    }
+
+    #[test]
+    fn classifier_lock_or_sync_failure_cancels_held_buttons() {
+        for event in [ClassifierEvent::Locked, ClassifierEvent::SyncFailed] {
+            let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
+            gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+            assert_eq!(gp.poll(), [Action::LeftButton(ButtonState::Pressed)]);
+            assert_eq!(
+                gp.handle_event(&event),
+                [Action::LeftButton(ButtonState::Released)]
+            );
+            assert!(gp.reset_input().is_empty());
+        }
+    }
+
+    #[test]
+    fn drag_moves_only_from_press_to_release_and_never_repeats() {
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        assert!(gp.pointer_active());
+        let fist = ClassifierEvent::Pose(Pose::Fist);
+        gp.handle_event(&fist);
+        assert!(
+            !gp.pointer_active(),
+            "wait out the hold timer before moving"
+        );
+        assert_eq!(gp.poll(), [Action::LeftButton(ButtonState::Pressed)]);
+        assert!(gp.pointer_active() && gp.engaged());
+        assert!(gp.handle_event(&fist).is_empty());
+        assert!(gp.poll().is_empty());
+        assert!(gp.pointer_active());
+        assert_eq!(
+            gp.handle_event(&ClassifierEvent::Pose(Pose::Rest)),
+            [Action::LeftButton(ButtonState::Released)]
+        );
+        assert!(!gp.engaged() && !gp.pointer_active());
+        assert!(gp.reset_input().is_empty());
+        gp.handle_event(&fist);
+        assert!(gp.poll().is_empty());
+    }
+
+    #[test]
+    fn mouse_requires_a_fresh_engage_pose_before_each_action() {
+        let mut cfg = default_cfg();
+        cfg.engagement_required = true;
+        let mut gp = GestureProcessor::new(cfg, OperatingMode::Mouse);
+        for pose in [Pose::Fist, Pose::WaveOut, Pose::WaveIn] {
+            assert!(gp.handle_event(&ClassifierEvent::Pose(pose)).is_empty());
+            assert!(gp.poll().is_empty(), "unexpected idle pose action {pose:?}");
+        }
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        gp.handle_event(&ClassifierEvent::Pose(Pose::WaveOut));
+        assert_eq!(gp.poll(), [Action::Scroll(-3)]);
+        assert!(!gp.pointer_active());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        assert!(gp.poll().is_empty());
+    }
+
+    #[test]
+    fn reset_releases_once_and_cancels_pending_poses_without_changing_mode() {
+        let mut gp = GestureProcessor::new(default_cfg(), OperatingMode::Mouse);
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        assert_eq!(gp.poll(), [Action::LeftButton(ButtonState::Pressed)]);
+        assert_eq!(
+            gp.reset_input(),
+            [Action::LeftButton(ButtonState::Released)]
+        );
+        assert!(gp.reset_input().is_empty());
+        assert!(gp.mouse_active());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::Fist));
+        assert!(gp.reset_input().is_empty());
+        assert!(gp.poll().is_empty());
+        gp.handle_event(&ClassifierEvent::Pose(Pose::FingersSpread));
+        assert!(gp.engaged());
+        assert!(gp.reset_input().is_empty());
+        assert!(!gp.engaged());
     }
 
     #[test]

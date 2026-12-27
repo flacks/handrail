@@ -22,6 +22,16 @@ pub struct LeapFrame {
     pub bytes: Vec<u8>,
 }
 
+impl LeapFrame {
+    // The device occasionally returns a short buffer with a successful DQBUF.
+    // A partial stereo image cannot provide a reliable fingertip or calibration.
+    pub fn complete_stereo(&self) -> bool {
+        !self.bytes.is_empty()
+            && self.bytes.len().is_multiple_of(2)
+            && self.bytes.len() as u64 / 2 == u64::from(self.width) * u64::from(self.height)
+    }
+}
+
 pub struct LeapCapture {
     stream: Stream<'static>,
     width: u32,
@@ -232,9 +242,8 @@ pub fn frame_telemetry(frame: u64, width: u32, height: u32, bytes: &[u8]) -> Lea
     let mut max_luma = 0u8;
     let mut samples = 0u64;
 
-    for pair in bytes.chunks_exact(2) {
-        let left = pair[0];
-        let right = pair[1];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[left, right] in pairs {
         sum += left as u64 + right as u64;
         max_luma = max_luma.max(left).max(right);
         samples += 2;

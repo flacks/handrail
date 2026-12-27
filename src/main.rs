@@ -43,14 +43,18 @@ mod ipc;
 mod leap;
 #[allow(dead_code)]
 mod leap_calibration;
+mod leap_probe;
 mod leap_tracker;
 #[allow(dead_code)]
 mod myo_orientation;
+mod myo_probe;
 mod output;
 #[allow(dead_code)]
 mod protocol;
 #[allow(dead_code)]
 mod spatial;
+mod workspace_output;
+mod workspaces;
 
 use anyhow::{Context, Result};
 use ble::BleCommand;
@@ -105,6 +109,26 @@ struct Cli {
     /// the daemon starts in `disabled`.
     #[arg(long)]
     enable_mouse: bool,
+
+    /// Run just the Myo workspace controller. Preview logs actions without creating input devices.
+    #[arg(long, value_enum, conflicts_with_all = ["enable_mouse", "ipc_socket"])]
+    workspaces: Option<workspaces::Mode>,
+
+    /// Use calibrated Leap motion exclusively. With Myo enabled, it supplies poses only.
+    #[arg(long, conflicts_with = "workspaces")]
+    leap_pointer: bool,
+
+    /// Measure incoming stereo frames for up to 5 s. No images are saved or input emitted.
+    #[arg(long, conflicts_with_all = ["myo_probe", "myo_compare", "workspaces", "enable_mouse", "ipc_socket", "leap_pointer"])]
+    leap_probe: bool,
+
+    /// Count raw EMG, IMU and classifier packets for five seconds without desktop input.
+    #[arg(long, conflicts_with_all = ["workspaces", "enable_mouse", "ipc_socket", "leap_pointer"])]
+    myo_probe: bool,
+
+    /// Compare raw muscle activity with the onboard poses for 30 seconds without desktop input.
+    #[arg(long, conflicts_with_all = ["myo_probe", "workspaces", "enable_mouse", "ipc_socket", "leap_pointer"])]
+    myo_compare: bool,
 }
 
 /// Internal control messages handled by the main event loop.
@@ -141,6 +165,24 @@ struct MyoTaskHandle {
     join: tokio::task::JoinHandle<()>,
     command_tx: mpsc::Sender<BleCommand>,
 }
+
+impl MyoTaskHandle {
+    async fn stop(mut self, rx: &mut mpsc::Receiver<ble::TimedEvent>) {
+        drop(self.command_tx);
+        // Cancels pending discovery, connect and event sends as well as streaming.
+        rx.close();
+        if tokio::time::timeout(Duration::from_secs(4), &mut self.join)
+            .await
+            .is_err()
+        {
+            self.join.abort();
+            let _ = self.join.await;
+            warn!("Timed out waiting for BLE shutdown");
+        }
+    }
+}
+
+type TimedTracking = (Instant, spatial::LeapTrackingTelemetry);
 
 struct LeapTaskHandle {
     cancel: Arc<AtomicBool>,
@@ -210,7 +252,7 @@ fn merge_client_imu_config_preserving_processor_roll(
 
 fn spawn_myo_task(
     device_address: Option<String>,
-    event_tx: mpsc::Sender<ble::MyoEvent>,
+    event_tx: mpsc::Sender<ble::TimedEvent>,
 ) -> MyoTaskHandle {
     let (command_tx, command_rx) = mpsc::channel::<BleCommand>(16);
     let join = tokio::spawn(async move {
@@ -229,7 +271,7 @@ struct LeapCaptureLoop {
     state: Arc<Mutex<SharedState>>,
     cancel: Arc<AtomicBool>,
     command_rx: std_mpsc::Receiver<LeapCalibrationCommand>,
-    tracking_tx: mpsc::Sender<spatial::LeapTrackingTelemetry>,
+    tracking_tx: mpsc::Sender<TimedTracking>,
 }
 
 fn spawn_leap_task(
@@ -238,7 +280,7 @@ fn spawn_leap_task(
     leap_height: u32,
     telemetry_tx: broadcast::Sender<Telemetry>,
     state: Arc<Mutex<SharedState>>,
-    leap_tracking_tx: mpsc::Sender<spatial::LeapTrackingTelemetry>,
+    leap_tracking_tx: mpsc::Sender<TimedTracking>,
 ) -> LeapTaskHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = cancel.clone();
@@ -332,6 +374,15 @@ fn run_leap_capture_loop(loop_state: LeapCaptureLoop) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                let captured_at = Instant::now();
+                if !frame.complete_stereo() {
+                    tracing::debug!(
+                        seq = frame.frame,
+                        bytes = frame.bytes.len(),
+                        "Skipping incomplete stereo frame"
+                    );
+                    continue;
+                }
                 backoff.record_success();
                 first_failure = true;
                 last_failure_delay_ms = 0;
@@ -358,6 +409,7 @@ fn run_leap_capture_loop(loop_state: LeapCaptureLoop) {
                         preview_fps: preview_rate.fps,
                     },
                 );
+                let _ = leap_tracking_tx.try_send((captured_at, tracking.clone()));
                 let preview = leap::stereo_preview(
                     frame.frame,
                     frame.width,
@@ -400,7 +452,6 @@ fn run_leap_capture_loop(loop_state: LeapCaptureLoop) {
                 let _ = telemetry_tx.send(Telemetry::Interaction(spatial::leap_tracking_event(
                     &tracking,
                 )));
-                let _ = leap_tracking_tx.try_send(tracking);
                 std::thread::yield_now();
             }
             Err(e) => {
@@ -492,6 +543,21 @@ fn sleep_with_cancel(cancel: &AtomicBool, duration: Duration) {
     }
 }
 
+// One controller per login user. Hold the descriptor through BLE shutdown.
+fn acquire_controller_lock() -> Result<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("HOME"))
+        .context("No user runtime or home directory for controller lock")?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(dir).join(".handrail.lock"))?;
+    file.try_lock()
+        .context("Cannot acquire Handrail lock. Stop any running controller first")?;
+    Ok(file)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -501,6 +567,7 @@ async fn main() -> Result<()> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cli.log_level)))
         .init();
 
+    let _instance = acquire_controller_lock()?;
     info!("handrail starting");
 
     // Resolve the config path: explicit --config wins, otherwise fall back
@@ -531,6 +598,22 @@ async fn main() -> Result<()> {
     if let Some(addr) = cli.device {
         cfg.device_address = Some(addr);
     }
+    if cli.leap_probe {
+        return leap_probe::run(&cfg.sources.leap);
+    }
+    if cli.myo_probe || cli.myo_compare {
+        let address = cfg.device_address.as_deref().context(
+            "Pass --device or set device_address in your Handrail config for diagnostics",
+        )?;
+        return if cli.myo_compare {
+            myo_probe::compare(address).await
+        } else {
+            myo_probe::run(address).await
+        };
+    }
+    if let Some(mode) = cli.workspaces {
+        return workspaces::run(mode, cfg).await;
+    }
     if let Some(socket) = cli.ipc_socket {
         cfg.ipc_socket = if socket == "none" {
             None
@@ -549,7 +632,14 @@ async fn main() -> Result<()> {
     );
 
     let myo_enabled = cfg.sources.myo.enabled;
-    let mouse = Arc::new(Mutex::new(PointerOutputDevice::new(myo_enabled)?));
+    let optical_pointer = cli.leap_pointer || (cfg.sources.leap.enabled && !myo_enabled);
+    if cli.leap_pointer {
+        cfg.sources.leap.enabled = true;
+    }
+    info!(optical_pointer, "Pointer motion source fixed for this run");
+    let mouse = Arc::new(Mutex::new(PointerOutputDevice::new(
+        cfg.initial_mode == OperatingMode::Mouse,
+    )?));
     let imu_proc = Arc::new(Mutex::new(ImuProcessor::new(cfg.imu.clone())));
     let gesture_proc = Arc::new(Mutex::new(GestureProcessor::new(
         cfg.gestures.clone(),
@@ -597,14 +687,16 @@ async fn main() -> Result<()> {
 
     let (telemetry_tx, _) = broadcast::channel::<Telemetry>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMsg>(64);
-    let (ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::MyoEvent>(64);
-    let (leap_tracking_tx, mut leap_tracking_rx) =
-        mpsc::channel::<spatial::LeapTrackingTelemetry>(64);
+    let (mut ble_evt_tx, mut ble_evt_rx) = mpsc::channel::<ble::TimedEvent>(64);
+    let (mut leap_tracking_tx, mut leap_tracking_rx) = mpsc::channel::<TimedTracking>(64);
     let fusion_state = Arc::new(Mutex::new(FusionState::new(FusionConfig::default())));
     let leap_device_path = cfg.sources.leap.device_path.clone();
     let leap_width = cfg.sources.leap.width;
     let leap_height = cfg.sources.leap.height;
 
+    // Once requested, Myo engagement stays mandatory through loss or disable.
+    let mut require_myo = myo_enabled;
+    let mut accept_after = Instant::now();
     let mut myo_task = if myo_enabled {
         Some(spawn_myo_task(
             cfg.device_address.clone(),
@@ -643,12 +735,48 @@ async fn main() -> Result<()> {
         info!("Waiting for Myo connection...");
     }
     let mut imu_frame_count: u64 = 0;
+    let mut last_imu: Option<Instant> = None;
+    let mut last_leap: Option<Instant> = None;
+    let mut watchdog = tokio::time::interval(Duration::from_millis(50));
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
 
     loop {
         tokio::select! {
+            _ = term.recv() => break,
+            _ = interrupt.recv() => break,
+            _ = hangup.recv() => break,
+            _ = watchdog.tick() => {
+                if last_imu.is_some_and(|at| at.elapsed() >= ble::STALE_AFTER) {
+                    last_imu = None;
+                    reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+                    imu_proc.lock().await.reset();
+                }
+                if last_leap.is_some_and(|at| at.elapsed() >= ble::STALE_AFTER) {
+                    last_leap = None;
+                    reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+                }
+            }
             event = ble_evt_rx.recv() => {
                 match event {
-                    Some(e) => {
+                    Some((at,e)) => {
+                        if myo_task.is_none() { continue; }
+                        if matches!(e, ble::MyoEvent::Imu(_) | ble::MyoEvent::Classifier(_))
+                            && !matches!(e,ble::MyoEvent::Classifier(protocol::ClassifierEvent::Pose(protocol::Pose::DoubleTap)))
+                            && (at < accept_after || at.elapsed() >= ble::STALE_AFTER) {
+                            reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+                            imu_proc.lock().await.reset();
+                            last_imu = None;
+                            continue;
+                        }
+                        match e {
+                            ble::MyoEvent::Imu(_) => last_imu = Some(at),
+                            ble::MyoEvent::Hunting { .. } | ble::MyoEvent::Disconnected | ble::MyoEvent::Streaming(_) => last_imu = None,
+                            _ => {}
+                        }
                         let ble_cmd_tx = myo_task.as_ref().map(|task| task.command_tx.clone());
                         handle_ble_event(
                             e,
@@ -659,8 +787,9 @@ async fn main() -> Result<()> {
                             &state,
                             &telemetry_tx,
                             ble_cmd_tx.as_ref(),
-                            &control_tx,
+                            &live_config,
                             &mut imu_frame_count,
+                            optical_pointer,
                         ).await;
                     }
                     None => {
@@ -671,27 +800,55 @@ async fn main() -> Result<()> {
             }
 
             tracking = leap_tracking_rx.recv() => {
-                if let Some(tracking) = tracking {
+                if let Some((at,tracking)) = tracking {
+                    if !optical_pointer || leap_task.is_none() { continue; }
+                    if at < accept_after || at.elapsed() >= ble::STALE_AFTER {
+                        reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+                        last_leap = None;
+                        continue;
+                    }
+                    last_leap = Some(at);
+                    if (require_myo && (myo_task.is_none() || last_imu.is_none_or(|t| t.elapsed() >= ble::STALE_AFTER)))
+                        || !allow_leap_motion(&*gesture_proc.lock().await, require_myo) {
+                        fusion_state.lock().await.reset();
+                        continue;
+                    }
                     let decision = fusion_state.lock().await.handle_leap_tracking(&tracking);
-                    if let Some(decision) = decision {
-                        let pointer_active = gesture_proc.lock().await.pointer_active();
-                        if pointer_active && matches!(decision.action, FusionAction::LeapPointerMove) {
-                            if let Err(e) = mouse.lock().await.move_cursor(decision.dx, decision.dy) {
-                                error!("Failed to move cursor from Leap pointer: {e:#}");
-                            }
-                            let _ = telemetry_tx.send(Telemetry::Interaction(spatial::fusion_pointer_event(
-                                decision.dx,
-                                decision.dy,
-                                decision.confidence,
-                                decision.label,
-                            )));
+                    if let Some(decision) = decision
+                        && matches!(decision.action, FusionAction::LeapPointerMove) {
+                        if let Err(e) = mouse.lock().await.move_cursor(decision.dx, decision.dy) {
+                            error!("Failed to move cursor from Leap pointer: {e:#}");
                         }
+                        let _ = telemetry_tx.send(Telemetry::Interaction(spatial::fusion_pointer_event(
+                            decision.dx,
+                            decision.dy,
+                            decision.confidence,
+                            decision.label,
+                        )));
                     }
                 }
             }
 
             ctl = control_rx.recv() => {
                 if let Some(ctl) = ctl {
+                    if matches!(ctl, ControlMsg::SetSourceTarget(..) | ControlMsg::SetGestureConfig(..)
+                        | ControlMsg::LeapCalibration(..) | ControlMsg::SetMode(..)) {
+                        reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+                        if matches!(ctl, ControlMsg::SetSourceTarget(DeviceKind::Myo, SourceTarget::Enabled)) {
+                            require_myo = true;
+                        }
+                        if matches!(ctl, ControlMsg::SetSourceTarget(DeviceKind::Myo, SourceTarget::Disabled))
+                            && let Some(task) = myo_task.take() {
+                            task.stop(&mut ble_evt_rx).await;
+                            (ble_evt_tx, ble_evt_rx) = mpsc::channel(64);
+                        }
+                        if matches!(ctl, ControlMsg::SetSourceTarget(DeviceKind::Leap, SourceTarget::Disabled)) {
+                            (leap_tracking_tx, leap_tracking_rx) = mpsc::channel(64);
+                        }
+                        accept_after = Instant::now();
+                        last_imu = None;
+                        last_leap = None;
+                    }
                     handle_control(
                         ctl,
                         &mouse,
@@ -714,7 +871,18 @@ async fn main() -> Result<()> {
             }
         }
     }
+    reset_pointer(&mouse, &gesture_proc, &fusion_state).await;
+    if let Some(task) = leap_task {
+        task.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(task) = myo_task {
+        task.stop(&mut ble_evt_rx).await;
+    }
     Ok(())
+}
+
+fn allow_leap_motion(gp: &GestureProcessor, myo_enabled: bool) -> bool {
+    gp.mouse_active() && (!myo_enabled || gp.pointer_active())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -727,9 +895,16 @@ async fn handle_ble_event(
     state: &Arc<Mutex<SharedState>>,
     telemetry_tx: &broadcast::Sender<Telemetry>,
     ble_cmd_tx: Option<&mpsc::Sender<BleCommand>>,
-    control_tx: &mpsc::Sender<ControlMsg>,
+    live_config: &Arc<Mutex<config::Config>>,
     imu_frame_count: &mut u64,
+    optical_pointer: bool,
 ) {
+    if matches!(
+        event,
+        ble::MyoEvent::Disconnected | ble::MyoEvent::Streaming(_)
+    ) {
+        reset_pointer(mouse, gesture_proc, fusion_state).await;
+    }
     match event {
         ble::MyoEvent::Hunting { message } => {
             info!("Myo hunting: {message}");
@@ -767,27 +942,6 @@ async fn handle_ble_event(
             let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
         }
 
-        ble::MyoEvent::Disabled => {
-            info!("Myo disabled");
-            imu_proc.lock().await.reset();
-            *imu_frame_count = 0;
-            let status = StatusTelemetry {
-                connected: false,
-                address: None,
-                message: "disabled".to_string(),
-            };
-            let daemon_status = {
-                let mut guard = state.lock().await;
-                guard.myo_enabled = false;
-                guard.myo_state = DeviceState::Disabled;
-                guard.myo_message = "disabled".into();
-                guard.last_status = status.clone();
-                daemon_status_from_state(&guard)
-            };
-            let _ = telemetry_tx.send(Telemetry::Status(status));
-            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
-        }
-
         ble::MyoEvent::Disconnected => {
             warn!("Myo disconnected. Waiting for reconnect...");
             imu_proc.lock().await.reset();
@@ -816,15 +970,7 @@ async fn handle_ble_event(
             *imu_frame_count += 1;
 
             let hold_actions = gesture_proc.lock().await.poll();
-            apply_actions(
-                mouse,
-                imu_proc,
-                gesture_proc,
-                ble_cmd_tx,
-                control_tx,
-                hold_actions,
-            )
-            .await;
+            apply_actions(mouse, imu_proc, ble_cmd_tx, hold_actions).await;
 
             let (mouse_active, pointer_active, engaged) = {
                 let gp = gesture_proc.lock().await;
@@ -834,9 +980,8 @@ async fn handle_ble_event(
             // telemetry — calibration's motion stage reads these to verify
             // axis mapping in Disabled mode. Only the actual uinput cursor
             // write is gated on pointer_active, so the cursor doesn't move
-            // unless we're in Mouse mode AND engagement-required is met. When
-            // Leap has a high-confidence hand intent, fusion may suppress the
-            // outgoing Myo delta so Sway sees one coherent virtual HID stream.
+            // unless we're in Mouse mode AND engagement-required is met.
+            // An optical pointer never falls back to gyro motion mid-drag.
             let (dx, dy, bias_gyro, at_rest, arm_sign_x, arm_sign_y, imu_diag) = {
                 let mut ip = imu_proc.lock().await;
                 let (raw_dx, raw_dy) =
@@ -847,33 +992,15 @@ async fn handle_ble_event(
                 let imu_diag = ip.diagnostics();
                 drop(ip);
 
-                let fusion_decision =
-                    fusion_state
-                        .lock()
-                        .await
-                        .handle_myo_motion(fusion::MyoMotionSample {
-                            dx: raw_dx,
-                            dy: raw_dy,
-                            mouse_active,
-                            engaged,
-                        });
-                let (dx, dy) = (fusion_decision.dx, fusion_decision.dy);
-                match fusion_decision.action {
-                    FusionAction::LeftClick if pointer_active => {
-                        let mut out = mouse.lock().await;
-                        if let Err(e) = out.left_button(true).and_then(|_| out.left_button(false)) {
-                            error!("Failed to emit Leap click action: {e:#}");
-                        }
-                    }
-                    FusionAction::LeftClick => {}
-                    FusionAction::SuppressMyoMotion | FusionAction::LeapPointerMove => {}
-                    FusionAction::None => {
-                        if pointer_active && let Err(e) = mouse.lock().await.move_cursor(dx, dy) {
-                            error!("Failed to move cursor: {e:#}");
-                        }
-                    }
+                if !optical_pointer
+                    && pointer_active
+                    && let Err(e) = mouse.lock().await.move_cursor(raw_dx, raw_dy)
+                {
+                    error!("Failed to move cursor: {e:#}");
                 }
-                (dx, dy, bias, at_rest, arm_sign_x, arm_sign_y, imu_diag)
+                (
+                    raw_dx, raw_dy, bias, at_rest, arm_sign_x, arm_sign_y, imu_diag,
+                )
             };
 
             // Stream telemetry every 2nd frame (~25 Hz) to keep IPC light.
@@ -947,15 +1074,12 @@ async fn handle_ble_event(
                 mouse_active,
             )));
 
-            apply_actions(
-                mouse,
-                imu_proc,
-                gesture_proc,
-                ble_cmd_tx,
-                control_tx,
-                actions,
-            )
-            .await;
+            if let Some(mode) = apply_actions(mouse, imu_proc, ble_cmd_tx, actions).await {
+                // Handle the safety stop inline. Sending to our own bounded
+                // control queue could block forever if it was already full.
+                reset_pointer(mouse, gesture_proc, fusion_state).await;
+                change_mode(mode, mouse, gesture_proc, live_config, state, telemetry_tx).await;
+            }
         }
 
         ble::MyoEvent::Battery(level) => {
@@ -971,14 +1095,39 @@ async fn handle_ble_event(
     }
 }
 
+// This path must also work when the BLE command channel is dead or full.
+async fn reset_pointer(
+    mouse: &Arc<Mutex<PointerOutputDevice>>,
+    gesture: &Arc<Mutex<GestureProcessor>>,
+    fusion: &Arc<Mutex<FusionState>>,
+) {
+    fusion.lock().await.reset();
+    let actions = gesture.lock().await.reset_input();
+    release_buttons(mouse, actions).await;
+}
+
+async fn release_buttons(mouse: &Arc<Mutex<PointerOutputDevice>>, actions: Vec<Action>) {
+    let mut out = mouse.lock().await;
+    for action in actions {
+        let result = match action {
+            Action::LeftButton(ButtonState::Released) => out.left_button(false),
+            Action::RightButton(ButtonState::Released) => out.right_button(false),
+            Action::MiddleButton(ButtonState::Released) => out.middle_button(false),
+            _ => continue,
+        };
+        if let Err(e) = result {
+            error!("Could not release pointer button: {e:#}");
+        }
+    }
+}
+
 async fn apply_actions(
     mouse: &Arc<Mutex<PointerOutputDevice>>,
     imu_proc: &Arc<Mutex<ImuProcessor>>,
-    gesture_proc: &Arc<Mutex<GestureProcessor>>,
     ble_cmd_tx: Option<&mpsc::Sender<BleCommand>>,
-    control_tx: &mpsc::Sender<ControlMsg>,
     actions: Vec<Action>,
-) {
+) -> Option<OperatingMode> {
+    let mut mode = None;
     for action in actions {
         let result = match action {
             Action::LeftButton(ButtonState::Pressed) => mouse.lock().await.left_button(true),
@@ -990,7 +1139,7 @@ async fn apply_actions(
             Action::Scroll(delta) => mouse.lock().await.scroll(delta),
             Action::Vibrate(kind) => {
                 if let Some(ble_cmd_tx) = ble_cmd_tx {
-                    let _ = ble_cmd_tx.send(BleCommand::Vibrate(kind)).await;
+                    let _ = ble_cmd_tx.try_send(BleCommand::Vibrate(kind));
                 }
                 Ok(())
             }
@@ -1006,11 +1155,7 @@ async fn apply_actions(
                 Ok(())
             }
             Action::RequestMode(target) => {
-                // Forward through the same control channel that GUI/TUI use,
-                // so the mode change is treated identically and snapshotted.
-                info!("Band requested mode change to {}", target);
-                let _ = control_tx.send(ControlMsg::SetMode(target)).await;
-                let _ = gesture_proc; // silence unused
+                mode = Some(target);
                 Ok(())
             }
         };
@@ -1018,6 +1163,40 @@ async fn apply_actions(
             error!("Input action failed: {e:#}");
         }
     }
+    mode
+}
+
+async fn change_mode(
+    target: OperatingMode,
+    mouse: &Arc<Mutex<PointerOutputDevice>>,
+    gesture_proc: &Arc<Mutex<GestureProcessor>>,
+    live_config: &Arc<Mutex<config::Config>>,
+    state: &Arc<Mutex<SharedState>>,
+    telemetry_tx: &broadcast::Sender<Telemetry>,
+) {
+    if target == OperatingMode::Mouse {
+        let mut output = mouse.lock().await;
+        if matches!(*output, PointerOutputDevice::Noop(_)) {
+            match PointerOutputDevice::new(true) {
+                Ok(device) => *output = device,
+                Err(e) => {
+                    error!("Cannot enable virtual pointer: {e:#}");
+                    return;
+                }
+            }
+        }
+    }
+    let release_actions = gesture_proc.lock().await.set_mode(target);
+    release_buttons(mouse, release_actions).await;
+    let daemon_status = {
+        let mut guard = state.lock().await;
+        guard.mode = target;
+        daemon_status_from_state(&guard)
+    };
+    live_config.lock().await.initial_mode = target;
+    info!("Mode → {}", target);
+    let _ = telemetry_tx.send(Telemetry::Mode(target));
+    let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1030,48 +1209,26 @@ async fn handle_control(
     state: &Arc<Mutex<SharedState>>,
     saved_config_path: &Option<PathBuf>,
     myo_task: &mut Option<MyoTaskHandle>,
-    ble_evt_tx: &mpsc::Sender<ble::MyoEvent>,
+    ble_evt_tx: &mpsc::Sender<ble::TimedEvent>,
     myo_device_address: &Option<String>,
     leap_task: &mut Option<LeapTaskHandle>,
     leap_device_path: &Option<String>,
     leap_width: u32,
     leap_height: u32,
     telemetry_tx: &broadcast::Sender<Telemetry>,
-    leap_tracking_tx: &mpsc::Sender<spatial::LeapTrackingTelemetry>,
+    leap_tracking_tx: &mpsc::Sender<TimedTracking>,
 ) {
     match ctl {
         ControlMsg::SetMode(target) => {
-            let release_actions = gesture_proc.lock().await.set_mode(target);
-            // Release any held buttons cleanly when leaving Mouse mode.
-            for action in release_actions {
-                let result = match action {
-                    Action::LeftButton(state) => mouse
-                        .lock()
-                        .await
-                        .left_button(state == ButtonState::Pressed),
-                    Action::RightButton(state) => mouse
-                        .lock()
-                        .await
-                        .right_button(state == ButtonState::Pressed),
-                    Action::MiddleButton(state) => mouse
-                        .lock()
-                        .await
-                        .middle_button(state == ButtonState::Pressed),
-                    _ => Ok(()),
-                };
-                if let Err(e) = result {
-                    error!("Input action failed: {e:#}");
-                }
-            }
-            let daemon_status = {
-                let mut guard = state.lock().await;
-                guard.mode = target;
-                daemon_status_from_state(&guard)
-            };
-            live_config.lock().await.initial_mode = target;
-            info!("Mode → {}", target);
-            let _ = telemetry_tx.send(Telemetry::Mode(target));
-            let _ = telemetry_tx.send(Telemetry::DaemonStatus(daemon_status));
+            change_mode(
+                target,
+                mouse,
+                gesture_proc,
+                live_config,
+                state,
+                telemetry_tx,
+            )
+            .await
         }
         ControlMsg::SetImuConfig(c) => {
             let merged = {
@@ -1109,10 +1266,9 @@ async fn handle_control(
                         }
                     }
                     SourceTarget::Disabled => {
-                        if let Some(task) = myo_task.take() {
-                            task.join.abort();
-                        }
-                        let _ = ble_evt_tx.send(ble::MyoEvent::Disabled).await;
+                        // The main loop drains and stops the producer before this update.
+                        debug_assert!(myo_task.is_none());
+                        imu_proc.lock().await.reset();
                     }
                 }
             }
@@ -1212,7 +1368,7 @@ async fn handle_control(
         }
         ControlMsg::Vibrate(kind) => {
             if let Some(task) = myo_task.as_ref() {
-                let _ = task.command_tx.send(BleCommand::Vibrate(kind)).await;
+                let _ = task.command_tx.try_send(BleCommand::Vibrate(kind));
             }
         }
         ControlMsg::SendSnapshot => {
@@ -1366,7 +1522,7 @@ mod tests {
         Arc<Mutex<GestureProcessor>>,
         Arc<Mutex<config::Config>>,
         Arc<Mutex<SharedState>>,
-        mpsc::Sender<ble::MyoEvent>,
+        mpsc::Sender<ble::TimedEvent>,
         broadcast::Sender<Telemetry>,
     );
 
@@ -1832,5 +1988,155 @@ mod tests {
             choose_save_path(Some(store_path), Some(default_path.clone())),
             default_path
         );
+    }
+
+    #[tokio::test]
+    async fn myo_loss_clears_left_button_state() {
+        use protocol::{ClassifierEvent::Pose as P, Pose::*};
+        {
+            let event = ble::MyoEvent::Disconnected;
+            let cfg = config::Config {
+                initial_mode: OperatingMode::Mouse,
+                ..Default::default()
+            };
+            let (mouse, imu, gesture, control, state, _, tx) =
+                control_test_context(cfg.clone(), cfg.imu);
+            state.lock().await.mode = OperatingMode::Mouse;
+            state.lock().await.myo_state = DeviceState::Streaming;
+            let fusion = Arc::new(Mutex::new(FusionState::new(FusionConfig::default())));
+            let mut count = 0;
+            let mut gp = gesture.lock().await;
+            gp.handle_event(&P(FingersSpread));
+            assert!(gp.pointer_active());
+            gp.handle_event(&P(Fist));
+            tokio::time::sleep(StdDuration::from_millis(85)).await;
+            let held = gp.poll();
+            assert!(held.contains(&Action::LeftButton(ButtonState::Pressed)));
+            drop(gp);
+            apply_actions(&mouse, &imu, None, held).await;
+            handle_ble_event(
+                event, &mouse, &imu, &gesture, &fusion, &state, &tx, None, &control, &mut count,
+                false,
+            )
+            .await;
+            let mut gp = gesture.lock().await;
+            let later_release = gp.set_mode(OperatingMode::Disabled);
+            assert!(
+                later_release.is_empty(),
+                "a later mode change must not have to clean up a lost source"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn myo_loss_clears_engagement() {
+        let cfg = config::Config {
+            initial_mode: OperatingMode::Mouse,
+            ..Default::default()
+        };
+        let (mouse, imu, gesture, control, state, _, tx) =
+            control_test_context(cfg.clone(), cfg.imu);
+        state.lock().await.mode = OperatingMode::Mouse;
+        state.lock().await.myo_state = DeviceState::Streaming;
+        let fusion = Arc::new(Mutex::new(FusionState::new(FusionConfig::default())));
+        let mut count = 0;
+        gesture
+            .lock()
+            .await
+            .handle_event(&protocol::ClassifierEvent::Pose(
+                protocol::Pose::FingersSpread,
+            ));
+        assert!(gesture.lock().await.pointer_active());
+        handle_ble_event(
+            ble::MyoEvent::Disconnected,
+            &mouse,
+            &imu,
+            &gesture,
+            &fusion,
+            &state,
+            &tx,
+            None,
+            &control,
+            &mut count,
+            false,
+        )
+        .await;
+        assert!(
+            !gesture.lock().await.engaged(),
+            "source loss must clear the previous engagement"
+        );
+    }
+
+    #[test]
+    fn workspace_cli_is_explicit_and_excludes_pointer_output() {
+        assert!(Cli::try_parse_from(["handrail", "--workspaces", "preview"]).is_ok());
+        assert!(Cli::try_parse_from(["handrail", "--workspaces", "live"]).is_ok());
+        assert!(Cli::try_parse_from(["handrail", "--leap-pointer"]).is_ok());
+        assert!(Cli::try_parse_from(["handrail", "--leap-probe"]).is_ok());
+        for option in [
+            "--leap-pointer",
+            "--enable-mouse",
+            "--myo-probe",
+            "--myo-compare",
+        ] {
+            assert!(Cli::try_parse_from(["handrail", "--leap-probe", option]).is_err());
+        }
+        assert!(Cli::try_parse_from(["handrail", "--leap-probe", "--workspaces", "live"]).is_err());
+        assert!(
+            Cli::try_parse_from(["handrail", "--workspaces", "preview", "--leap-pointer"]).is_err()
+        );
+        for option in ["--myo-probe", "--myo-compare"] {
+            assert!(Cli::try_parse_from(["handrail", option]).is_ok());
+            assert!(Cli::try_parse_from(["handrail", option, "--workspaces", "preview"]).is_err());
+            for flag in ["--enable-mouse", "--leap-pointer"] {
+                assert!(Cli::try_parse_from(["handrail", option, flag]).is_err());
+            }
+        }
+        assert!(Cli::try_parse_from(["handrail", "--myo-compare", "--myo-probe"]).is_err());
+        assert!(Cli::try_parse_from(["handrail", "--myo-probe", "--device", "A"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "handrail",
+                "--myo-probe",
+                "--device",
+                "A",
+                "--workspaces",
+                "live"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["handrail", "--workspaces"]).is_err());
+        for option in ["preview", "live"] {
+            assert!(
+                Cli::try_parse_from(["handrail", "--workspaces", option, "--enable-mouse"])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn leap_only_requires_explicit_mouse_mode_but_not_a_myo_pose() {
+        let mut gp =
+            GestureProcessor::new(config::GestureConfig::default(), OperatingMode::Disabled);
+        assert!(!allow_leap_motion(&gp, false));
+        gp.set_mode(OperatingMode::Mouse);
+        assert!(allow_leap_motion(&gp, false));
+        assert!(!allow_leap_motion(&gp, true));
+    }
+
+    #[tokio::test]
+    async fn stopping_during_connect_signals_the_producer_even_with_a_full_queue() {
+        let (command_tx, _command_rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send((Instant::now(), ble::MyoEvent::Disconnected))
+            .unwrap();
+        let join = tokio::spawn(async move {
+            tx.closed().await;
+        });
+        let task = MyoTaskHandle { join, command_tx };
+        tokio::time::timeout(Duration::from_millis(300), task.stop(&mut rx))
+            .await
+            .expect("stop must interrupt discovery and pending connections");
+        assert!(rx.is_closed());
     }
 }

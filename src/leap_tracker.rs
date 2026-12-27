@@ -34,8 +34,9 @@ pub fn detect_primitives(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
 
-    for (idx, pair) in bytes.chunks_exact(2).take(sample_count).enumerate() {
-        let luma = ((pair[0] as u16 + pair[1] as u16) / 2) as u8;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (idx, &[left, right]) in pairs.iter().take(sample_count).enumerate() {
+        let luma = ((left as u16 + right as u16) / 2) as u8;
         if luma < MIN_SIGNAL_FLOOR || luma < threshold {
             continue;
         }

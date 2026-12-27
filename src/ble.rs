@@ -11,7 +11,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bluer::{Adapter, Address, Device, Session, gatt::remote::Characteristic};
 use futures::StreamExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::sleep;
 #[allow(unused_imports)]
 use tracing::debug;
@@ -24,7 +24,9 @@ use crate::protocol::{
     parse_classifier_event, parse_imu,
 };
 use crate::spatial::DeviceState;
-// VibrationKind used in initialize_myo (connection confirmation vibrate)
+// Timestamp at receipt, before any waiting on the application queue.
+pub type TimedEvent = (Instant, MyoEvent);
+pub const STALE_AFTER: Duration = Duration::from_millis(200);
 
 /// Events emitted from the BLE layer to the main event loop.
 #[derive(Debug)]
@@ -33,7 +35,6 @@ pub enum MyoEvent {
         message: String,
     },
     Streaming(Address),
-    Disabled,
     Disconnected,
     Imu(ImuData),
     Classifier(ClassifierEvent),
@@ -86,8 +87,8 @@ pub enum BleCommand {
 /// don't deadlock the main loop.
 pub async fn run(
     device_address: Option<String>,
-    tx: tokio::sync::mpsc::Sender<MyoEvent>,
-    cmd_rx: tokio::sync::mpsc::Receiver<BleCommand>,
+    tx: tokio::sync::mpsc::Sender<TimedEvent>,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<BleCommand>,
 ) -> Result<()> {
     let session = Session::new()
         .await
@@ -103,10 +104,12 @@ pub async fn run(
 
     info!("Bluetooth adapter: {}", adapter.name());
 
-    let cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(cmd_rx));
-
     loop {
-        match connect_and_run(&adapter, device_address.as_deref(), &tx, cmd_rx.clone()).await {
+        while cmd_rx.try_recv().is_ok() {}
+        if cmd_rx.is_closed() || tx.is_closed() {
+            return Ok(());
+        }
+        match connect_and_run(&adapter, device_address.as_deref(), &tx, &mut cmd_rx).await {
             Ok(()) => {
                 info!("BLE session ended cleanly");
             }
@@ -115,17 +118,27 @@ pub async fn run(
             }
         }
 
-        let _ = tx.send(MyoEvent::Disconnected).await;
+        if cmd_rx.is_closed()
+            || tx
+                .send((Instant::now(), MyoEvent::Disconnected))
+                .await
+                .is_err()
+        {
+            return Ok(());
+        }
         info!("Reconnecting in 3s...");
-        sleep(Duration::from_secs(3)).await;
+        tokio::select! {
+            _ = tx.closed() => return Ok(()),
+            _ = sleep(Duration::from_secs(3)) => {}
+        }
     }
 }
 
 async fn connect_and_run(
     adapter: &Adapter,
     device_address: Option<&str>,
-    tx: &tokio::sync::mpsc::Sender<MyoEvent>,
-    cmd_rx: std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<BleCommand>>>,
+    tx: &tokio::sync::mpsc::Sender<TimedEvent>,
+    cmd_rx: &mut tokio::sync::mpsc::Receiver<BleCommand>,
 ) -> Result<()> {
     let addr = match device_address {
         Some(addr_str) => {
@@ -137,16 +150,22 @@ async fn connect_and_run(
         }
         None => {
             info!("Scanning for Myo armband...");
-            find_myo(adapter).await?
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                result = find_myo(adapter) => result?,
+            }
         }
     };
 
     info!("Connecting to Myo at {addr}...");
     let mut lifecycle = MyoLifecycleState::default();
     lifecycle.on_connecting(addr.to_string());
-    tx.send(MyoEvent::Hunting {
-        message: lifecycle.message.clone(),
-    })
+    tx.send((
+        Instant::now(),
+        MyoEvent::Hunting {
+            message: lifecycle.message.clone(),
+        },
+    ))
     .await
     .context("Event channel closed")?;
 
@@ -154,41 +173,83 @@ async fn connect_and_run(
         .device(addr)
         .context("Failed to get device handle")?;
 
-    // Connect (retry a couple of times)
-    for attempt in 1..=3 {
-        match device.connect().await {
-            Ok(()) => break,
-            Err(e) if attempt < 3 => {
-                warn!("Connect attempt {attempt} failed: {e}; retrying...");
-                sleep(Duration::from_secs(2)).await;
+    // BlueZ keeps pending connects alive if the D-Bus caller simply goes
+    // away. Stop explicitly, and never take over an existing client.
+    if device.is_connected().await? {
+        bail!("Myo already connected. Close its other client first");
+    }
+    let mut restore = None;
+    let result = tokio::select! {
+        biased;
+        _ = tx.closed() => Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(12), device.connect()) => {
+            match result {
+                Err(_) => Err(anyhow!("Myo connection timed out. Check that it is awake and unplugged")),
+                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(())) => {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => Ok(()),
+                        result = stream(&device, tx, cmd_rx, &mut restore, lifecycle) => result,
+                    }
+                }
             }
-            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Some(cmd_char) = restore
+        && device.is_connected().await.unwrap_or(false)
+    {
+        for command in [
+            protocol::cmd_set_mode(EmgMode::None, ImuMode::None, ClassifierMode::Disabled),
+            protocol::cmd_unlock(protocol::UnlockType::Lock),
+            protocol::cmd_set_sleep_mode(SleepMode::Normal),
+        ] {
+            if let Err(e) = cmd_char.write(&command).await {
+                warn!("Could not restore Myo idle state: {e}");
+            }
         }
     }
+    if let Err(e) = device.disconnect().await
+        && device.is_connected().await.unwrap_or(false)
+    {
+        warn!("Could not disconnect Myo: {e}");
+    }
+    result
+}
 
+async fn stream(
+    device: &Device,
+    tx: &tokio::sync::mpsc::Sender<TimedEvent>,
+    cmd_rx: &mut tokio::sync::mpsc::Receiver<BleCommand>,
+    restore: &mut Option<Characteristic>,
+    mut lifecycle: MyoLifecycleState,
+) -> Result<()> {
+    let addr = device.address();
     info!("Connected to Myo. Discovering services...");
 
     // Dump full GATT table at debug level so we can see exactly what BlueZ reports
-    dump_gatt(&device).await;
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        dump_gatt(device).await;
+    }
 
     // Wait for GATT service discovery, then find all characteristics we need
     info!("Discovering GATT characteristics...");
-    let cmd_char = find_characteristic_async(&device, &char_command())
+    let cmd_char = find_characteristic_async(device, &char_command())
         .await?
         .ok_or_else(|| anyhow!("Command characteristic not found — is the Myo fully connected?"))?;
 
     // Find IMU and classifier characteristics
-    let imu_char = find_characteristic_async(&device, &char_imu_data())
+    let imu_char = find_characteristic_async(device, &char_imu_data())
         .await?
         .ok_or_else(|| anyhow!("IMU data characteristic not found"))?;
-    let cls_char = find_characteristic_async(&device, &char_classifier_event())
+    let cls_char = find_characteristic_async(device, &char_classifier_event())
         .await?
         .ok_or_else(|| anyhow!("Classifier event characteristic not found"))?;
 
     // Standard BLE Battery Service. Optional — if the Myo's firmware doesn't
     // expose it for some reason, we just skip battery telemetry rather than
     // failing the whole connection.
-    let battery_char = find_characteristic_async(&device, &char_battery_level()).await?;
+    let battery_char = find_characteristic_async(device, &char_battery_level()).await?;
 
     // Subscribe to notifications FIRST, before set_mode.
     // The Myo starts streaming immediately on set_mode — if CCCD isn't written yet,
@@ -212,7 +273,7 @@ async fn connect_and_run(
             Ok(bytes) if !bytes.is_empty() => {
                 let level = bytes[0];
                 info!("Battery level: {level}%");
-                let _ = tx.send(MyoEvent::Battery(level)).await;
+                let _ = tx.send((Instant::now(), MyoEvent::Battery(level))).await;
             }
             Ok(_) => warn!("Battery read returned empty payload"),
             Err(e) => warn!("Battery read failed: {e}"),
@@ -222,6 +283,7 @@ async fn connect_and_run(
     }
 
     // Now send init commands — Myo starts streaming into our active subscription
+    *restore = Some(cmd_char.clone());
     initialize_myo(&cmd_char).await?;
 
     // Pin the streams so they can be used in tokio::select! (bluer streams are !Unpin)
@@ -244,21 +306,20 @@ async fn connect_and_run(
             None => None,
         };
 
-    info!("Subscribed to IMU and classifier streams. Myo is ready.");
+    info!("Subscribed to IMU and classifier streams.");
     lifecycle.on_streaming(addr.to_string());
-    tx.send(MyoEvent::Streaming(addr))
+    tx.send((Instant::now(), MyoEvent::Streaming(addr)))
         .await
         .context("Event channel closed")?;
-
-    let mut cmd_rx_guard = cmd_rx.lock().await;
 
     // Event loop: receive notifications and forward to channel; drain BleCommands.
     loop {
         tokio::select! {
-            Some(data) = imu_stream.next() => {
+            data = imu_stream.next() => {
+                let Some(data) = data else { break };
                 match parse_imu(&data) {
                     Ok(imu) => {
-                        if tx.send(MyoEvent::Imu(imu)).await.is_err() {
+                        if tx.send((Instant::now(), MyoEvent::Imu(imu))).await.is_err() {
                             bail!("Event channel closed");
                         }
                     }
@@ -268,9 +329,11 @@ async fn connect_and_run(
                 }
             }
 
-            Some(data) = cls_stream.next() => {
+            data = cls_stream.next() => {
+                let Some(data) = data else { break };
                 match parse_classifier_event(&data) {
                     Ok(evt) => {
+                        let received = Instant::now();
                         // Re-send set_mode on arm sync — the Myo resets streaming state
                         // after sync and needs to be told to resume IMU data.
                         if matches!(evt, ClassifierEvent::ArmSynced { .. }) {
@@ -279,7 +342,7 @@ async fn connect_and_run(
                                 warn!("Failed to resend mode after arm sync: {e}");
                             }
                         }
-                        if tx.send(MyoEvent::Classifier(evt)).await.is_err() {
+                        if tx.send((received, MyoEvent::Classifier(evt))).await.is_err() {
                             bail!("Event channel closed");
                         }
                     }
@@ -289,7 +352,8 @@ async fn connect_and_run(
                 }
             }
 
-            Some(cmd) = cmd_rx_guard.recv() => {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
                 match cmd {
                     BleCommand::Vibrate(kind) => {
                         if let Err(e) = cmd_char.write(&protocol::cmd_vibrate(kind)).await {
@@ -311,17 +375,13 @@ async fn connect_and_run(
                 if !data.is_empty() {
                     let level = data[0];
                     info!("Battery update: {level}%");
-                    if tx.send(MyoEvent::Battery(level)).await.is_err() {
+                    if tx.send((Instant::now(), MyoEvent::Battery(level))).await.is_err() {
                         bail!("Event channel closed");
                     }
                 }
             }
 
-            else => {
-                // Both streams ended — device disconnected
-                info!("BLE notification streams ended (device disconnected)");
-                break;
-            }
+
         }
     }
 
@@ -367,7 +427,7 @@ async fn find_myo(adapter: &Adapter) -> Result<Address> {
 /// Check if a device is a Myo by inspecting its advertised UUIDs.
 async fn is_myo(device: &Device, target: &Uuid) -> bool {
     if let Ok(Some(uuids)) = device.uuids().await {
-        return uuids.contains(target);
+        return uuids.contains(target) || uuids.contains(&protocol::svc_control());
     }
     // Fallback: check by name
     if let Ok(Some(name)) = device.name().await {

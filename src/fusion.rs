@@ -1,4 +1,4 @@
-use crate::spatial::{LeapTrackingState, LeapTrackingTelemetry};
+use crate::spatial::{LeapCalibrationStep, LeapTrackingState, LeapTrackingTelemetry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapIntentKind {
@@ -114,7 +114,16 @@ impl FusionState {
     }
 
     pub fn observe_leap_tracking(&mut self, tracking: &LeapTrackingTelemetry) {
+        if tracking.calibration_step != LeapCalibrationStep::Complete {
+            self.reset();
+            return;
+        }
         self.observe_leap(leap_intent_from_tracking(tracking));
+    }
+
+    /// Discard the previous source's pointer baseline and any deferred actions.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.config);
     }
 
     pub fn handle_leap_tracking(
@@ -122,32 +131,21 @@ impl FusionState {
         tracking: &LeapTrackingTelemetry,
     ) -> Option<FusionDecision> {
         self.observe_leap_tracking(tracking);
-        let Some(fingertip) = tracking.fingertip else {
+        let Some(fingertip) = tracking.fingertip.filter(|_| {
+            self.last_intent.kind == LeapIntentKind::Hover
+                && self.last_intent.confidence >= self.config.intent_threshold
+        }) else {
             self.observe_missing_leap_pointer();
             return None;
         };
 
-        if !matches!(tracking.state, LeapTrackingState::Pointing)
-            || !tracking.mouse_locked
-            || tracking.confidence < self.config.intent_threshold
-        {
-            self.observe_missing_leap_pointer();
-            return None;
-        }
-
         self.leap_pointer_missing_frames = 0;
         self.leap_pointer_stable_frames = self.leap_pointer_stable_frames.saturating_add(1);
         if self.leap_pointer_stable_frames < self.config.leap_pointer_activation_frames {
-            self.last_leap_fingertip = Some(fingertip);
             return None;
         }
 
-        if !self.leap_pointer_active {
-            self.leap_pointer_active = true;
-            self.last_leap_fingertip = Some(fingertip);
-            return None;
-        }
-
+        self.leap_pointer_active = true;
         let previous = self.last_leap_fingertip.replace(fingertip)?;
         let dx = leap_pointer_delta(
             fingertip.x - previous.x,
@@ -174,16 +172,22 @@ impl FusionState {
     }
 
     fn observe_missing_leap_pointer(&mut self) {
+        // Keep ownership through a short occlusion, but never compute a
+        // relative delta across a gap in reliable samples.
+        self.leap_pointer_stable_frames = 0;
+        self.last_leap_fingertip = None;
         self.leap_pointer_missing_frames = self.leap_pointer_missing_frames.saturating_add(1);
-        if self.leap_pointer_missing_frames >= self.config.leap_pointer_release_frames {
-            self.leap_pointer_active = false;
-            self.leap_pointer_stable_frames = 0;
-            self.last_leap_fingertip = None;
+        if self.leap_pointer_active
+            && self.leap_pointer_missing_frames >= self.config.leap_pointer_release_frames
+        {
+            self.reset();
         }
     }
 
     pub fn handle_myo_motion(&mut self, motion: MyoMotionSample) -> FusionDecision {
-        if self.suppression_remaining > 0 {
+        // Myo and Leap sample independently. Only optical tracking (or reset)
+        // can relinquish an acquired pointer, regardless of the IMU rate.
+        if self.leap_pointer_active || self.suppression_remaining > 0 {
             self.suppression_remaining = self.suppression_remaining.saturating_sub(1);
             let (action, confidence) =
                 if let Some(confidence) = self.pending_click_confidence.take() {
@@ -231,6 +235,18 @@ fn leap_pointer_delta(delta: f32, pixels_per_unit: f32, max_delta: i32) -> i32 {
 }
 
 pub fn leap_intent_from_tracking(tracking: &LeapTrackingTelemetry) -> LeapIntentSample {
+    if tracking.calibration_step != LeapCalibrationStep::Complete
+        || !tracking.confidence.is_finite()
+        || tracking
+            .fingertip
+            .is_some_and(|point| !point.x.is_finite() || !point.y.is_finite())
+    {
+        return LeapIntentSample {
+            kind: LeapIntentKind::None,
+            confidence: 0.0,
+        };
+    }
+
     let kind = match tracking.state {
         LeapTrackingState::Pointing if tracking.fingertip.is_some() && tracking.mouse_locked => {
             LeapIntentKind::Hover
@@ -448,6 +464,52 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_calibration_cannot_claim_output_through_fusion() {
+        let mut fusion = FusionState::new(FusionConfig {
+            leap_pointer_activation_frames: 1,
+            ..FusionConfig::default()
+        });
+        let mut sample = tracking_at(0.50, 0.50, 0.95);
+        sample.calibration_step = crate::spatial::LeapCalibrationStep::PointFinger;
+
+        assert!(fusion.handle_leap_tracking(&sample).is_none());
+        sample.fingertip = Some(crate::spatial::LeapFingerTarget { x: 0.55, y: 0.48 });
+        assert!(fusion.handle_leap_tracking(&sample).is_none());
+        assert_eq!(
+            leap_intent_from_tracking(&sample).kind,
+            LeapIntentKind::None
+        );
+
+        let myo = fusion.handle_myo_motion(motion(5, -2));
+        assert_eq!(myo.action, FusionAction::None);
+        assert_eq!((myo.dx, myo.dy), (5, -2));
+    }
+
+    #[test]
+    fn recalibration_drops_pending_click_and_restarts_pointer_acquisition() {
+        let mut fusion = FusionState::new(FusionConfig::default());
+        let valid = tracking_at(0.50, 0.50, 0.95);
+        fusion.handle_leap_tracking(&valid);
+        fusion.handle_leap_tracking(&valid);
+        fusion.observe_leap(LeapIntentSample {
+            kind: LeapIntentKind::PinchConfirmed,
+            confidence: 0.95,
+        });
+        let mut reset = tracking(LeapTrackingState::NoHand, 0.0, false);
+        reset.calibration_step = LeapCalibrationStep::EmptyScene;
+        fusion.observe_leap_tracking(&reset);
+        assert_eq!(
+            fusion.handle_myo_motion(motion(5, 2)).action,
+            FusionAction::None
+        );
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.9, 0.8, 0.95))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn stable_index_pointing_produces_relative_leap_pointer_motion() {
         let mut fusion = FusionState::new(FusionConfig {
             intent_threshold: 0.75,
@@ -504,6 +566,80 @@ mod tests {
         assert_eq!(decision.action, FusionAction::LeapPointerMove);
         assert_eq!(decision.dx, 120);
         assert_eq!(decision.dy, 120);
+    }
+
+    #[test]
+    fn acquisition_requires_consecutive_reliable_positions() {
+        let mut fusion = FusionState::new(FusionConfig::default());
+        for sample in [
+            tracking_at(0.1, 0.5, 0.95),
+            tracking_at(0.3, 0.5, 0.15),
+            tracking_at(0.6, 0.5, 0.95),
+            tracking_at(0.7, 0.5, 0.95),
+        ] {
+            assert!(fusion.handle_leap_tracking(&sample).is_none());
+        }
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.71, 0.5, 0.95))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn invalid_confidence_or_position_cannot_arm_the_pointer() {
+        for sample in [
+            tracking_at(0.4, 0.5, f32::NAN),
+            tracking_at(f32::NAN, 0.5, 0.95),
+            tracking_at(0.4, f32::INFINITY, 0.95),
+        ] {
+            let mut fusion = FusionState::new(FusionConfig::default());
+            for _ in 0..3 {
+                assert!(fusion.handle_leap_tracking(&sample).is_none());
+            }
+            let myo = fusion.handle_myo_motion(motion(7, -3));
+            assert_eq!(myo.action, FusionAction::None);
+        }
+    }
+
+    #[test]
+    fn brief_tracking_gap_keeps_ownership_but_discards_the_old_position() {
+        let mut fusion = FusionState::new(FusionConfig {
+            leap_pointer_activation_frames: 1,
+            ..FusionConfig::default()
+        });
+        fusion.handle_leap_tracking(&tracking_at(0.2, 0.2, 0.95));
+        fusion.handle_leap_tracking(&tracking(LeapTrackingState::TrackingLost, 0.0, false));
+        for _ in 0..2 {
+            assert_eq!(
+                fusion.handle_myo_motion(motion(5, 1)).action,
+                FusionAction::SuppressMyoMotion
+            );
+        }
+        assert!(
+            fusion
+                .handle_leap_tracking(&tracking_at(0.8, 0.8, 0.95))
+                .is_none()
+        );
+        let next = fusion
+            .handle_leap_tracking(&tracking_at(0.81, 0.8, 0.95))
+            .unwrap();
+        assert_eq!((next.dx, next.dy), (24, 0));
+    }
+
+    #[test]
+    fn losing_the_pointer_releases_myo_even_if_no_imu_samples_arrived() {
+        let config = FusionConfig::default();
+        let mut fusion = FusionState::new(config);
+        for _ in 0..config.leap_pointer_activation_frames {
+            fusion.handle_leap_tracking(&tracking_at(0.5, 0.5, 0.95));
+        }
+        for _ in 0..config.leap_pointer_release_frames {
+            fusion.handle_leap_tracking(&tracking(LeapTrackingState::NoHand, 0.0, false));
+        }
+        let myo = fusion.handle_myo_motion(motion(7, -3));
+        assert_eq!(myo.action, FusionAction::None);
+        assert_eq!((myo.dx, myo.dy), (7, -3));
     }
 
     #[test]

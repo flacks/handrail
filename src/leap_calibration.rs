@@ -878,6 +878,7 @@ mod tests {
     #![allow(unused_assignments)]
 
     use super::*;
+    use crate::fusion::{FusionAction, FusionConfig, FusionState, MyoMotionSample};
 
     fn frame(
         width: u32,
@@ -923,7 +924,7 @@ mod tests {
         rect(offset_x + 6, 9, offset_x + 15, 18)
     }
 
-    fn calibrated_tracker() -> LeapCalibratedTracker {
+    fn validating_tracker() -> LeapCalibratedTracker {
         let mut tracker = LeapCalibratedTracker::new();
         tracker.handle_command(LeapCalibrationCommand::Start);
         tracker.handle_command(LeapCalibrationCommand::CaptureStep);
@@ -950,6 +951,11 @@ mod tests {
             &frame(32, 24, &pointing_shape(0), &pointing_shape(1)),
             LeapFpsSnapshot::default(),
         );
+        tracker
+    }
+
+    fn calibrated_tracker() -> LeapCalibratedTracker {
+        let mut tracker = validating_tracker();
         tracker.handle_command(LeapCalibrationCommand::CaptureStep);
         let tracking = tracker.process_frame(
             4,
@@ -960,6 +966,63 @@ mod tests {
         );
         assert_eq!(tracking.calibration_step, LeapCalibrationStep::Complete);
         tracker
+    }
+
+    fn moving_finger(
+        tracker: &mut LeapCalibratedTracker,
+        frame_id: u64,
+        x: u32,
+    ) -> LeapTrackingTelemetry {
+        let packet = frame(32, 24, &pointing_shape(x), &pointing_shape(x + 1));
+        tracker.process_frame(frame_id, 32, 24, &packet, LeapFpsSnapshot::default())
+    }
+
+    fn myo_motion() -> MyoMotionSample {
+        MyoMotionSample {
+            dx: 7,
+            dy: -3,
+            mouse_active: true,
+            engaged: true,
+        }
+    }
+
+    #[test]
+    fn pointing_during_validation_neither_moves_nor_suppresses_myo() {
+        let mut tracker = validating_tracker();
+        let mut fusion = FusionState::new(FusionConfig::default());
+        for x in 0..5 {
+            let sample = moving_finger(&mut tracker, u64::from(x) + 4, x);
+            assert_eq!(
+                sample.calibration_step,
+                LeapCalibrationStep::VerifyNoFalsePositives
+            );
+            assert!(fusion.handle_leap_tracking(&sample).is_none());
+        }
+
+        let myo = fusion.handle_myo_motion(myo_motion());
+        assert_eq!(myo.action, FusionAction::None);
+        assert_eq!((myo.dx, myo.dy), (7, -3));
+    }
+
+    #[test]
+    fn leap_owns_motion_between_frames_even_with_multiple_myo_samples() {
+        let mut tracker = calibrated_tracker();
+        let mut fusion = FusionState::new(FusionConfig::default());
+        for x in 0..4 {
+            let sample = moving_finger(&mut tracker, u64::from(x) + 5, x);
+            assert!(fusion.handle_leap_tracking(&sample).is_none());
+        }
+        for x in 4..=5 {
+            let sample = moving_finger(&mut tracker, u64::from(x) + 5, x);
+            let leap = fusion.handle_leap_tracking(&sample).unwrap();
+            assert_eq!(leap.action, FusionAction::LeapPointerMove);
+            assert!(leap.dx > 0);
+            for _ in 0..2 {
+                let myo = fusion.handle_myo_motion(myo_motion());
+                assert_eq!(myo.action, FusionAction::SuppressMyoMotion);
+                assert_eq!((myo.dx, myo.dy), (0, 0));
+            }
+        }
     }
 
     #[test]
