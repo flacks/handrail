@@ -1,8 +1,11 @@
-/// Protocol definitions derived from myohw.h (thalmiclabs/myo-bluetooth, Apache-2.0).
-///
-/// All UUIDs are 128-bit using the Myo base UUID:
-///   d506XXXX-a904-deb9-4748-2c7f4a124842
-/// where XXXX is the 16-bit short UUID substituted at bytes 13–14.
+//! Handrail translated the Myo Bluetooth definitions from `vendor/myohw.h`
+//! into Rust and added packet parsers and command builders.
+//! The original header is Copyright 2015 Google LLC, licensed under
+//! Apache-2.0 (see `vendor/LICENSE-APACHE-2.0`).
+//!
+//! Myo-specific UUIDs use the base `d506XXXX-a904-deb9-4748-2c7f4a124842`,
+//! where `XXXX` is the 16-bit short UUID.
+
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::io::Cursor;
 use thiserror::Error;

@@ -1,0 +1,10 @@
+Handrail's original code is licensed under the MIT License (see LICENSE).
+
+Myo Bluetooth protocol
+Copyright 2015 Google LLC
+https://github.com/thalmiclabs/myo-bluetooth/blob/c79c1a5d86bd983eba55576dbb21f87f5885b3a0/myohw.h
+
+vendor/myohw.h is an unmodified copy of the upstream header. Handrail
+translated its protocol definitions into Rust in src/protocol.rs and added
+packet parsing and command construction. The upstream material is licensed
+under the Apache License, Version 2.0 (see vendor/LICENSE-APACHE-2.0).
