@@ -22,3 +22,14 @@
 # Local runtime configuration is generated on explicit GUI/TUI save under XDG
 # config paths. Keep repo-local configs out of source control.
 /config.toml
+
+# Private development notes, infrared recordings and per-camera calibration.
+/transcript.md
+*.ir
+lens.json
+lens-record
+*.onnx
+
+# Local sync artifacts and generated Python files.
+*.sync-conflict-*
+__pycache__/

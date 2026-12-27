@@ -195,7 +195,6 @@
               "flake.lock"
               "target/**"
               "*.capnp" # capnp has no formatter; keep hand-aligned
-              "transcript.md" # prettier mangles code blocks inside it
               "myo.json" # hardware-specific, not source
             ];
           };
@@ -222,7 +221,6 @@
                 end-of-file-fixer = {
                   enable = true;
                   excludes = [
-                    "transcript\\.md"
                     "myo\\.json"
                     "vendor/.*" # vendored upstream sources — keep verbatim
                   ];
@@ -230,7 +228,6 @@
                 trim-trailing-whitespace = {
                   enable = true;
                   excludes = [
-                    "transcript\\.md"
                     "myo\\.json"
                     "vendor/.*" # vendored upstream sources — keep verbatim
                   ];
