@@ -68,6 +68,8 @@ impl Window {
             "Lost"
         } else if c.down {
             "Pinch"
+        } else if c.preview.repositioning() && c.mode == State::Armed {
+            "Recenter"
         } else if c.preview.armed() {
             "Ready"
         } else {

@@ -16,6 +16,30 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("frozen", self.frame(phase="Frozen", grab=1).hint().lower())
         self.assertIn("scroll", self.frame("Scroll").hint().lower())
 
+    def test_each_prompt_names_the_device_to_use_next(self):
+        for mode in ("Disarmed", "Offline"):
+            self.assertEqual(self.frame(mode).device(), "MYO")
+        for mode in ("Leap", "Armed"):
+            for phase in ("Lost", "Spread", "Ready", "Pinch", "Recenter", "Frozen"):
+                self.assertEqual(self.frame(mode, phase).device(), "LEAP")
+            self.assertIn("index", self.frame(mode).hint())
+            self.assertIn(
+                "drop",
+                s.Frame.parse(f"{mode} Pinch 675 300 675 300 675 300 1 1 0").hint(),
+            )
+        self.assertIn("No armband", self.frame().guide())
+        armed = self.frame("Armed")
+        self.assertIn("Myo", armed.guide())
+        self.assertIn("pause", armed.guide())
+        self.assertIn("Leap", self.frame("Disarmed").guide())
+        scroll = self.frame("Scroll")
+        self.assertEqual(scroll.device(), "LEAP")
+        self.assertIn("wave", scroll.guide())
+        self.assertIn("Relax", scroll.guide())
+        replay = self.frame("Replay")
+        self.assertEqual(replay.device(), "REPLAY")
+        self.assertNotIn("Pinch", replay.hint())
+
     def test_motion_alone_does_not_claim_sync_or_direct_the_user_to_pinch(self):
         f = self.frame("Disarmed", band="Waiting none")
         self.assertEqual(f.scroll, -2)
@@ -65,12 +89,21 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("Pinch", self.frame("Armed", band="Synced rest").hint())
         self.assertIn("scroll", self.frame("Scroll", band="Synced wave_in").hint())
 
+    def test_reposition_instructs_spread_with_no_drag_hint(self):
+        for mode in ["Armed", "Leap"]:
+            f = self.frame(mode, "Recenter")
+            self.assertIn("center", f.hint())
+            self.assertIn("spread", f.hint().lower())
+            self.assertEqual(f.status(), "Pointer parked")
+            self.assertNotIn("Pinch", f.hint())
+
     def test_render_every_status_with_and_without_a_clutch(self):
         for w, h in [(610, 460), (720, 530), (1440, 900)]:
             surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
             for mode, phase, band in [
                 ("Armed", "Lost", "Synced rest"),
                 ("Leap", "Ready", ""),
+                ("Armed", "Recenter", "Synced rest"),
                 ("Replay", "Pinch", ""),
                 ("Offline", "Spread", ""),
                 ("Offline", "Lost", "SyncFailed none"),

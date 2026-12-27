@@ -122,7 +122,10 @@ impl Control {
         sample: Option<&Hand>,
         invalid: bool,
     ) -> (Option<bool>, [i32; 3]) {
-        let was_frozen = self.preview.frozen();
+        // A capture gap can skip the explicit missing-hand notification.
+        // Neither kind of interruption is a confirmed drop.
+        let interrupted = self.preview.frozen()
+            || (self.down && sample.is_some_and(|h| !self.preview.fresh(h.captured_ms())));
         let replaced = sample.is_some_and(|h| self.preview.replaced(h));
         if invalid || replaced {
             self.cancel();
@@ -137,7 +140,7 @@ impl Control {
             self.cancel();
             return (None, [0; 3]);
         };
-        if was_frozen && !pinch {
+        if interrupted && !pinch {
             // An unconfirmed return cancels the object, even over a target.
             self.board.grab = None;
         }
@@ -146,22 +149,24 @@ impl Control {
         let mut step = [0; 3];
         if was_down != self.down
             || self.preview.closing()
+            || (self.down && self.preview.opening())
             || (!self.down && !self.preview.armed())
             || matches!(self.mode, State::Offline | State::Disarmed)
         {
             self.rebase();
-        } else {
+        } else if self.mode == State::Scroll {
             let delta = self.motion.step(hand.captured_ms(), hand.joints_mm());
-            if self.mode == State::Scroll {
-                self.scroll -= delta[1] * self.axes[1] / 48.;
-                step[2] = self.scroll.trunc() as i32;
-                self.scroll -= step[2] as f32;
-            } else {
-                for i in 0..2 {
-                    self.fraction[i] += delta[i] * self.axes[i];
-                    step[i] = self.fraction[i].round() as i32;
-                    self.fraction[i] -= step[i] as f32;
-                }
+            self.scroll -= delta[1] * self.axes[1] / 48.;
+            step[2] = self.scroll.trunc() as i32;
+            self.scroll -= step[2] as f32;
+        } else {
+            let delta = self
+                .motion
+                .pointer_step(hand.captured_ms(), hand.joints_mm(), self.axes);
+            for i in 0..2 {
+                self.fraction[i] += delta[i];
+                step[i] = self.fraction[i].round() as i32;
+                self.fraction[i] -= step[i] as f32;
             }
         }
         self.board.apply(step, was_down, self.down);
@@ -193,6 +198,142 @@ mod tests {
         }
         assert!(c.down && c.board.grab.is_some());
         c
+    }
+
+    #[test]
+    fn fingers_opening_cannot_pull_a_drag_off_the_drop_point() {
+        // Partial separation and an initially foreshortened thumb both
+        // precede clear openings in stereo captures.
+        for opening in [
+            [0.74, 0.74, 0.71, 1.76],
+            [0.26, 0.34, 0.64, 1.75],
+            [0.65, 0.69, 0.70, 1.86],
+            [0.37, 0.82, 0.45, 1.66],
+        ] {
+            let mut c = dragging();
+            for ms in [210, 245, 280] {
+                c.observe(ms, Some(&pose(ms, true, 0., 0.)), false);
+            }
+            // Within the ring, near the rim. A few pixels cost the drop.
+            c.board.cursor = [730, 300];
+            c.board.puck = c.board.cursor;
+            let opening = pose(315, true, -11., 6.).with_aperture(opening).unwrap();
+            let (state, motion) = c.observe(315, Some(&opening), false);
+            assert_eq!(state, Some(true));
+            assert!(c.down);
+            assert_eq!(motion, [0; 3]);
+            assert_eq!(c.board.puck, [730, 300]);
+            let (state, motion) = c.observe(350, Some(&pose(350, false, -15., 12.)), false);
+            assert_eq!(state, Some(false));
+            assert_eq!(motion, [0; 3]);
+            assert!(!c.down);
+            assert_eq!(c.board.cursor, [730, 300]);
+            assert_eq!(c.board.score, 1);
+        }
+    }
+
+    #[test]
+    fn brief_opening_then_reclosing_does_not_drop_or_catch_up() {
+        let mut c = dragging();
+        c.observe(210, Some(&pose(210, true, 0., 0.)), false);
+        let opening = pose(245, true, 15., 0.)
+            .with_aperture([0.68, 0.82, 0.65, 1.5])
+            .unwrap();
+        assert_eq!(c.observe(245, Some(&opening), false).1, [0; 3]);
+        assert_eq!(
+            c.observe(280, Some(&pose(280, true, 19., 0.)), false).1,
+            [0; 3]
+        );
+        assert!(c.down && c.board.grab.is_some());
+        assert!(c.observe(315, Some(&pose(315, true, 28., 0.)), false).1[0] < 0);
+    }
+
+    #[test]
+    fn a_capture_gap_followed_by_open_hand_cancels_instead_of_scoring() {
+        let mut c = dragging();
+        c.board.puck = c.board.target();
+        c.board.cursor = c.board.target();
+        assert_eq!(
+            c.observe(310, Some(&pose(310, false, 0., 0.)), false).1,
+            [0; 3]
+        );
+        assert!(!c.down && c.board.grab.is_none());
+        assert_eq!(c.board.score, 0);
+    }
+
+    #[test]
+    fn curl_and_spread_repositions_without_moving_or_clicking() {
+        let mut c = Control::new([0.7, 0.7]);
+        for ms in [0, 35, 70, 105, 140] {
+            c.observe(ms, Some(&pose(ms, false, 0., 0.)), false);
+        }
+        assert!(c.preview.armed());
+        for (ms, x) in [(175, 5.), (210, 18.), (245, 32.), (280, 45.)] {
+            let folded = pose(ms, true, x, 0.)
+                .with_aperture([0.23, 0.26, 0.41, 1.02])
+                .unwrap();
+            assert_eq!(c.observe(ms, Some(&folded), false).1, [0; 3]);
+            assert!(!c.preview.armed() && !c.down && c.preview.repositioning());
+        }
+        for ms in [315, 350, 385, 420] {
+            assert_eq!(
+                c.observe(ms, Some(&pose(ms, false, 50., 0.)), false).1,
+                [0; 3]
+            );
+        }
+        assert_eq!(c.board.cursor, START);
+        assert!(c.preview.armed() && !c.preview.repositioning());
+        assert!(c.observe(455, Some(&pose(455, false, 56., 0.)), false).1[0] < 0);
+    }
+
+    #[test]
+    fn short_sweep_reaches_target_at_launcher_gain_but_small_moves_stay_precise() {
+        let travel = |distance: f32, steps: u64, dt: u64| {
+            let mut c = Control::new([0.7, 0.7]);
+            for t in [0, 35, 70, 105] {
+                c.observe(t, Some(&pose(t, false, 0., 0.)), false);
+            }
+            for i in 1..=steps + 10 {
+                let t = 105 + dt * i;
+                let x = -distance * i.min(steps) as f32 / steps as f32;
+                let (_, [dx, dy, wheel]) = c.observe(t, Some(&pose(t, false, x, 0.)), false);
+                assert_eq!([dy, wheel], [0, 0]);
+                assert!((0..=100).contains(&dx));
+            }
+            c.board.cursor[0] - START[0]
+        };
+        for (steps, dt) in [(28, 10), (14, 20), (8, 35), (7, 40)] {
+            let sweep = travel(50., steps, dt);
+            assert!((300..=400).contains(&sweep), "{sweep} pixels at {dt} ms");
+        }
+        let slow = travel(10., 50, 40);
+        assert!((31..=40).contains(&slow), "{slow} pixels");
+    }
+
+    #[test]
+    fn a_short_drag_lands_without_a_final_nudge_or_a_second_drop() {
+        let mut c = Control::new([0.7, 0.7]);
+        for ms in [0, 35, 70, 105, 140, 175, 210] {
+            c.observe(ms, Some(&pose(ms, ms >= 105, 0., 0.)), false);
+        }
+        assert!(c.down && c.board.grab.is_some());
+        for i in 1..=8 {
+            let ms = 210 + i * 35;
+            c.observe(ms, Some(&pose(ms, true, -6.25 * i as f32, 0.)), false);
+        }
+        let aimed = c.board.cursor;
+        assert!(close(aimed, c.board.target()), "{aimed:?}");
+        let opening = pose(525, true, -64., 9.)
+            .with_aperture([0.67, 0.69, 0.70, 1.86])
+            .unwrap();
+        c.observe(525, Some(&opening), false);
+        assert!(c.down);
+        for ms in [560, 595, 630] {
+            c.observe(ms, Some(&pose(ms, false, -70., 15.)), false);
+            assert_eq!(c.board.cursor, aimed);
+            assert!(!c.down);
+            assert_eq!(c.board.score, 1);
+        }
     }
 
     #[test]

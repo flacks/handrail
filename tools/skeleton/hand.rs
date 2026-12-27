@@ -117,6 +117,21 @@ impl Aperture {
             && self.extension >= 1.30
     }
 
+    fn separating(self) -> bool {
+        self.larger >= 0.80 || self.extension < 1.15
+    }
+
+    fn partial_open(self) -> bool {
+        self.smaller > 0.70 || (self.thumb_to_knuckle > 0.60 && self.smaller > 0.50)
+    }
+
+    // The palm fit can shift as the thumb peels away, one frame before
+    // the tips visibly separate. This cue alone must never release a button.
+    fn thumb_retreat(self, previous: Option<f32>) -> bool {
+        self.thumb_to_knuckle > 0.50
+            && previous.is_some_and(|prev| self.thumb_to_knuckle - prev >= 0.10)
+    }
+
     fn still_closed(self, gap_mm: f32) -> bool {
         // A rotated thumb can sit further from the knuckle. In that case
         // require a tighter pinch in both projections and in depth.
@@ -126,13 +141,43 @@ impl Aperture {
     }
 }
 
+// Keep depth disagreement separate from visible opening. A momentary
+// separation following noisy depth must get its own confirmation interval.
+#[derive(Default)]
+struct Release {
+    separating: Option<u64>,
+    partial: Option<u64>,
+    depth: Option<u64>,
+}
+
+impl Release {
+    fn update(&mut self, t: u64, view: Aperture, gap: f32) -> bool {
+        let sustained = |since: &mut Option<u64>, evidence, hold| {
+            if evidence {
+                t - *since.get_or_insert(t) >= hold
+            } else {
+                *since = None;
+                false
+            }
+        };
+        let opening = view.separating() || view.partial_open();
+        let separated = sustained(&mut self.separating, view.separating(), 50);
+        let partial = sustained(&mut self.partial, opening, 120);
+        let depth = sustained(&mut self.depth, gap > 95., 180);
+        separated || partial || depth
+    }
+}
+
 #[derive(Default)]
 pub struct Preview {
     last: Option<(u64, u64)>,
     open_since: Option<u64>,
     armed: bool,
     close_since: Option<u64>,
-    uncertain_since: Option<u64>,
+    release: Release,
+    last_thumb: Option<f32>,
+    opening: bool,
+    repositioning: bool,
     pinched: bool,
     recovery: Recovery,
     last_closed_ms: Option<u64>,
@@ -146,6 +191,14 @@ impl Preview {
 
     pub fn closing(&self) -> bool {
         !self.pinched && self.close_since.is_some()
+    }
+
+    pub fn opening(&self) -> bool {
+        self.pinched && self.opening
+    }
+
+    pub fn repositioning(&self) -> bool {
+        self.repositioning
     }
 
     pub fn expired(&self, now_ms: u64) -> bool {
@@ -200,6 +253,7 @@ impl Preview {
             .is_some_and(|last| now_ms >= last && now_ms - last <= RECOVERY_MS);
         let Some(h) = hand else {
             if can_recover {
+                self.last_thumb = None;
                 self.recovery = Recovery::Waiting;
             } else {
                 *self = Self::default();
@@ -221,6 +275,7 @@ impl Preview {
             if id != h.id {
                 *self = Self::default();
             } else if self.frozen() || t - last > MAX_AGE_MS {
+                self.last_thumb = None;
                 if !can_recover || !closed {
                     *self = Self::default();
                 } else if t == last || !self.confirm_return(t) {
@@ -252,10 +307,24 @@ impl Preview {
             // thumb adduction and at least two other fingers extended. Stereo
             // depth is noisy on an occluded fingertip but rules out gross
             // separation. This is a gesture candidate, not physical contact.
+            self.opening = self.pinched
+                && (view.separating()
+                    || view.partial_open()
+                    || view.thumb_retreat(self.last_thumb));
+            self.last_thumb = Some(view.thumb_to_knuckle);
+            // Like lifting a mouse, curl the other fingers to reposition.
+            // Never interpret a curl during a drag as permission to hold it.
+            if !self.pinched && view.extension < 1.15 {
+                self.armed = false;
+                self.repositioning = true;
+            }
             let open = view.smaller >= 0.85 && view.extension >= 1.30;
             if open {
                 let start = *self.open_since.get_or_insert(t);
                 self.armed |= t - start >= 60;
+                if self.armed {
+                    self.repositioning = false;
+                }
             } else {
                 self.open_since = None;
             }
@@ -267,18 +336,10 @@ impl Preview {
             // Both images showing a clear opening ends the pinch immediately.
             // Only tolerate contradictory observations on an established
             // pinch while both eyes still see a hand.
-            let separating = view.larger >= 0.80 || view.extension < 1.15;
-            let release = if open {
-                self.uncertain_since = None;
-                true
-            } else if self.pinched && (separating || gap > 95.) {
-                let since = *self.uncertain_since.get_or_insert(t);
-                let limit = if separating { 50 } else { 180 };
-                t - since >= limit
-            } else {
-                self.uncertain_since = None;
-                false
-            };
+            let release = open || (self.pinched && self.release.update(t, view, gap));
+            if release {
+                self.release = Release::default();
+            }
             (close, release)
         } else {
             (gap <= CLOSE_MM, gap >= RELEASE_MM)
@@ -459,6 +520,42 @@ mod tests {
         }
         assert!(p.pinched);
         p
+    }
+
+    #[test]
+    fn a_partial_opening_freezes_then_releases_but_a_thumb_twitch_does_not() {
+        for view in [[0.74, 0.76, 0.58, 1.56], [0.56, 0.63, 0.73, 1.55]] {
+            let mut p = holding();
+            for t in [165, 200, 235] {
+                assert_eq!(p.update(t, Some(&stereo(t, 68., view))), Some(true));
+                assert!(p.opening());
+            }
+            assert_eq!(p.update(285, Some(&stereo(285, 68., view))), Some(false));
+        }
+        let mut p = holding();
+        for t in (165..500).step_by(35) {
+            assert_eq!(
+                p.update(t, Some(&stereo(t, 35., [0.23, 0.32, 0.65, 1.6]))),
+                Some(true)
+            );
+            assert_eq!(p.opening(), t == 165);
+        }
+    }
+
+    #[test]
+    fn conflicting_depth_cannot_shorten_a_later_opening() {
+        let mut p = holding();
+        for t in [160, 195, 230] {
+            assert_eq!(
+                p.update(t, Some(&stereo(t, 110., [0.20, 0.35, 0.41, 1.5]))),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            p.update(265, Some(&stereo(265, 67., [0.48, 0.85, 0.54, 1.6]))),
+            Some(true)
+        );
+        assert_eq!(p.update(300, Some(&closed(300))), Some(true));
     }
 
     #[test]

@@ -18,7 +18,7 @@ The installed wrapper runs a local CPU worker with the models and lens parameter
 
 ## Practice in the sandbox
 
-Open **Handrail Sandbox** from the app launcher on ruin, or use one of these commands from a graphical terminal. The default duration is two minutes. A sensitivity of 70 worked well on the moving-hand replay.
+Start with **Handrail Sandbox (Leap only)** on ruin. You can leave the Myo off. Choose **Handrail Sandbox (Myo + Leap)** to add the armband controls described below. Both launchers use gain 70 and run for two minutes. You can also start either mode or a replay from a graphical terminal.
 
 ```sh
 handrail-skeleton --sandbox --gain 70
@@ -26,13 +26,20 @@ handrail-skeleton --sandbox --myo --gain 70
 handrail-skeleton --sandbox --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir" --gain 70
 ```
 
-- Spread until the white cursor appears. Aim for the mint puck and pinch to grab. Move it to the gold ring and open to score. The target moves after a successful drop. **R** resets the board and gesture. **Esc** or closing the window stops the trial.
-- Use `--gain` from 25 to 200 percent to adjust travel. For the tested desk orientation, decreasing camera X moves the cursor right and increasing camera Y moves it down. The sandbox and desktop mouse share this mapping. Use `--invert-x` to restore the previous horizontal direction or `--invert-y` to reverse vertical travel. On a desk, move parallel to the camera plane. Raising your hand changes depth and can disturb the fit.
+The badge beside the prompt tells you which device to use. **LEAP** means the camera is watching your hand. **MYO** means the armband needs attention. **REPLAY** plays a recording with live controls off.
+
+1. Spread one hand palm down about 20–30 cm above the Leap. Move your palm parallel to the camera to aim the white cursor at the mint puck. Try a short brisk sweep, then slow down for fine adjustments.
+2. Pinch thumb and **index** together to grab. Keep the other fingers extended. Drag to the gold ring and open thumb and index to score. The target moves after each successful drop.
+3. Between drags, curl your middle, ring and little fingers until **Pointer parked** appears. Bring your hand back over the centre of the camera, then spread to resume. Curling during a drag can release the puck.
+
+**R** resets the board and gesture. **Esc** or closing the window stops the trial.
+
+- Use `--gain` from 25 to 200 percent to adjust travel. For the tested desk orientation, decreasing camera X moves the cursor right and increasing camera Y moves it down. The sandbox and desktop mouse share this mapping. Use `--invert-x` to restore the previous horizontal direction or `--invert-y` to reverse vertical travel. Raising your hand changes depth and can disturb the fit.
 - The window receives positions, clutch mode and practice results over a private pipe. It never receives infrared images. Playback uses the original capture times and cannot enable the Myo or desktop output. The interactive replay can run slowly on a busy CPU.
 
 ### Myo setup
 
-On ruin, open **Handrail Sandbox (Myo + Leap)** or run `handrail-skeleton --sandbox --myo --gain 70`. The original **Handrail Sandbox** launcher uses the Leap alone.
+On ruin, open **Handrail Sandbox (Myo + Leap)** or run `handrail-skeleton --sandbox --myo --gain 70`. The Myo enables the pointer and selects scroll mode. The Leap tracks all pointing, pinching and releasing. You can use the hand wearing the band for both devices.
 
 1. Wear the unplugged armband, wake it and close other Myo apps. The first short pulse confirms connection. The pointer starts paused.
 2. On the banded arm, quickly tap your thumb against your **middle fingertip** twice, then relax. Wait for **Myo engaged** and a short pulse. This is the [Myo double tap](https://www.cio.com/article/247234/thalmic-labs-myo-review-gesture-control-armband.html).
@@ -59,7 +66,9 @@ The controller verifies the pinned local, unlocked COSMIC Wayland session on sea
 
 ### Motion and validation
 
-The wrist and four knuckles supply median displacement in two axes. A One Euro filter adapts to hand speed, with a 1.2 mm deadband. Motion pauses while the pinch is being confirmed and rebases on grab, release, recovery and ownership changes. This avoids playing back motion that occurred while tracking was unreliable. The same integer deltas drive the practice cursor and the opt-in mouse.
+The wrist and four knuckles supply median displacement in two axes. A One Euro filter adapts to hand speed, with a 1.2 mm deadband. Two consecutive steps in the same direction can increase pointer travel. The multiplier rises from 1 at 125 mm/s to 2.2 at 225 mm/s, with a limit of 100 pixels per step and 3500 pixels per second. Slow corrections and scrolling stay linear.
+
+Motion pauses while a pinch is being confirmed and at the first sign of opening. A sudden thumb retreat can pause motion without ending the drag. The controller resets the motion reference on grab, release, recovery and ownership changes so the next movement starts from the current hand position. The same integer deltas drive the practice cursor and the opt-in mouse.
 
 Tests cover a full virtual pickup, frozen hold, resumed drag and scored release, along with interrupted control, delayed inference, partial output failure, a session change and a stalled output heartbeat. The moving recording was also replayed through the installed GTK window on an isolated Wayland output. New live hand movements, Myo recognition and real compositor delivery still need wearer validation.
 
@@ -102,7 +111,7 @@ Both views use a common vertical crop position and scale. Bilinear sampling redu
 
 Each eye uses the projected distance from wrist to middle knuckle as one palm length. Both eyes must show an extended hand with a gap of at least 0.85 palm lengths for 60 ms to arm. Closing requires both gaps at or below 0.62 for 40 ms, the thumb near the index knuckle, at least two other fingers extended in each view and a 3D gap at most 65 mm.
 
-The preview now reports the hold duration and distinguishes a release from a tracking reset. A clear opening in both eyes releases immediately. During a held pinch, ambiguous opening or loss of finger extension needs 50 ms of evidence. Conflicting depth alone needs 180 ms. These durations apply only to fresh, valid observations of the same hand. The millimetre estimate still jumps when fingertips overlap, so use the printed gesture state to judge a hold.
+The preview now reports the hold duration and distinguishes a release from a tracking reset. A clear opening in both eyes releases immediately. A wide gap in either eye or a loss of finger extension takes 50 ms to confirm. A partial opening takes 120 ms. Conflicting depth alone needs 180 ms. These durations apply only to fresh, valid observations of the same hand. The millimetre estimate still jumps when fingertips overlap, so use the printed gesture state to judge a hold.
 
 ## Recovering a held pinch
 
@@ -130,6 +139,8 @@ handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir"
 | Moving hand, every other frame |                    — |           330 / 434 |                      3 |
 
 The totals include deliberate empty-camera periods. The moving take had 21 losses followed by reacquisition before the final withdrawal. The updated tracker kept a single continuous track from 5.20 to 29.53 seconds and released on each opening. The three holds ran from 9.51 to 13.97 s, 16.81 to 20.87 s and 24.85 to 29.06 s. A separate 118-frame stress test started closed and included left and right camera occlusion and swapped views. It produced zero candidates.
+
+At gain 70, the cursor travelled 6.1, 0 and 11.9 pixels in the final 120 ms of the three moving-hand pinches before release stabilization. Replaying the same tracked joints with stabilization gave 0, 0 and 1 pixel. All three release times stayed the same. These are measurements on the tuning sample. A deliberate last-moment correction can also contribute to that distance.
 
 ### Deliberate interruptions
 

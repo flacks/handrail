@@ -13,6 +13,7 @@ struct Track {
     at: u64,
     origin: Palm,
     raw: [f32; 2],
+    velocity: [f32; 2],
     emitted: [f32; 2],
     filters: [OneEuroFilter; 2],
 }
@@ -30,6 +31,7 @@ impl Track {
             at,
             origin,
             raw: [0.; 2],
+            velocity: [0.; 2],
             emitted: [0.; 2],
             filters: [filter; 2],
         }
@@ -45,23 +47,43 @@ impl Track {
         })
     }
 
-    fn advance(&mut self, ms: u64, offset: [f32; 2]) -> [f32; 2] {
+    fn advance(&mut self, ms: u64, offset: [f32; 2], pointer_axes: Option<[f32; 2]>) -> [f32; 2] {
         const DEADBAND_MM: f32 = 1.2;
         let dt = (ms - self.at) as f32 / 1000.;
         self.at = ms;
+        let raw_step = [0, 1].map(|i| offset[i] - self.raw[i]);
         self.raw = offset;
         let [x, y] = [0, 1].map(|i| self.filters[i].filter(offset[i], dt) - self.emitted[i]);
         let distance = x.hypot(y);
         if distance <= DEADBAND_MM {
+            self.velocity = [0.; 2];
             return [0.; 2];
         }
         // Only consume travel outside the deadband. A slow movement of
         // many sub-millimetre steps can still cross it.
         let gain = 1. - DEADBAND_MM / distance;
-        self.emitted[0] += x * gain;
-        self.emitted[1] += y * gain;
-        let dx = x * gain * (1000. / 160.);
-        let dy = y * gain * (600. / 110.);
+        let [mx, my] = [x * gain, y * gain];
+        self.emitted[0] += mx;
+        self.emitted[1] += my;
+
+        // Only sustained motion in the same direction gets extra reach.
+        // A single jump, a reversal, and precise corrections stay linear.
+        let [sx, sy] = match pointer_axes {
+            None => [1., 1.], // scrolling
+            Some(axes) => {
+                // The filter can keep moving after the palm stops.
+                let along = |[vx, vy]: [f32; 2]| (vx * x + vy * y) / distance;
+                let previous = along(self.velocity);
+                let current = along(raw_step).clamp(0., distance - DEADBAND_MM) / dt;
+                self.velocity = [x, y].map(|component| component / distance * current);
+                let speed = previous.min(current);
+                let t = ((speed - 125.) / 100.).clamp(0., 1.);
+                let boost = 1. + 1.2 * t * t * (3. - 2. * t);
+                axes.map(|axis| axis * boost)
+            }
+        };
+        let dx = mx * (1000. / 160.) * sx;
+        let dy = my * (600. / 110.) * sy;
         // Discard excess travel instead of queuing a jump after the hand stops.
         let limit = (3500. * dt).min(100.);
         let scale = (limit / dx.hypot(dy)).min(1.);
@@ -75,8 +97,22 @@ impl Motion {
         self.track = None;
     }
 
-    /// Supply only verified joints in millimetres with their capture time.
+    /// Linear motion for the scroll wheel, independent of pointer acceleration.
     pub fn step(&mut self, ms: u64, joints: &[[f32; 3]; 21]) -> [f32; 2] {
+        self.translate(ms, joints, None)
+    }
+
+    pub fn pointer_step(&mut self, ms: u64, joints: &[[f32; 3]; 21], axes: [f32; 2]) -> [f32; 2] {
+        self.translate(ms, joints, Some(axes))
+    }
+
+    /// Supply only verified joints in millimetres with their capture time.
+    fn translate(
+        &mut self,
+        ms: u64,
+        joints: &[[f32; 3]; 21],
+        pointer_axes: Option<[f32; 2]>,
+    ) -> [f32; 2] {
         let palm = [0, 5, 9, 13, 17].map(|i| [joints[i][0], joints[i][1]]);
         if !palm.iter().flatten().all(|x| x.is_finite()) {
             self.reset();
@@ -102,7 +138,7 @@ impl Motion {
             self.reset();
             return [0.; 2];
         }
-        track.advance(ms, offset)
+        track.advance(ms, offset, pointer_axes)
     }
 }
 
@@ -122,6 +158,69 @@ mod tests {
             joints[i] = [x + dx, y + dy, 240.];
         }
         joints
+    }
+
+    #[test]
+    fn boost_needs_two_aligned_steps_and_stops_at_a_reversal_or_reset() {
+        let mut pointer = Motion::default();
+        let mut linear = Motion::default();
+        for (ms, x, boosted) in [
+            (0, 0., false),
+            (35, 12., false),
+            (70, 24., true),
+            (105, 10., false),
+            (140, -2., false), // filtered speed is still low after the reversal
+            (175, -14., true),
+            (210, -26., false),
+            (245, -38., false),
+        ] {
+            if ms == 210 {
+                pointer.reset();
+                linear.reset();
+            }
+            let plain = linear.step(ms, &hand(x, 0.));
+            let actual = pointer.pointer_step(ms, &hand(x, 0.), [1., 1.]);
+            if boosted {
+                assert!(actual[0].abs() > plain[0].abs(), "at {ms}");
+            } else {
+                assert_eq!(actual, plain, "at {ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_cannot_prime_acceleration_for_the_next_correction() {
+        let mut pointer = Motion::default();
+        let mut linear = Motion::default();
+        for (ms, x) in [(0, 0.), (20, 20.), (40, 20.), (60, 24.)] {
+            assert_eq!(
+                pointer.pointer_step(ms, &hand(x, 0.), [1., 1.]),
+                linear.step(ms, &hand(x, 0.)),
+                "at {ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn even_maximum_gain_respects_limits_and_does_not_coast() {
+        let mut pointer = Motion::default();
+        let mut linear = Motion::default();
+        let mut residual = 0.;
+        for i in 0..=100 {
+            let ms = i * 20;
+            let x = i.min(10) as f32 * 10.;
+            let [dx, dy] = pointer.pointer_step(ms, &hand(x, x), [-2., 2.]);
+            assert!(dx.hypot(dy) <= 70.01);
+            let [lx, ly] = linear.step(ms, &hand(x, x));
+            if i > 10 {
+                // Smoothing can settle, but must not get a speed boost.
+                assert_eq!([dx, dy], [-2. * lx, 2. * ly]);
+            }
+            if i > 15 {
+                residual += dx.hypot(dy);
+            }
+        }
+        assert!(residual < 0.25, "{residual} px after 100 ms at rest");
     }
 
     #[test]

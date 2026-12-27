@@ -46,7 +46,7 @@ struct Cli {
     /// Enable a real COSMIC mouse. Requires --myo and a live camera.
     #[arg(long, requires="myo", conflicts_with_all=["record","replay","sandbox"])]
     desktop: bool,
-    /// Motion sensitivity, from 25 to 200 percent.
+    /// Base sensitivity from 25 to 200 percent. Quick pointer sweeps travel farther.
     #[arg(long,default_value_t=100,value_parser=clap::value_parser!(u16).range(25..=200),conflicts_with="record")]
     gain: u16,
     /// Reverse horizontal travel. By default, decreasing camera X moves right.
@@ -201,10 +201,17 @@ fn main() -> Result<()> {
             println!(
                 "After engagement, spread over the Leap to aim. Pinch thumb and index to drag, then open to release."
             );
-            println!("Hold either wave and move vertically to scroll. Double-tap again to pause.");
+            println!(
+                "Myo controls pause and scroll. Hold a wave and move over the Leap to scroll. Double-tap again to pause."
+            );
         } else if replay.is_none() {
             println!(
                 "Preview only. Hold one open hand above the centre of the Leap. Spread until ready, then touch thumb to index with the other fingers extended."
+            );
+        }
+        if args.sandbox && replay.is_none() {
+            println!(
+                "The Leap tracks every grab and drop. Between drags, curl the last three fingers to park, recenter your hand, then spread."
             );
         }
         loop {

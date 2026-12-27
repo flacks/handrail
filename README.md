@@ -14,7 +14,7 @@ For Myo tests, start with the armband unplugged, awake, on your forearm and disc
 | `handrail --myo-compare`                      | For 30 seconds, compare muscle activity with the band's pose reports. Relax until READY. Spread, relax, make a fist, relax, then repeat.                                                                                                   |
 | `handrail --workspaces preview`               | Log the proposed workspace action and feel the haptic feedback. Also available as **Handrail Workspace Preview** in the app launcher.                                                                                                      |
 | `handrail --leap-probe`                       | Measure actual stereo frame arrivals, incomplete images, gaps and brightness in both eyes.                                                                                                                                                 |
-| `handrail-skeleton --sandbox --gain 70`       | Practice aiming, grabbing and dropping with a ghost cursor. **Handrail Sandbox** in the launcher uses the default sensitivity of 100.                                                                                                      |
+| `handrail-skeleton --sandbox --gain 70`       | Practice aiming, grabbing and dropping in **Handrail Sandbox (Leap only)**. No armband needed.                                                                                                                                             |
 | `handrail-skeleton --sandbox --myo --gain 70` | Practice engaging and scrolling in **Handrail Sandbox (Myo + Leap)**.                                                                                                                                                                      |
 | `handrail-skeleton --seconds 20`              | Run the experimental [open stereo tracker](tools/skeleton/README.md). Spread until **Ready to pinch**, touch thumb to index with the other fingers extended, then open again. Resuming a held pinch takes two fresh matches within 200 ms. |
 
@@ -24,9 +24,15 @@ The comparison uses the average absolute signal from each 16-byte packet, a two-
 
 ## Practice before using the desktop
 
-Start with the [sandbox](tools/skeleton/README.md). Spread, aim the white circle at the mint puck, pinch to drag it onto the gold ring, then open to drop. Press **R** to reset or **Esc** to exit. With the camera in the tested desk orientation, moving right moves the cursor right. Use `--invert-x` or `--invert-y` only if that axis runs backwards on your setup.
+Start with [Handrail Sandbox (Leap only)](tools/skeleton/README.md#practice-in-the-sandbox). Both launchers use gain 70. The badge next to the prompt names the device to use now.
 
-With `--myo`, the first pulse confirms the Bluetooth connection. **Myo paused** means the pointer is off. On the arm wearing the band, quickly tap your thumb against your **middle fingertip** twice, then relax. Wait for **Myo engaged** and a short pulse. Now spread over the Leap and pinch with thumb and **index**. Double-tap again to pause. Holding either wave pose turns vertical hand travel into scrolling.
+1. **Leap** — Spread one hand over the camera. Aim the white circle at the mint puck. A short, brisk sweep covers more ground. Slow down for fine adjustments.
+2. **Leap** — Pinch thumb and **index** together and keep them touching as you drag. Open them over the gold ring to drop.
+3. **Between drags** — Curl your middle, ring and little fingers. When **Pointer parked** appears, move your hand back to the centre of the Leap and spread again.
+
+Press **R** to reset or **Esc** to exit. With the camera in the tested desk orientation, moving right moves the cursor right. Use `--invert-x` or `--invert-y` only if that axis runs backwards on your setup.
+
+In **Handrail Sandbox (Myo + Leap)**, the armband adds pause and scroll controls. The Leap still handles every grab and drop. The first pulse confirms the Bluetooth connection. **Myo paused** means the pointer is off. On the arm wearing the band, quickly tap your thumb against your **middle fingertip** twice, then relax. Wait for **Myo engaged** and a short pulse. Now spread over the Leap and pinch with thumb and **index**. Double-tap again to pause. Holding either wave pose turns vertical hand travel into scrolling.
 
 Each launch requires a fresh double tap. Try it before repeating arm sync. If no poses appear or the band reports sync loss, follow the [Myo setup steps](tools/skeleton/README.md#myo-setup).
 

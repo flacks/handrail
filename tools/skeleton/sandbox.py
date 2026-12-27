@@ -119,12 +119,33 @@ class Frame:
         return {
             "Lost": "Searching",
             "Spread": "Hand found",
+            "Recenter": "Pointer parked",
             "Ready": "Ready",
             "Pinch": "Dragging" if self.grab else "Pinched",
             "Frozen": "Recovering",
         }[self.phase]
 
+    def device(self):
+        if self.mode == "Replay":
+            return "REPLAY"
+        if self.mode in ("Offline", "Disarmed"):
+            return "MYO"
+        return "LEAP"
+
+    def guide(self):
+        if self.mode == "Replay":
+            return "Recorded hand motion   ·   Live controls are off"
+        if self.mode in ("Offline", "Disarmed"):
+            return "The Myo enables control. Once engaged, use the Leap to aim, grab and drop."
+        if self.mode == "Armed":
+            return "Myo   ·   Double-tap thumb and middle finger to pause   ·   Hold a wave to scroll"
+        if self.mode == "Scroll":
+            return "Myo   ·   Keep the wave held to scroll. Relax and spread to point again."
+        return "No armband needed   ·   Spread to aim, pinch to grab, open to drop"
+
     def hint(self):
+        if self.mode == "Replay":
+            return "Playing back Leap tracking"
         if self.mode == "Offline":
             return "Set up the Myo before aiming"
         if self.mode == "Disarmed":
@@ -133,19 +154,25 @@ class Frame:
             return "Position frozen. Keep holding the pinch"
         if self.phase == "Lost":
             return "Hold one open hand over the Leap"
+        if self.phase == "Recenter":
+            return "Move your hand to center, then spread"
         if self.phase == "Spread":
-            return "Spread your fingers to start moving"
+            return (
+                "Spread your fingers to aim"
+                if self.mode != "Scroll"
+                else "Spread your fingers to start scrolling"
+            )
         if self.mode == "Scroll":
             return "Move your hand up or down to scroll"
         if self.grab:
             if self.in_target():
-                return "Open your fingers to drop the puck"
-            return "Hold the pinch and drag to the ring"
+                return "Open thumb and index to drop the puck"
+            return "Hold the pinch and drag to the gold ring"
         if self.phase == "Pinch":
             return "Open your fingers and aim for the puck"
         if self.over():
             return "Pinch thumb and index to pick up the puck"
-        return "Move the cursor onto the puck"
+        return "Move your palm to aim at the mint puck"
 
 
 def color(c, rgb, opacity=1):
@@ -282,9 +309,9 @@ def field(c, f):
             circle(c, x + col * 8, y + row * 8, 1.8, INK, alpha=0.6)
     if not f.grab and distance > 155 and y < 513:
         label(c, x, y + 96, "PICK UP", 14, MINT, True, 0.5)
-    if f.phase in ("Ready", "Pinch", "Frozen"):
+    if f.phase in ("Ready", "Pinch", "Frozen", "Recenter"):
         r = 11 if f.phase == "Pinch" else 17
-        ink = GOLD if f.phase == "Frozen" else WHITE
+        ink = GOLD if f.phase in ("Frozen", "Recenter") else WHITE
         circle(c, f.x, f.y, r, INK, 5, 0.75)
         circle(c, f.x, f.y, r, ink, 2.6)
         circle(c, f.x, f.y, 4, INK)
@@ -330,26 +357,31 @@ def draw(c, width, height, f):
         1,
     )
     line(c, [(40, 81), (1080, 81)], QUIET, 1, 0.23)
-    if f.mode in ("Armed", "Scroll"):
-        label(c, 41, 113, f.hint(), 25, WHITE, True)
-        scroll = (
-            "Relax to stop scrolling" if f.mode == "Scroll" else "Hold a wave to scroll"
-        )
-        label(
-            c,
-            41,
-            140,
-            f"{scroll}   ·   Double-tap thumb and middle finger to pause",
-            18,
-        )
-    else:
-        label(c, 41, 130, f.hint(), 27, WHITE, True)
-    label(c, 1080, 128, f.status(), 18, accent, True, 1)
+    device = f.device()
+    tint = {"MYO": GOLD, "LEAP": MINT, "REPLAY": QUIET}[device]
+    rounded(c, 40, 93, 86, 28, 7)
+    color(c, tint, 0.14)
+    c.fill()
+    label(c, 83, 112, device, 15, tint, True, 0.5)
+    label(c, 142, 115, f.hint(), 24, WHITE, True)
+    label(c, 41, 141, f.guide(), 17)
+    label(c, 1080, 114, f.status(), 18, accent, True, 1)
     c.save()
     c.translate(60, 174)
     field(c, f)
     c.restore()
     label(c, 40, 831, "Preview only   ·   No desktop input", 16)
+    if f.phase == "Ready" and f.mode in ("Leap", "Armed"):
+        label(
+            c,
+            560,
+            831,
+            "Curl middle, ring and little fingers to recenter",
+            16,
+            MINT,
+            False,
+            0.5,
+        )
     label(c, 1080, 831, "R   Reset          Esc   Close", 16, WHITE, False, 1)
 
 
