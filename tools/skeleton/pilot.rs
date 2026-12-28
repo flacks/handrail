@@ -64,12 +64,14 @@ impl Window {
         };
         let phase = if c.preview.frozen() {
             "Frozen"
+        } else if c.show_parked() {
+            "Recenter"
+        } else if c.preview.pointing() && !c.preview.armed() && c.mode == State::Armed {
+            "Aim"
         } else if !c.tracked {
             "Lost"
         } else if c.down {
             "Pinch"
-        } else if c.preview.repositioning() && c.mode == State::Armed {
-            "Recenter"
         } else if c.preview.armed() {
             "Ready"
         } else {

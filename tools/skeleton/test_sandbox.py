@@ -89,6 +89,13 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("Pinch", self.frame("Armed", band="Synced rest").hint())
         self.assertIn("scroll", self.frame("Scroll", band="Synced wave_in").hint())
 
+    def test_aim_survives_uncertainty_without_inviting_a_click(self):
+        for mode in ["Armed", "Leap"]:
+            f = self.frame(mode, "Aim")
+            self.assertEqual(f.status(), "Aiming")
+            self.assertIn("spread", f.hint().lower())
+            self.assertNotIn("grab", f.hint().lower())
+
     def test_reposition_instructs_spread_with_no_drag_hint(self):
         for mode in ["Armed", "Leap"]:
             f = self.frame(mode, "Recenter")
@@ -103,6 +110,7 @@ class SandboxTest(unittest.TestCase):
             for mode, phase, band in [
                 ("Armed", "Lost", "Synced rest"),
                 ("Leap", "Ready", ""),
+                ("Leap", "Aim", ""),
                 ("Armed", "Recenter", "Synced rest"),
                 ("Replay", "Pinch", ""),
                 ("Offline", "Spread", ""),

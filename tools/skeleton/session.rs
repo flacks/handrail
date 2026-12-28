@@ -18,23 +18,30 @@ const STALL: Duration = Duration::from_secs(2);
 const CLEAR: (&str, &str) = ("CLEAR", "Keep both hands away");
 const OPEN: (&str, &str) = ("OPEN", "One hand centred, palm down, fingers apart");
 const PINCH: (&str, &str) = ("PINCH", "Touch thumb to index finger and hold");
-const STEPS: [(&str, &str); 8] = [CLEAR, OPEN, PINCH, OPEN, PINCH, OPEN, PINCH, CLEAR];
+const RELAX: (&str, &str) = ("RELAX", "Relax last 3, move palm 5 cm sideways from centre");
+const CURL: (&str, &str) = ("CURL", "Hold there. Slowly curl the last three fingers");
+const MOVE: (&str, &str) = ("MOVE", "Keep those 3 curled. Move palm back to centre");
+const SPREAD: (&str, &str) = ("SPREAD", "Spread all fingers and hold still");
+const PINCH_STEPS: &[(&str, &str)] = &[CLEAR, OPEN, PINCH, OPEN, PINCH, OPEN, PINCH, CLEAR];
+const CURL_STEPS: &[(&str, &str)] = &[
+    CLEAR, OPEN, RELAX, CURL, MOVE, SPREAD, RELAX, CURL, MOVE, SPREAD, CLEAR,
+];
 
-fn prompts() -> impl Iterator<Item = (Duration, String)> {
+fn prompts(steps: &[(&str, &str)]) -> impl Iterator<Item = (Duration, String)> {
     let countdown = (1..=COUNTDOWN).rev().map(|n| {
         (
             Duration::from_secs(1),
             format!("Recording starts in {n}..."),
         )
     });
-    countdown.chain(STEPS.iter().enumerate().map(|(i, (action, hint))| {
-        let next = STEPS.get(i + 1).map_or("DONE", |step| step.0);
+    countdown.chain(steps.iter().enumerate().map(|(i, (action, hint))| {
+        let next = steps.get(i + 1).map_or("DONE", |step| step.0);
         (
             STEP,
             format!(
                 "{}/{}  {action}   {hint}   |   Next {next}",
                 i + 1,
-                STEPS.len()
+                steps.len()
             ),
         )
     }))
@@ -113,7 +120,7 @@ fn receive(
     }
 }
 
-pub fn record(path: &Path) -> Result<()> {
+pub fn record(path: &Path, curl: bool) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
         if let Err(e) = stream(&tx) {
@@ -129,15 +136,22 @@ pub fn record(path: &Path) -> Result<()> {
         .mode(0o600)
         .open(path)
         .context("Choose a new path for this private sample")?;
+    let steps = if curl { CURL_STEPS } else { PINCH_STEPS };
     println!(
         "Recording {} seconds of stereo infrared video to {}.",
-        STEP.as_secs() * STEPS.len() as u64,
+        STEP.as_secs() * steps.len() as u64,
         path.display()
     );
     println!("Start with both hands away. Use one hand 20–30 cm above the centre of the Leap.");
-    println!("Alternate an open palm and a thumb-to-index pinch three times, then move away.");
+    if curl {
+        println!("Keep thumb and index apart. Curl only the middle, ring and little fingers.");
+        println!("Relax those fingers as you move your palm 5 cm sideways away from centre.");
+        println!("Curl them there. Keep them curled on the way back. Spread at centre.");
+    } else {
+        println!("Alternate an open palm and a thumb-to-index pinch three times, then move away.");
+    }
     println!(
-        "Hold each pose for {} seconds. Wait for the next line before changing.",
+        "Each step lasts {} seconds. Wait for the next line before changing.",
         STEP.as_secs()
     );
     out.write_all(HEADER)?;
@@ -146,7 +160,7 @@ pub fn record(path: &Path) -> Result<()> {
     let mut stall = until + STALL;
     let mut next = start;
     let mut count = 0;
-    for (duration, line) in prompts() {
+    for (duration, line) in prompts(steps) {
         println!("{line}");
         until += duration;
         while let Some((at, frame)) = receive(&rx, until, stall)? {
@@ -176,16 +190,29 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn countdown_then_eight_four_second_steps_with_advance_notice() {
-        let plan: Vec<_> = prompts().collect();
-        assert_eq!(plan.len(), 11);
+    fn guided_trials_have_countdowns_and_four_second_steps_with_advance_notice() {
+        check_prompts(
+            PINCH_STEPS,
+            &[
+                "CLEAR", "OPEN", "PINCH", "OPEN", "PINCH", "OPEN", "PINCH", "CLEAR",
+            ],
+        );
+        check_prompts(
+            CURL_STEPS,
+            &[
+                "CLEAR", "OPEN", "RELAX", "CURL", "MOVE", "SPREAD", "RELAX", "CURL", "MOVE",
+                "SPREAD", "CLEAR",
+            ],
+        );
+    }
+
+    fn check_prompts(steps: &[(&str, &str)], actions: &[&str]) {
+        let plan: Vec<_> = prompts(steps).collect();
+        assert_eq!(plan.len(), 3 + actions.len());
         for (i, (duration, line)) in plan[..3].iter().enumerate() {
             assert_eq!(*duration, Duration::from_secs(1));
             assert!(line.contains(&(3 - i).to_string()));
         }
-        let actions = [
-            "CLEAR", "OPEN", "PINCH", "OPEN", "PINCH", "OPEN", "PINCH", "CLEAR",
-        ];
         for (i, (duration, line)) in plan[3..].iter().enumerate() {
             assert_eq!(*duration, Duration::from_secs(4));
             assert_eq!(line.lines().count(), 1);

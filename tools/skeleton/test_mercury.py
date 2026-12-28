@@ -350,6 +350,118 @@ class MotionTest(unittest.TestCase):
         self.assertIsNone(m.fresh_prior(key, 80, 181))
 
 
+class PalmTest(unittest.TestCase):
+    def setUp(self):
+        # Rectified cameras and a palm at 300 mm give one pixel per mm.
+        eye = {
+            "focal_length": 300,
+            "offset": [0, 0],
+            "rotation": [0, 0, 0],
+            "radial": [0] * 6,
+            "tangential": [0, 0],
+        }
+        self.cal = {"left": eye, "right": eye, "baseline_mm": 40.0}
+        left = np.tile([340.0, 240.0], (21, 1))
+        left[0, 1] += 60
+        left[[5, 9, 13, 17], 0] += [-30, -10, 10, 30]
+        left[[4, 8, 12, 16, 20]] += [
+            [-62, 0],
+            [-30, -60],
+            [-10, -70],
+            [10, -60],
+            [30, -50],
+        ]
+        left[3], left[7] = [300, 240], [310, 200]
+        full = ((0, 1), 0.98, 0.5, np.full(21, 0.5), left, left - [40, 0])
+        self.full = full
+        self.coords = m.candidate_joints(full, self.cal)
+        self.track = m.Track()
+        self.identity = self.track.accept(100, full, self.coords)
+        # A single finger joint has no stereo depth in the next frame.
+        self.result = (*full[:4], left + [5, 0], left - [35, 0])
+        self.result[5][14] = self.result[4][14]
+        self.assertIsNone(m.candidate_joints(self.result, self.cal))
+
+    def test_measure_only_five_palm_points_when_a_finger_disappears(self):
+        points, aiming = self.track.partial(135, self.result, self.cal)
+        np.testing.assert_allclose(points, self.coords[[0, 5, 9, 13, 17]] + [5, 0, 0])
+        self.assertTrue(aiming)
+        self.assertIsNone(self.track.prior(160))
+        self.assertEqual(self.track.identity, self.identity)
+
+    def test_only_a_recent_uncontested_track_can_supply_a_palm(self):
+        def partial(ms, result=self.result):
+            return self.track.partial(ms, result, self.cal)
+
+        self.assertIsNone(partial(100))
+        self.assertIsNone(partial(110, ((0, 0), *self.result[1:])))
+        self.assertIsNone(partial(120, ((1, 1), *self.result[1:])))
+        self.assertIsNone(self.track.partial(125, self.result, None))
+        self.assertIsNotNone(partial(135))
+        self.assertIsNotNone(partial(250))
+        self.assertIsNone(partial(251))
+        self.assertNotEqual(
+            self.identity, self.track.accept(301, self.full, self.coords)
+        )
+        self.track.miss(ambiguous=True)
+        self.assertIsNone(partial(330))
+
+    def test_weak_conflicting_or_distant_palms_are_rejected(self):
+        key, score, mean, quality, left, right = self.result
+
+        def check(a=left, b=right, confidence=score, peaks=quality):
+            result = (key, confidence, mean, peaks, a, b)
+            self.assertIsNone(self.track.partial(140, result, self.cal))
+
+        check(confidence=0.5)
+        weak = quality.copy()
+        weak[13] = 0.1
+        check(peaks=weak)
+        check(left + [42, 0], right + [42, 0])
+        check(left, right + [9, 0])
+        check(left, right + [0, 25])
+        check(left, left)
+        a, b = left.copy(), right.copy()
+        for eye in (a, b):
+            eye[[5, 17]] = eye[[17, 5]]
+        check(a, b)
+        a, b = left.copy(), right.copy()
+        for eye in (a, b):
+            eye[13] = eye[9]
+        check(a, b)
+        b = right.copy()
+        b[9, 0] += 7
+        check(left, b)
+        # Two close palms can have different orientations despite similar centres.
+        old = self.full[4]
+        old[[5, 17]] = old[[17, 5]]
+        check()
+
+    def test_partial_cannot_signal_aim_without_reliable_open_fingers(self):
+        key, score, mean, quality, left, right = self.result
+
+        def stationary(eye=right, peaks=quality, other=left):
+            result = (key, score, mean, peaks, other, eye)
+            _, aiming = self.track.partial(140, result, self.cal)
+            self.assertFalse(aiming)
+
+        weak = quality.copy()
+        weak[8] = 0.1
+        stationary(peaks=weak)
+        weak[8] = np.nan
+        stationary(peaks=weak)
+        for joint, point in ((8, right[4]), (12, [660, 0]), (4, left[4])):
+            eye = right.copy()
+            eye[joint] = point
+            stationary(eye)
+        # Stereo depth is still plausible but only one view looks open.
+        for joints, height in (([8], 192), ([12, 16, 20], 218)):
+            a, b = left.copy(), right.copy()
+            a[joints, 1] = height
+            b[joints, 1] = height + 12
+            stationary(b, other=a)
+
+
 class ContinuityTest(unittest.TestCase):
     def palm(self, shift=0, slot=0):
         xy = np.tile([300.0, 240.0], (21, 1))
@@ -397,6 +509,19 @@ class ContinuityTest(unittest.TestCase):
                     track.miss(ambiguous=True)
                 new = track.accept(40 if variant == "backwards" else 170, result, xyz)
                 self.assertEqual(ident == new, variant == "near")
+
+    def test_reversed_knuckle_order_breaks_either_return_after_a_miss(self):
+        for first in [True, False]:
+            track = m.Track()
+            ident = track.accept(100, *self.palm())
+            track.miss()
+            if not first:
+                self.assertEqual(track.accept(170, *self.palm()), ident)
+            result, xyz = self.palm()
+            for eye in result[4:6]:
+                eye[:, 0] = 2 * eye[0, 0] - eye[:, 0]
+            xyz[:, 0] *= -1
+            self.assertNotEqual(track.accept(205, result, xyz), ident)
 
     def test_both_returns_must_match_the_original_palm(self):
         for interrupt in (True, False):

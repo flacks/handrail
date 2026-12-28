@@ -121,6 +121,7 @@ class Frame:
             "Spread": "Hand found",
             "Recenter": "Pointer parked",
             "Ready": "Ready",
+            "Aim": "Aiming",
             "Pinch": "Dragging" if self.grab else "Pinched",
             "Frozen": "Recovering",
         }[self.phase]
@@ -154,6 +155,8 @@ class Frame:
             return "Position frozen. Keep holding the pinch"
         if self.phase == "Lost":
             return "Hold one open hand over the Leap"
+        if self.phase == "Aim":
+            return "Spread your fingers before the next pinch"
         if self.phase == "Recenter":
             return "Move your hand to center, then spread"
         if self.phase == "Spread":
@@ -309,7 +312,7 @@ def field(c, f):
             circle(c, x + col * 8, y + row * 8, 1.8, INK, alpha=0.6)
     if not f.grab and distance > 155 and y < 513:
         label(c, x, y + 96, "PICK UP", 14, MINT, True, 0.5)
-    if f.phase in ("Ready", "Pinch", "Frozen", "Recenter"):
+    if f.phase in ("Ready", "Aim", "Pinch", "Frozen", "Recenter"):
         r = 11 if f.phase == "Pinch" else 17
         ink = GOLD if f.phase in ("Frozen", "Recenter") else WHITE
         circle(c, f.x, f.y, r, INK, 5, 0.75)

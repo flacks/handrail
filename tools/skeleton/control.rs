@@ -1,8 +1,8 @@
 //! Shared motion, clutch and button policy. All times use the capture clock.
 use crate::{
     clutch::State,
-    hand::{Hand, Preview},
-    motion::Motion,
+    hand::{Hand, Palm, Point, Preview},
+    motion::{Motion, palm as palm_points},
 };
 
 const START: [i32; 2] = [325, 300];
@@ -64,6 +64,8 @@ pub struct Control {
     pub mode: State,
     pub down: bool,
     pub tracked: bool,
+    // Presentation only. Never reuse an old identity to keep the cursor visible.
+    park_cue_until: Option<u64>,
     motion: Motion,
     axes: [f32; 2],
     fraction: [f32; 2],
@@ -78,6 +80,7 @@ impl Control {
             mode: State::Armed,
             down: false,
             tracked: false,
+            park_cue_until: None,
             motion: Motion::default(),
             // Desk-mounted Leap X runs opposite screen X. Keep the camera
             // coordinates intact for tracking and mirror only pointer travel.
@@ -98,6 +101,7 @@ impl Control {
         self.down = false;
         self.tracked = false;
         self.board.grab = None;
+        self.park_cue_until = None;
         self.preview = Preview::default();
     }
 
@@ -113,10 +117,77 @@ impl Control {
             self.mode = mode;
             return true;
         }
+        self.expire_cue(now)
+    }
+
+    fn expire_cue(&mut self, now: u64) -> bool {
+        if self.park_cue_until.is_some_and(|until| now > until) {
+            self.park_cue_until = None;
+            return true;
+        }
         false
     }
 
+    pub fn show_parked(&self) -> bool {
+        self.park_cue_until.is_some()
+    }
+
+    fn pointer_step(&mut self, t: u64, points: [Point; 5]) -> [i32; 3] {
+        let delta = self.motion.pointer_step(t, points, self.axes);
+        let mut step = [0; 3];
+        for i in 0..2 {
+            self.fraction[i] += delta[i];
+            step[i] = self.fraction[i].round() as i32;
+            self.fraction[i] -= step[i] as f32;
+        }
+        step
+    }
+
+    pub fn observe_palm(&mut self, now: u64, palm: &Palm) -> (Option<bool>, [i32; 3]) {
+        // A clear opening contradicts a held pinch. Cancel without a
+        // scored drop instead of letting a later pinch resume that drag.
+        let invalid = !self.preview.matches_palm(now, palm) || (self.down && palm.open);
+        if invalid
+            || !palm.open
+            || self.mode != State::Armed
+            || self.down
+            || !self.preview.can_move()
+            || self.preview.closing()
+            || !self.preview.fresh(now)
+        {
+            return self.observe(now, None, invalid);
+        }
+        // This is a miss for every gesture timer. Keep the motion filter
+        // only while both this measurement and the full hand are fresh.
+        self.preview.update(now, None);
+        self.tracked = false;
+        let step = self.pointer_step(palm.captured_ms, palm.points);
+        self.board.apply(step, false, false);
+        (None, step)
+    }
+
     pub fn observe(
+        &mut self,
+        now: u64,
+        sample: Option<&Hand>,
+        invalid: bool,
+    ) -> (Option<bool>, [i32; 3]) {
+        let previous_cue = self.park_cue_until;
+        let result = self.update(now, sample, invalid);
+        // A curl may obscure fingers or briefly change the detected hand.
+        // Keep the gold cursor still while a new curl is being confirmed.
+        // Only a complete measured park can refresh this display timer.
+        self.park_cue_until = if self.mode != State::Armed || self.preview.pointing() || self.down {
+            None
+        } else if self.tracked && self.preview.repositioning() {
+            Some(now.saturating_add(200))
+        } else {
+            previous_cue.filter(|&until| now <= until)
+        };
+        result
+    }
+
+    fn update(
         &mut self,
         now: u64,
         sample: Option<&Hand>,
@@ -132,7 +203,11 @@ impl Control {
         }
         let state = self.preview.update(now, sample);
         self.tracked = state.is_some();
-        if self.preview.frozen() {
+        if self.preview.frozen()
+            || (state.is_none()
+                && self.mode == State::Armed
+                && (self.preview.pointing() || self.preview.repositioning()))
+        {
             self.rebase();
             return (None, [0; 3]);
         }
@@ -150,7 +225,8 @@ impl Control {
         if was_down != self.down
             || self.preview.closing()
             || (self.down && self.preview.opening())
-            || (!self.down && !self.preview.armed())
+            || (!self.down && !self.preview.can_move())
+            || (self.mode == State::Scroll && !self.preview.armed())
             || matches!(self.mode, State::Offline | State::Disarmed)
         {
             self.rebase();
@@ -160,14 +236,7 @@ impl Control {
             step[2] = self.scroll.trunc() as i32;
             self.scroll -= step[2] as f32;
         } else {
-            let delta = self
-                .motion
-                .pointer_step(hand.captured_ms(), hand.joints_mm(), self.axes);
-            for i in 0..2 {
-                self.fraction[i] += delta[i];
-                step[i] = self.fraction[i].round() as i32;
-                self.fraction[i] -= step[i] as f32;
-            }
+            step = self.pointer_step(hand.captured_ms(), palm_points(hand.joints_mm()));
         }
         self.board.apply(step, was_down, self.down);
         (state, step)
@@ -261,6 +330,236 @@ mod tests {
         assert_eq!(c.board.score, 0);
     }
 
+    fn aiming() -> Control {
+        let mut c = Control::new([0.7, 0.7]);
+        for ms in [0, 35, 70, 105] {
+            c.observe(ms, Some(&pose(ms, false, 0., 0.)), false);
+        }
+        assert!(c.preview.armed());
+        c
+    }
+
+    fn relaxed(t: u64, x: f32, extension: f32) -> Hand {
+        pose(t, false, x, 0.)
+            .with_aperture([1., 1.1, 0.7, extension])
+            .unwrap()
+    }
+
+    #[test]
+    fn one_curl_or_miss_does_not_require_a_spread_to_keep_aiming() {
+        for sample in [None, Some(relaxed(140, 15., 0.97))] {
+            let mut c = aiming();
+            assert_eq!(c.observe(140, sample.as_ref(), false).1, [0; 3]);
+            assert!(!c.preview.repositioning());
+            // A new origin after interruption. Ignore movement while uncertain.
+            assert_eq!(
+                c.observe(175, Some(&relaxed(175, 25., 1.20)), false).1,
+                [0; 3]
+            );
+            assert!(c.observe(210, Some(&relaxed(210, 35., 1.25)), false).1[0] < 0);
+            for t in [245, 280, 315] {
+                assert_eq!(c.observe(t, Some(&pose(t, true, 45., 0.)), false).1, [0; 3]);
+                assert!(!c.down && !c.preview.armed());
+            }
+            for t in [350, 385, 420, 455, 490, 525] {
+                c.observe(t, Some(&pose(t, t >= 455, 45., 0.)), false);
+            }
+            assert!(c.down);
+        }
+    }
+
+    #[test]
+    fn parked_pointer_survives_a_miss_but_still_needs_a_fresh_spread() {
+        let mut c = aiming();
+        for t in [140, 175, 210] {
+            c.observe(t, Some(&relaxed(t, 10., 0.92)), false);
+        }
+        assert!(c.preview.repositioning());
+        for (t, sample) in [
+            (245, Some(pose(245, false, 25., 0.))),
+            (280, None),
+            (315, Some(pose(315, false, 35., 0.))),
+            (350, Some(pose(350, false, 45., 0.))),
+        ] {
+            assert_eq!(c.observe(t, sample.as_ref(), false).1, [0; 3]);
+            assert!(c.preview.repositioning() && !c.preview.armed());
+        }
+        assert_eq!(
+            c.observe(385, Some(&pose(385, false, 50., 0.)), false).1,
+            [0; 3]
+        );
+        assert!(c.preview.armed());
+        assert_eq!(c.board.cursor, START);
+    }
+
+    #[test]
+    fn ambiguity_during_recenter_clears_control_before_the_visual_cue_fades() {
+        let mut c = aiming();
+        for t in [140, 175, 210] {
+            c.observe(t, Some(&relaxed(t, 10., 0.6)), false);
+        }
+        c.observe(245, None, true);
+        assert!(!c.preview.repositioning() && !c.tracked && !c.preview.armed());
+        assert!(c.show_parked());
+        for t in [280, 315, 350] {
+            assert_eq!(c.observe(t, Some(&relaxed(t, 35., 0.6)), false).1, [0; 3]);
+            assert!(c.show_parked());
+        }
+        assert!(c.preview.repositioning());
+        c.observe(385, None, true);
+        assert!(c.poll(551, State::Armed));
+        assert!(!c.show_parked());
+        assert_eq!(c.board.cursor, START);
+        assert!(!c.down);
+    }
+
+    #[test]
+    fn skipped_capture_can_resume_aim_but_ambiguity_expiry_or_replacement_cannot() {
+        for cause in 0..6 {
+            let mut c = aiming();
+            let t = if matches!(cause, 2 | 5) { 280 } else { 230 };
+            let mut next = relaxed(t, 25., 1.23);
+            match cause {
+                0 => (), // 125 ms gap with no explicit notification
+                1 => {
+                    c.observe(140, None, true);
+                }
+                2 => {
+                    c.observe(140, None, false);
+                    c.poll(256, State::Armed);
+                }
+                3 => {
+                    c.poll(140, State::Disarmed);
+                    c.poll(150, State::Armed);
+                }
+                4 => {
+                    next = Hand::from_mm(2, t, *next.joints_mm())
+                        .unwrap()
+                        .with_aperture([1., 1.1, 0.7, 1.23])
+                        .unwrap();
+                }
+                _ => {
+                    c.observe(140, None, false);
+                    c.observe(175, None, false);
+                    c.observe(256, None, false);
+                }
+            }
+            assert_eq!(c.observe(t, Some(&next), false).1, [0; 3]);
+            let dx = c
+                .observe(t + 35, Some(&relaxed(t + 35, 35., 1.23)), false)
+                .1[0];
+            assert_eq!(dx < 0, cause == 0, "cause {cause}");
+            assert!(!c.preview.armed());
+        }
+    }
+
+    fn palm(t: u64, x: f32) -> Palm {
+        Palm {
+            id: 1,
+            captured_ms: t,
+            points: [[x, 0., 240.]; 5],
+            open: true,
+        }
+    }
+
+    #[test]
+    fn measured_palm_only_continues_recent_open_aim_and_never_arms() {
+        let mut c = aiming();
+        let (state, [dx, dy, wheel]) = c.observe_palm(140, &palm(140, 12.));
+        assert!(dx < 0);
+        assert_eq!((state, dy, wheel), (None, 0, 0));
+        assert!(!c.preview.armed() && !c.down);
+        // Palm evidence cannot move the deadline or renew the desktop guard.
+        assert_eq!(c.observe_palm(210, &palm(210, 24.)).1, [0; 3]);
+        assert!(c.poll(256, State::Armed));
+        assert!(!c.preview.pointing());
+        for t in [280, 315, 350] {
+            c.observe(t, Some(&pose(t, true, 0., 0.)), false);
+            assert!(!c.down);
+        }
+    }
+
+    #[test]
+    fn uncertain_or_unrelated_palms_never_move_click_scroll_or_resume_drags() {
+        for cause in 0..6 {
+            let mut c = aiming();
+            let mut sample = palm(140, 15.);
+            match cause {
+                0 => sample.open = false,
+                1 => sample.id = 2,
+                2 => sample.captured_ms = 105,
+                3 => sample.captured_ms = 141,
+                4 => {
+                    c = Control::new([1., 1.]);
+                }
+                _ => {
+                    c.mode = State::Scroll;
+                    for p in &mut sample.points {
+                        p[1] = 50.;
+                    }
+                }
+            }
+            assert_eq!(c.observe_palm(140, &sample), (None, [0; 3]));
+            assert!(!c.down && !c.preview.armed());
+            if matches!(cause, 1..=3) {
+                assert!(!c.preview.pointing());
+            }
+        }
+        let mut c = dragging();
+        for t in [210, 245, 280, 315, 350] {
+            let unknown = Palm {
+                open: false,
+                ..palm(t, 15.)
+            };
+            assert_eq!(c.observe_palm(t, &unknown), (None, [0; 3]));
+            assert!(c.down && c.preview.frozen());
+        }
+        assert!(c.poll(376, State::Armed));
+        assert!(!c.down);
+    }
+
+    #[test]
+    fn an_unmistakably_open_partial_cancels_a_drag_without_scoring_or_resuming() {
+        let mut c = dragging();
+        c.board.puck = c.board.target();
+        c.observe(210, None, false);
+        assert_eq!(c.observe_palm(245, &palm(245, 20.)), (None, [0; 3]));
+        assert!(!c.down && !c.preview.frozen() && c.board.grab.is_none());
+        for t in [280, 315, 350] {
+            c.observe(t, Some(&pose(t, true, 0., 0.)), false);
+            assert!(!c.down);
+        }
+        assert_eq!(c.board.score, 0);
+    }
+
+    #[test]
+    fn relaxed_fingers_neither_park_a_moving_hand_nor_unpark_a_curled_one() {
+        let mut c = aiming();
+        for (t, x, extension) in [(140, 5., 1.13), (175, 10., 1.08), (210, 15., 1.03)] {
+            assert!(c.observe(t, Some(&relaxed(t, x, extension)), false).1[0] < 0);
+            assert!(!c.show_parked());
+        }
+        let start = c.board.cursor;
+        for t in [245, 280, 315] {
+            c.observe(t, Some(&relaxed(t, 20., 0.90)), false);
+        }
+        // The median tip can appear further from the wrist during recentering.
+        for (i, extension) in [1.36, 1.39, 1.39, 1.31, 1.27, 1.33, 1.36]
+            .into_iter()
+            .enumerate()
+        {
+            let t = 350 + i as u64 * 35;
+            let h = relaxed(t, 20. - i as f32 * 5., extension);
+            assert_eq!(c.observe(t, Some(&h), false).1, [0; 3]);
+            assert!(c.show_parked() && !c.preview.armed());
+        }
+        for t in [595, 630, 665] {
+            c.observe(t, Some(&relaxed(t, -15., 1.70)), false);
+        }
+        assert!(c.preview.armed() && !c.show_parked());
+        assert_eq!(c.board.cursor, start);
+    }
+
     #[test]
     fn curl_and_spread_repositions_without_moving_or_clicking() {
         let mut c = Control::new([0.7, 0.7]);
@@ -273,7 +572,8 @@ mod tests {
                 .with_aperture([0.23, 0.26, 0.41, 1.02])
                 .unwrap();
             assert_eq!(c.observe(ms, Some(&folded), false).1, [0; 3]);
-            assert!(!c.preview.armed() && !c.down && c.preview.repositioning());
+            assert!(!c.preview.armed() && !c.down);
+            assert_eq!(c.preview.repositioning(), ms >= 245);
         }
         for ms in [315, 350, 385, 420] {
             assert_eq!(

@@ -3,6 +3,15 @@
 
 pub type Point = [f32; 3];
 
+/// Stereo wrist and four knuckles from an incomplete skeleton. Never
+/// substitute these for fingertips or feed them to gesture recognition.
+pub struct Palm {
+    pub id: u64,
+    pub captured_ms: u64,
+    pub points: [Point; 5],
+    pub open: bool,
+}
+
 pub struct Hand {
     id: u64,
     captured_ms: u64,
@@ -100,6 +109,8 @@ impl Hand {
 
 const MAX_AGE_MS: u64 = 100;
 const RECOVERY_MS: u64 = 200;
+const AIM_GRACE_MS: u64 = 150;
+const CURL_MS: u64 = 55;
 
 #[derive(Default)]
 enum Recovery {
@@ -179,6 +190,17 @@ impl Release {
     }
 }
 
+// Movement and click permission are independent. A brief interruption can
+// preserve the former, but always clears an unconfirmed gesture.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Pointer {
+    #[default]
+    Idle,
+    Moving,
+    Paused,
+    Parked,
+}
+
 #[derive(Default)]
 pub struct Preview {
     last: Option<(u64, u64)>,
@@ -188,7 +210,9 @@ pub struct Preview {
     release: Release,
     last_thumb: Option<f32>,
     opening: bool,
-    repositioning: bool,
+    pointer: Pointer,
+    curl_since: Option<u64>,
+    missed: bool,
     pinched: bool,
     recovery: Recovery,
     last_closed_ms: Option<u64>,
@@ -209,18 +233,52 @@ impl Preview {
     }
 
     pub fn repositioning(&self) -> bool {
-        self.repositioning
+        self.pointer == Pointer::Parked
+    }
+
+    pub fn pointing(&self) -> bool {
+        matches!(self.pointer, Pointer::Moving | Pointer::Paused)
+    }
+
+    pub fn can_move(&self) -> bool {
+        self.pointer == Pointer::Moving
+    }
+
+    // Missing measurements never renew the deadline, arm a click, count
+    // toward a curl or unpark a pointer. Keep only the last identity and mode.
+    fn interrupt_pointer(&mut self, now: u64) {
+        let within_grace = self
+            .last
+            .is_some_and(|(_, t)| now >= t && now - t <= AIM_GRACE_MS);
+        if self.pointer != Pointer::Idle && within_grace {
+            *self = Self {
+                pointer: self.pointer,
+                last: self.last,
+                missed: true,
+                ..Self::default()
+            };
+        } else {
+            *self = Self::default();
+        }
     }
 
     pub fn expired(&self, now_ms: u64) -> bool {
         let (anchor, limit) = match (self.last_closed_ms, self.last) {
             (Some(t), _) => (t, RECOVERY_MS),
+            (_, Some((_, t))) if self.missed => (t, AIM_GRACE_MS),
             // A fresh sample may still be in flight. update() enforces
             // separate 100 ms bounds for capture gap and delivery age.
             (_, Some((_, t))) => (t, 2 * MAX_AGE_MS),
             _ => return false,
         };
         now_ms.saturating_sub(anchor) > limit
+    }
+
+    pub fn matches_palm(&self, now: u64, palm: &Palm) -> bool {
+        self.last
+            .is_some_and(|(id, t)| id == palm.id && t < palm.captured_ms)
+            && palm.captured_ms <= now
+            && now - palm.captured_ms <= MAX_AGE_MS
     }
 
     pub fn replaced(&self, hand: &Hand) -> bool {
@@ -267,7 +325,7 @@ impl Preview {
                 self.last_thumb = None;
                 self.recovery = Recovery::Waiting;
             } else {
-                *self = Self::default();
+                self.interrupt_pointer(now_ms);
             }
             return None;
         };
@@ -285,6 +343,11 @@ impl Preview {
             }
             if id != h.id {
                 *self = Self::default();
+            } else if self.pointer != Pointer::Idle && (self.missed || t - last > MAX_AGE_MS) {
+                self.interrupt_pointer(now_ms);
+                if t == last {
+                    return None;
+                }
             } else if self.frozen() || t - last > MAX_AGE_MS {
                 self.last_thumb = None;
                 if !can_recover || !closed {
@@ -300,6 +363,7 @@ impl Preview {
             .last
             .is_some_and(|(_, ms)| self.last_closed_ms == Some(ms));
         self.last = Some((h.id, t));
+        self.missed = false;
         self.observe_pose(h, gap);
         let marginal = h.aperture.is_some_and(|view| view.marginal_closure(gap));
         self.last_closed_ms = match h.aperture {
@@ -332,18 +396,39 @@ impl Preview {
                     || view.partial_open()
                     || view.thumb_retreat(self.last_thumb));
             self.last_thumb = Some(view.thumb_to_knuckle);
-            // Like lifting a mouse, curl the other fingers to reposition.
-            // Never interpret a curl during a drag as permission to hold it.
-            if !self.pinched && view.extension < 1.15 {
+            // Stop immediately, but only commit to parking after a sustained
+            // curl. Brief threshold crossings may resume aim on a relaxed hand.
+            // Below one palm length the tips have folded back past the
+            // knuckles. With a tucked thumb, stop sooner to protect against
+            // accidental motion while the pose resembles a fist.
+            let curled = view.extension < 1.0 || (view.extension < 1.15 && view.smaller < 0.70);
+            if !self.pinched && curled {
                 self.armed = false;
-                self.repositioning = true;
+                let since = *self.curl_since.get_or_insert(t);
+                if t - since >= CURL_MS {
+                    self.pointer = Pointer::Parked;
+                } else if self.pointing() {
+                    self.pointer = Pointer::Paused;
+                }
+            } else {
+                self.curl_since = None;
+                if self.pointing() {
+                    self.pointer = if self.armed || view.smaller >= 0.70 {
+                        Pointer::Moving
+                    } else {
+                        Pointer::Paused
+                    };
+                }
             }
-            let open = view.smaller >= 0.85 && view.extension >= 1.30;
+            // Repositioning can briefly stretch the estimated fingers.
+            // Require a clearer spread to unpark than to start a normal pinch.
+            let extension = if self.repositioning() { 1.50 } else { 1.30 };
+            let open = view.smaller >= 0.85 && view.extension >= extension;
             if open {
                 let start = *self.open_since.get_or_insert(t);
                 self.armed |= t - start >= 60;
                 if self.armed {
-                    self.repositioning = false;
+                    self.pointer = Pointer::Moving;
                 }
             } else {
                 self.open_since = None;
@@ -372,6 +457,7 @@ impl Preview {
             let start = *self.close_since.get_or_insert(t);
             if t - start >= HOLD_MS {
                 self.pinched = true;
+                self.pointer = Pointer::Idle;
                 self.armed = false;
             }
         } else {

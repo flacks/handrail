@@ -32,6 +32,8 @@ The badge beside the prompt tells you which device to use. **LEAP** means the ca
 2. Pinch thumb and **index** together to grab. Keep the other fingers extended. Drag to the gold ring and open thumb and index to score. The target moves after each successful drop.
 3. Between drags, curl your middle, ring and little fingers until **Pointer parked** appears. Bring your hand back over the centre of the camera, then spread to resume. Curling during a drag can release the puck.
 
+**Aiming** keeps the cursor visible while Handrail checks the hand. You can keep aiming with a relaxed hand when the palm and finger separation are clear. Spread until **Ready** before starting a pinch. **Pointer parked** keeps the gold cursor still while you move your hand back to the centre.
+
 **R** resets the board and gesture. **Esc** or closing the window stops the trial.
 
 - Use `--gain` from 25 to 200 percent to adjust travel. For the tested desk orientation, decreasing camera X moves the cursor right and increasing camera Y moves it down. The sandbox and desktop mouse share this mapping. Use `--invert-x` to restore the previous horizontal direction or `--invert-y` to reverse vertical travel. Raising your hand changes depth and can disturb the fit.
@@ -68,6 +70,12 @@ The controller verifies the pinned local, unlocked COSMIC Wayland session on sea
 
 The wrist and four knuckles supply median displacement in two axes. A One Euro filter adapts to hand speed, with a 1.2 mm deadband. Two consecutive steps in the same direction can increase pointer travel. The multiplier rises from 1 at 125 mm/s to 2.2 at 225 mm/s, with a limit of 100 pixels per step and 3500 pixels per second. Slow corrections and scrolling stay linear.
 
+A possible curl pauses movement immediately. Parking requires 55 ms of consistent curl evidence from the same hand. The tracker compares the median distance from the wrist to the last three fingertips with the distance from the wrist to the middle knuckle in each view. With thumb and index apart, a ratio below 1.0 in either view starts a curl. If the thumb and index are closer than 0.70 palm lengths in either view, a ratio below 1.15 is enough. To leave a confirmed park, both views must reach 1.50 with thumb and index at least 0.85 palm lengths apart for 60 ms.
+
+A brief curl or missed frame clears click permission. If the hand returns within 150 ms with thumb and index apart, pointing can resume from the new position without replaying missed movement. The gold indicator can remain visible for up to 200 ms during a hand change. This display timer grants no control.
+
+If stereo verification fails for a finger joint, the tracker can still measure the wrist and four knuckles. It checks their positions against the last full hand in both views and in 3D. Only a clearly open hand can continue an existing pointing motion, and only while the last full hand is at most 100 ms old. A partial palm cannot start a pinch, scroll, confirm a drag or extend any recovery deadline. A clear opening on a partial hand cancels an active drag without scoring in the sandbox.
+
 Motion pauses while a pinch is being confirmed and at the first sign of opening. A sudden thumb retreat can pause motion without ending the drag. The controller resets the motion reference on grab, release, recovery and ownership changes so the next movement starts from the current hand position. The same integer deltas drive the practice cursor and the opt-in mouse.
 
 Tests cover a full virtual pickup, frozen hold, resumed drag and scored release, along with interrupted control, delayed inference, partial output failure, a session change and a stalled output heartbeat. The moving recording was also replayed through the installed GTK window on an isolated Wayland output. New live hand movements, Myo recognition and real compositor delivery still need wearer validation.
@@ -100,6 +108,24 @@ handrail-skeleton --replay "$XDG_RUNTIME_DIR/handrail-hands/right.ir"
 ```
 
 Compare the timing and duration of all three holds. The same candidate count can hide a late pickup or an early release. Run `bash tools/skeleton/test_record_hands.sh` to check retry and replacement behaviour without a camera.
+
+### Test relaxed aiming and recentering
+
+Close the sandbox and run `handrail-record-hands curl` for both sides. Use `handrail-record-hands curl left` or `handrail-record-hands curl right` for a single side. Each 44-second take uses about 350 MiB and saves both infrared views locally. Enter accepts and R retries. Each side has its own curl file, separate from the pinch trials. The lower-level command is `handrail-skeleton --record NEW_FILE --curl`.
+
+Keep your thumb and index apart. Start with one open hand centred over the Leap. Do two rounds following the prompts.
+
+1. **RELAX** the middle, ring and little fingers while moving your palm about 5 cm away from centre. Move left with your left hand and right with your right hand.
+2. **CURL** those three fingers slowly while keeping your palm in place.
+3. **MOVE** your palm back to the centre with those three fingers still curled.
+4. **SPREAD** all five fingers and hold still.
+
+```sh
+handrail-skeleton --sandbox --gain 70 --replay "$XDG_RUNTIME_DIR/handrail-hands/curl-left.ir"
+handrail-skeleton --sandbox --gain 70 --replay "$XDG_RUNTIME_DIR/handrail-hands/curl-right.ir"
+```
+
+Look for two uninterrupted parks, a stationary cursor during each return and zero pinch candidates. The pointer summary counts entries into the displayed park state, frames without a full hand where aim or park was retained, and partial palm measurements. A partial palm can occur while parked and need not move the pointer.
 
 ### Reproduce an interruption or change the hand orientation
 
@@ -154,13 +180,24 @@ The preview now reports the hold duration and distinguishes a release from a tra
 
 Only an established optical pinch can survive a brief tracking gap. A missed pair clears any partial attempt to arm or start a pinch. When a hold loses a frame or capture skips more than 100 ms, the preview pauses position updates. It makes no movement prediction and counts neither missing frames nor the first provisional match as usable.
 
-The worker searches afresh without a stale landmark hint. Both returning observations must match the same pre-loss detector orientation and slot. It checks the median displacement of the wrist and four knuckles in 3D and in each camera view. Displacement is limited to three quarters of the old palm width, capped at 45 mm in space and 40 pixels per view. Palm width can change by up to 30%. This geometry is a heuristic. A similar hand in the same location could still fool it.
+The worker searches afresh without a stale landmark hint. A reversal of a clearly visible knuckle order in either view breaks the match. Both returning observations must match the same pre-loss detector orientation and slot. It checks the median displacement of the wrist and four knuckles in 3D and in each camera view. Displacement is limited to three quarters of the old palm width, capped at 45 mm in space and 40 pixels per view. Palm width can change by up to 30%. This geometry is a heuristic. A similar hand in the same location could still fool it.
 
 Both fresh observations must show the extended fingers and a closed pinch within **200 ms of the last reliable closure**. A clear opening, competing strong detections, a different track, a stale skeleton or expiry cancels the hold. A tight projected pinch with conflicting depth can preserve the old deadline. So can a single borderline view immediately after reliable closure, provided the thumb is still tucked and the other fingers remain extended. The cursor pauses during that borderline view. Neither case extends the deadline or counts toward confirming a return. The two returns must be at most 100 ms apart. A successful return preserves the original start time and adds one recovery to the summary.
 
 Live mode includes inference time in the deadline. Replay uses the saved capture clock. The controller polls the clock and clutch during capture and inference waits. An expired hold cancels even if no further camera frame arrives. The independent desktop watchdog protects against a stalled controller.
 
 ## Replay results on ruin
+
+### Curl and recenter
+
+Two 44-second trials, one per hand, each produced two continuous parks and zero pinch candidates. Their stereo reflections did too. Measurements below use the 1000 × 600 sandbox at gain 70. The return windows cover 16–20 and 32–36 seconds, the two **MOVE** prompts.
+
+| Trial | Before                                                                            | With separate aiming and parking                |
+| ----- | --------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Right | The cursor disappeared six times across seven frames                              | Visible and stationary through both returns     |
+| Left  | The pointer resumed twice during the returns and travelled 49 pixels in the first | Parked throughout both returns with zero travel |
+
+The camera could still lose track of the hand. The right trial included an ambiguous detection that cleared control while the parked cursor remained visible. In the first 150 ms after each deliberate spread re-enabled pointing, the left cursor travelled about 7 and 3 pixels. Both right-hand measurements were zero. These are tuning trials with shared thresholds for both hands. They measure replay behaviour and do not establish how intentional movement feels live.
 
 ### Orientation and recovery
 
@@ -269,6 +306,6 @@ The reader checks agreement and plausible intrinsics. It does not validate a ven
 
 ## Design and sources
 
-[The Rust example](../../examples/leap_skeleton.rs) accepts only complete stereo frames and passes a new frame over a private pipe when the worker is ready. The Rust example and Python worker must be updated together. Their private `stereo-3` protocol passes capture time before the pixels and distinguishes competing hands from ordinary misses. The recording format is unchanged. Python separates the interleaved infrared views, searches four orientations, tests mirrored crops and triangulates landmarks. [The preview state machine](hand.rs) uses capture time and a single hand identity. The 2D pointer path is separate.
+[The Rust example](../../examples/leap_skeleton.rs) accepts only complete stereo frames and passes a new frame over a private pipe when the worker is ready. The Rust example and Python worker must be updated together. Their private `stereo-4` protocol passes capture time before the pixels and distinguishes complete hands, partial palms, competing hands and ordinary misses. The recording format is unchanged. Python separates the interleaved infrared views, searches four orientations, tests mirrored crops and triangulates landmarks. [The preview state machine](hand.rs) uses capture time and a single hand identity. The 2D pointer path is separate.
 
 The camera control layout is described in [LeapUVC](https://github.com/leapmotion/leapuvc/blob/master/Python/leapuvc.py). The tracker uses [Collabora and Monado's Mercury models](https://gitlab.freedesktop.org/monado/utilities/hand-tracking-models) with reference to [Monado's model code](https://gitlab.freedesktop.org/monado/monado/-/blob/main/src/xrt/tracking/hand/mercury/hg_model.cpp) and [OpenLeap's desk-camera experiments](https://github.com/julianjc84/OpenLeap/blob/dd7ccdc4a88df313645f69a230aad094d33566ee/tracking/FINDINGS.md). The desk view differs from the head-mounted perspective the models were designed for. This experiment uses its own crop and stereo geometry. Model files and proprietary software are excluded from this repository.

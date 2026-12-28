@@ -11,7 +11,7 @@ cat >"$runtime/handrail-skeleton" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 [[ "$1" == --record && ! -e "$2" ]]
-echo capture >> "$XDG_RUNTIME_DIR/calls"
+echo "${3:-pinch}" >> "$XDG_RUNTIME_DIR/calls"
 wc -l < "$XDG_RUNTIME_DIR/calls" > "$2"
 exit "${FAIL:-0}"
 MOCK
@@ -27,6 +27,27 @@ dir="$runtime/handrail-hands"
 [[ $(stat -c %a "$dir/left.ir") == 600 ]]
 printf '\n\n' | run_trial right
 [[ $(<"$dir/left.ir") == 2 && $(<"$dir/right.ir") == 4 ]]
+[[ $(grep -cx pinch "$runtime/calls") == 4 ]]
+
+# Keep curl trials separate from pinch trials and any older unlabeled take.
+echo original >"$dir/curl.ir"
+printf '\n\n\n\n' | run_trial curl
+[[ $(<"$dir/curl-left.ir") == 5 && $(<"$dir/curl-right.ir") == 6 ]]
+[[ $(stat -c %a "$dir/curl-left.ir") == 600 && $(stat -c %a "$dir/curl-right.ir") == 600 ]]
+grep -q 'thumb and index apart' "$runtime/output"
+grep -q '5 cm to your left' "$runtime/output"
+grep -q '5 cm to your right' "$runtime/output"
+if grep -qi pinch "$runtime/output"; then exit 1; fi
+printf '\nq\n' | run_trial curl right
+[[ $(<"$dir/curl-right.ir") == 6 ]]
+printf '\nr\n\n\n' | run_trial curl left
+[[ $(<"$dir/curl-left.ir") == 9 && $(<"$dir/curl-right.ir") == 6 ]]
+printf '\n\n' | run_trial curl right
+[[ $(<"$dir/curl-left.ir") == 9 && $(<"$dir/curl-right.ir") == 10 ]]
+printf 's\n\n\n' | run_trial curl
+[[ $(<"$dir/curl-left.ir") == 9 && $(<"$dir/curl-right.ir") == 11 ]]
+[[ $(<"$dir/curl.ir") == original && $(grep -cx -- --curl "$runtime/calls") == 7 ]]
+[[ $(<"$dir/left.ir") == 2 && $(<"$dir/right.ir") == 4 ]]
 
 # A failed capture, quit at review, or closed terminal cannot replace a good file.
 if printf '\n' | FAIL=1 run_trial left; then exit 1; fi
@@ -36,7 +57,10 @@ if printf '\n' | run_trial left; then exit 1; fi
 [[ -z $(find "$dir" -name '.take-*' -print -quit) ]]
 printf 's\ns\n' | run_trial
 [[ $(<"$dir/left.ir") == 2 && $(<"$dir/right.ir") == 4 ]]
+[[ $(<"$dir/curl-left.ir") == 9 && $(<"$dir/curl-right.ir") == 11 ]]
 if run_trial sideways </dev/null 2>"$runtime/error"; then exit 1; fi
+if run_trial curl sideways </dev/null 2>"$runtime/error"; then exit 1; fi
+if run_trial curl left right </dev/null 2>"$runtime/error"; then exit 1; fi
 exec 8<"$dir"
 flock -n 8
 if printf '\n\n' | run_trial left 2>"$runtime/error"; then exit 1; fi

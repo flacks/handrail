@@ -16,7 +16,7 @@ mod session;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use hand::Hand;
+use hand::{Hand, Palm};
 #[path = "../tools/skeleton/pilot.rs"]
 mod pilot;
 use handrail::leap::{LeapCapture, LeapConfig, resolve_device_path};
@@ -55,9 +55,14 @@ struct Cli {
     /// Reverse vertical travel. By default, increasing camera Y moves down.
     #[arg(long, conflicts_with = "record")]
     invert_y: bool,
-    /// Record a guided 32 s stereo trial to a new private file, without inference.
+    /// Record a guided stereo trial to a new private file (32 s pinch by default).
     #[arg(long, conflicts_with_all = ["seconds", "replay"])]
     record: Option<PathBuf>,
+    /// Record a 44 s curl and recenter exercise with thumb and index apart.
+    #[arg(long, requires = "record", conflicts_with_all = [
+        "seconds", "sandbox", "myo", "desktop", "gain", "invert_x", "invert_y", "replay"
+    ])]
+    curl: bool,
     /// Run a recorded trial with the original timestamps, without opening a camera.
     #[arg(long, conflicts_with = "seconds")]
     replay: Option<PathBuf>,
@@ -73,14 +78,46 @@ impl Cli {
     }
 }
 
-fn decode(line: &str, captured: u64) -> Result<Option<Hand>> {
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Only one observation lives on the stack. Avoid a heap allocation per full hand."
+)]
+enum Observation {
+    Hand(Hand),
+    Palm(Palm),
+    Missing,
+    Invalid,
+}
+
+fn decode(line: &str, captured: u64) -> Result<Observation> {
     let mut fields = line.split_whitespace();
-    match fields.next() {
-        Some("none" | "pair" | "ambiguous") => return Ok(None),
-        Some("xyz") => (),
+    let partial = match fields.next() {
+        Some("none" | "pair") if fields.next().is_none() => return Ok(Observation::Missing),
+        Some("ambiguous") => return Ok(Observation::Invalid),
+        Some("palm") => true,
+        Some("xyz") => false,
         _ => bail!("Unrecognized tracker message"),
-    }
+    };
     let id = fields.next().context("missing track id")?.parse()?;
+    if partial {
+        let mut points = [[0_f32; 3]; 5];
+        for value in points.iter_mut().flatten() {
+            *value = fields.next().context("short palm")?.parse()?;
+            ensure!(value.is_finite(), "invalid palm coordinate");
+        }
+        let open = match fields.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => bail!("invalid palm pose"),
+        };
+        ensure!(fields.next().is_none(), "unexpected extra palm coordinates");
+        return Ok(Observation::Palm(Palm {
+            id,
+            captured_ms: captured,
+            points,
+            open,
+        }));
+    }
     let mut joints = [[0.; 3]; 21];
     for v in joints.iter_mut().flatten() {
         *v = fields.next().context("short skeleton")?.parse()?;
@@ -93,7 +130,9 @@ fn decode(line: &str, captured: u64) -> Result<Option<Hand>> {
             .parse()?;
     }
     ensure!(fields.next().is_none(), "unexpected extra coordinates");
-    Ok(Hand::from_mm(id, captured, joints).and_then(|h| h.with_aperture(ratios)))
+    Ok(Hand::from_mm(id, captured, joints)
+        .and_then(|h| h.with_aperture(ratios))
+        .map_or(Observation::Invalid, Observation::Hand))
 }
 
 fn camera() -> Result<LeapCapture> {
@@ -123,7 +162,7 @@ fn main() -> Result<()> {
     let mut replay = args.replay.as_deref().map(session::open).transpose()?;
     let _camera_lock = replay.is_none().then(camera_lock).transpose()?;
     if let Some(path) = &args.record {
-        return session::record(path);
+        return session::record(path, args.curl);
     }
     let mut child = Command::new("python3")
         .args(["-B", "-u", "mercury.py"])
@@ -135,8 +174,8 @@ fn main() -> Result<()> {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let run = (|| -> Result<()> {
         ensure!(
-            lines.next().context("Tracker initialization failed")?? == "ready stereo-3",
-            "Expected the matching mercury.py stereo-3 worker"
+            lines.next().context("Tracker initialization failed")?? == "ready stereo-4",
+            "Expected the matching mercury.py stereo-4 worker"
         );
         // Only one inference request is outstanding. Keep both pipe operations
         // off the controller so a hung model cannot leave a button pressed.
@@ -182,6 +221,7 @@ fn main() -> Result<()> {
         let (mut processed, mut paired, mut valid, mut pinches) = (0, 0, 0, 0);
         let mut previous = None;
         let mut recoveries = 0;
+        let (mut palms, mut bridged, mut parks) = (0, 0, 0);
         let mut last_usable = Duration::ZERO;
         let mut started = Duration::ZERO;
         let mut report = Duration::ZERO;
@@ -242,8 +282,11 @@ fn main() -> Result<()> {
             };
             let line = line?;
             processed += 1;
-            paired += u32::from(line == "pair" || line.starts_with("xyz "));
-            let sample = decode(&line, at.as_millis() as u64)?;
+            let observation = decode(&line, at.as_millis() as u64)?;
+            paired += u32::from(
+                line == "pair"
+                    || matches!(observation, Observation::Hand(_) | Observation::Palm(_)),
+            );
             let now = if replay.is_some() {
                 at
             } else {
@@ -251,11 +294,17 @@ fn main() -> Result<()> {
             };
             let was_armed = pilot.control.preview.armed();
             let was_frozen = pilot.control.preview.frozen();
-            let invalid = sample.is_none() && !matches!(line.as_str(), "pair" | "none");
-            let (state, step) =
-                pilot
-                    .control
-                    .observe(now.as_millis() as u64, sample.as_ref(), invalid);
+            let was_parked = pilot.control.show_parked();
+            let now = now.as_millis() as u64;
+            let (state, step) = match &observation {
+                Observation::Hand(hand) => pilot.control.observe(now, Some(hand), false),
+                Observation::Palm(palm) => {
+                    palms += 1;
+                    pilot.control.observe_palm(now, palm)
+                }
+                Observation::Missing => pilot.control.observe(now, None, false),
+                Observation::Invalid => pilot.control.observe(now, None, true),
+            };
             pilot.send(step)?;
             let preview = &pilot.control.preview;
             if state.is_some() {
@@ -263,6 +312,17 @@ fn main() -> Result<()> {
             }
             if args.myo && pilot.control.mode != clutch::State::Armed {
                 previous = None;
+                continue;
+            }
+            if pilot.control.show_parked() && !was_parked {
+                parks += 1;
+                println!(
+                    "Pointer parked at {:.2} s. Recenter, then spread",
+                    at.as_secs_f32()
+                );
+            }
+            if state.is_none() && (preview.pointing() || preview.repositioning()) {
+                bridged += 1;
                 continue;
             }
             if preview.armed() && !was_armed {
@@ -320,20 +380,24 @@ fn main() -> Result<()> {
                 previous = state;
             }
             if at - report >= Duration::from_secs(1) {
-                let status = match sample.as_ref().filter(|_| state.is_some()) {
-                    Some(h) => format!(
+                let status = match &observation {
+                    Observation::Hand(h) if state.is_some() => format!(
                         "{}  gap {:.0} mm, {:.2} palm lengths",
                         if state == Some(true) {
                             "pinching"
                         } else if preview.armed() {
                             "ready"
+                        } else if preview.repositioning() {
+                            "parked"
+                        } else if preview.pointing() {
+                            "aiming"
                         } else {
                             "spread to arm"
                         },
                         h.pinch_gap_mm(),
                         h.relative_gap().context("Missing stereo gap")?
                     ),
-                    None => "no reliable hand".to_string(),
+                    _ => "no reliable hand".to_string(),
                 };
                 println!(
                     "{:.1} s  {valid}/{processed} usable  {status}",
@@ -342,6 +406,9 @@ fn main() -> Result<()> {
                 report = at;
             }
         }
+        println!(
+            "Pointer summary  {parks} parks, {bridged} missing frames with aim or park retained, {palms} partial palms"
+        );
         println!(
             "Processed {processed} pairs in {:.2} s, {paired} paired detections, {valid} usable skeletons, {pinches} pinch candidates, {recoveries} recoveries",
             last.as_secs_f32()
@@ -390,6 +457,11 @@ mod tests {
         assert!(!valid(&["--desktop", "--myo", "--sandbox"]));
         assert!(!valid(&["--myo", "--replay", "trial.ir"]));
         assert!(!valid(&["--record", "trial.ir", "--sandbox"]));
+        assert!(valid(&["--record", "trial.ir", "--curl"]));
+        assert!(!valid(&["--curl"]));
+        assert!(!valid(&["--curl", "--replay", "trial.ir"]));
+        assert!(!valid(&["--curl", "--desktop", "--myo"]));
+        assert!(!valid(&["--curl", "--record", "trial.ir", "--myo"]));
         assert!(valid(&["--sandbox", "--replay", "trial.ir"]));
         assert!(valid(&["--sandbox", "--myo"]));
         assert!(valid(&["--desktop", "--myo"]));
@@ -398,24 +470,46 @@ mod tests {
     }
 
     #[test]
+    fn palm_messages_cannot_be_decoded_as_complete_hands() {
+        let points = (0..15).map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+        for flag in [0, 1] {
+            let Observation::Palm(p) = decode(&format!("palm 4 {points} {flag}"), 10).unwrap()
+            else {
+                panic!("expected palm evidence");
+            };
+            assert_eq!((p.id, p.captured_ms, p.open), (4, 10, flag == 1));
+            assert_eq!(p.points[4], [12., 13., 14.]);
+        }
+        for line in [
+            "palm 4 1 2 3".to_owned(),
+            format!("palm 4 {points} 2"),
+            format!("palm 4 {points}"),
+            format!("palm 4 {points} 0 1"),
+            format!("palm 4 NaN {points}"),
+        ] {
+            assert!(decode(&line, 10).is_err());
+        }
+    }
+
+    #[test]
     fn partial_or_lost_hands_are_never_usable() {
-        assert!(decode("pair", 0).unwrap().is_none());
-        assert!(decode("none", 0).unwrap().is_none());
-        assert!(decode("ambiguous", 0).unwrap().is_none());
+        assert!(matches!(decode("pair", 0).unwrap(), Observation::Missing));
+        assert!(matches!(decode("none", 0).unwrap(), Observation::Missing));
+        assert!(matches!(
+            decode("ambiguous", 0).unwrap(),
+            Observation::Invalid
+        ));
         assert!(decode("xyz 1 2 3", 0).is_err());
         let points = (0..63).map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
         assert!(decode(&format!("xyz 4 {points}"), 10).is_err());
-        assert!(
-            decode(&format!("xyz 4 {points} 0.4 NaN 0.4 1.7"), 10)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            decode(&format!("xyz 4 {points} 0.6 0.7 0.45 1.7"), 10)
-                .unwrap()
-                .unwrap()
-                .joints_mm()[8],
-            [24., 25., 26.]
-        );
+        assert!(matches!(
+            decode(&format!("xyz 4 {points} 0.4 NaN 0.4 1.7"), 10).unwrap(),
+            Observation::Invalid
+        ));
+        let Observation::Hand(h) = decode(&format!("xyz 4 {points} 0.6 0.7 0.45 1.7"), 10).unwrap()
+        else {
+            panic!("expected a complete hand");
+        };
+        assert_eq!(h.joints_mm()[8], [24., 25., 26.]);
     }
 }

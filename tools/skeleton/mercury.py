@@ -74,6 +74,8 @@ def triangulate(left, right, calibration):
 
 COMPETING = 0.75
 CONFIDENT = 0.90
+PALM = [0, 5, 9, 13, 17]
+TIPS = [4, 8, 12, 16, 20]
 
 
 def single_slot(scores):
@@ -306,16 +308,27 @@ def fresh_prior(previous, last_ms, ms):
     return previous
 
 
-def same_palm(old, new, limit):
+def same_palm(before, after, limit, *, strict=False):
     """Compare the wrist and four knuckles. Occluded fingertips move independently."""
-    before, after = (p[[0, 5, 9, 13, 17]] for p in (old, new))
     width = np.linalg.norm(before[1] - before[-1])
     span = np.linalg.norm(after[1] - after[-1])
     delta = np.linalg.norm(after - before, axis=1)
+    distance = delta.max() if strict else np.median(delta)
     return (
         width > 0
         and 0.7 * width <= span <= 1.3 * width
-        and np.median(delta) <= min(limit, 0.75 * width)
+        and distance <= min(limit, 0.75 * width)
+    )
+
+
+def visible(quality, left, right, indices):
+    """Require confident landmarks in the frame in both views."""
+    return (
+        np.isfinite(quality[indices]).all()
+        and quality[indices].min() >= 0.18
+        and all(
+            np.all((p >= 0) & (p < [640, 480])) for p in (left[indices], right[indices])
+        )
     )
 
 
@@ -337,6 +350,51 @@ class Track:
         self.anchor = None if ambiguous else self.anchor or self.latest
         self.latest = None
 
+    def partial(self, ms, result, calibration):
+        """Measure a palm during a miss without renewing the track or its hint."""
+        self.miss()
+        if self.anchor is None or calibration is None:
+            return None
+        last_ms, previous, coords = self.anchor
+        key, score, _, quality, left, right = result
+        if previous[0] != key or not 0 < ms - last_ms <= 150:
+            return None
+        if not (score >= CONFIDENT and visible(quality, left, right, PALM)):
+            return None
+        # Reject edge-on palms and conflicting mirror hypotheses. With fewer
+        # landmarks every single point has to stay close to the original hand.
+        order = palm_order(left)
+        if not order or any(
+            palm_order(eye) != order for eye in (right, *previous[4:6])
+        ):
+            return None
+        if not all(
+            same_palm(old[PALM], new[PALM], 35, strict=True)
+            for old, new in zip(previous[4:6], (left, right))
+        ):
+            return None
+        points = triangulate(left[PALM], right[PALM], calibration)
+        if points is None or not same_palm(coords[PALM], points, 40, strict=True):
+            return None
+        spacing = np.linalg.norm(points[1:4] - points[2:5], axis=1)
+        if not (
+            30 < np.linalg.norm(points[1] - points[4]) < 120
+            and 30 < np.linalg.norm(points[0] - points[2]) < 150
+            and np.all((spacing > 5) & (spacing < 50))
+        ):
+            return None
+        # A palm is useful even when the pose is unknown. Only permit
+        # continued aiming if the tips still show a clear stereo spread.
+        if not visible(quality, left, right, TIPS):
+            return points, False
+        ratios = aperture(left, right)
+        if ratios is None or ratios[0] < 0.85 or ratios[3] < 1.30:
+            return points, False
+        tips = triangulate(left[TIPS], right[TIPS], calibration)
+        return points, tips is not None and np.all(
+            np.linalg.norm(tips - points, axis=1) < 150
+        )
+
     def matches(self, ms, result, coords):
         reference = self.anchor or self.latest
         if reference is None:
@@ -348,12 +406,17 @@ class Track:
             return False
         if self.anchor is None:
             return True
+        # A reflected fit can have the same wrist and median displacement.
+        # Edge-on palms have no reliable orientation to contradict the match.
+        for before, after in zip(last_result[4:6], result[4:6]):
+            if palm_order(before) * palm_order(after) < 0:
+                return False
         # Compare both confirmations to the same pre-loss hand. The first
         # return cannot move the search area or buy more time.
         return (
-            same_palm(last_coords, coords, 45)
-            and same_palm(last_result[4], result[4], 40)
-            and same_palm(last_result[5], result[5], 40)
+            same_palm(last_coords[PALM], coords[PALM], 45)
+            and same_palm(last_result[4][PALM], result[4][PALM], 40)
+            and same_palm(last_result[5][PALM], result[5][PALM], 40)
         )
 
     def accept(self, ms, result, coords):
@@ -576,7 +639,7 @@ def run():
     tracker = Tracker(Path("."))
     track = Track()
     rejected = Counter()
-    print("ready stereo-3", flush=True)
+    print("ready stereo-4", flush=True)
     while True:
         timestamp = sys.stdin.buffer.read(8)
         if not timestamp:
@@ -600,16 +663,18 @@ def run():
             track.miss(tracker.ambiguous)
             print("ambiguous" if tracker.ambiguous else "none", flush=True)
             continue
-        if (
-            coords is None
-            and candidate_joints(result, calibration, rejected) is not None
-        ):
-            # Valid geometry can still reverse the palm in a single frame.
-            rejected["orientation"] += 1
+        if coords is None and candidate_joints(result, calibration, rejected) is None:
+            partial = track.partial(ms, result, calibration)
+            if partial is None:
+                print("pair", flush=True)
+            else:
+                points, aiming = partial
+                print("palm", track.identity, *points.ravel(), int(aiming), flush=True)
+            continue
         ratios = aperture(result[4], result[5]) if coords is not None else None
-        if coords is not None and ratios is None:
-            rejected["foreshortened"] += 1
-        if coords is None or ratios is None:
+        if ratios is None:
+            # Valid geometry can still reverse the palm in a single frame.
+            rejected["orientation" if coords is None else "foreshortened"] += 1
             track.miss()
             print("pair", flush=True)
             continue

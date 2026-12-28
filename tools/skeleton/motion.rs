@@ -4,6 +4,10 @@ use handrail::filters::{OneEuroFilter, OneEuroParams};
 
 type Palm = [[f32; 2]; 5];
 
+pub fn palm(joints: &[[f32; 3]; 21]) -> [[f32; 3]; 5] {
+    [0, 5, 9, 13, 17].map(|i| joints[i])
+}
+
 #[derive(Default)]
 pub struct Motion {
     track: Option<Track>,
@@ -99,21 +103,21 @@ impl Motion {
 
     /// Linear motion for the scroll wheel, independent of pointer acceleration.
     pub fn step(&mut self, ms: u64, joints: &[[f32; 3]; 21]) -> [f32; 2] {
-        self.translate(ms, joints, None)
+        self.translate(ms, palm(joints), None)
     }
 
-    pub fn pointer_step(&mut self, ms: u64, joints: &[[f32; 3]; 21], axes: [f32; 2]) -> [f32; 2] {
-        self.translate(ms, joints, Some(axes))
+    pub fn pointer_step(&mut self, ms: u64, points: [[f32; 3]; 5], axes: [f32; 2]) -> [f32; 2] {
+        self.translate(ms, points, Some(axes))
     }
 
     /// Supply only verified joints in millimetres with their capture time.
     fn translate(
         &mut self,
         ms: u64,
-        joints: &[[f32; 3]; 21],
+        points: [[f32; 3]; 5],
         pointer_axes: Option<[f32; 2]>,
     ) -> [f32; 2] {
-        let palm = [0, 5, 9, 13, 17].map(|i| [joints[i][0], joints[i][1]]);
+        let palm = points.map(|[x, y, _]| [x, y]);
         if !palm.iter().flatten().all(|x| x.is_finite()) {
             self.reset();
             return [0.; 2];
@@ -179,7 +183,7 @@ mod tests {
                 linear.reset();
             }
             let plain = linear.step(ms, &hand(x, 0.));
-            let actual = pointer.pointer_step(ms, &hand(x, 0.), [1., 1.]);
+            let actual = pointer.pointer_step(ms, palm(&hand(x, 0.)), [1., 1.]);
             if boosted {
                 assert!(actual[0].abs() > plain[0].abs(), "at {ms}");
             } else {
@@ -194,7 +198,7 @@ mod tests {
         let mut linear = Motion::default();
         for (ms, x) in [(0, 0.), (20, 20.), (40, 20.), (60, 24.)] {
             assert_eq!(
-                pointer.pointer_step(ms, &hand(x, 0.), [1., 1.]),
+                pointer.pointer_step(ms, palm(&hand(x, 0.)), [1., 1.]),
                 linear.step(ms, &hand(x, 0.)),
                 "at {ms}"
             );
@@ -209,7 +213,7 @@ mod tests {
         for i in 0..=100 {
             let ms = i * 20;
             let x = i.min(10) as f32 * 10.;
-            let [dx, dy] = pointer.pointer_step(ms, &hand(x, x), [-2., 2.]);
+            let [dx, dy] = pointer.pointer_step(ms, palm(&hand(x, x)), [-2., 2.]);
             assert!(dx.hypot(dy) <= 70.01);
             let [lx, ly] = linear.step(ms, &hand(x, x));
             if i > 10 {
