@@ -3,24 +3,36 @@
 set -euo pipefail
 umask 077
 
-hands=(left right)
+usage() {
+    echo "Usage: handrail-record-hands [curl] [left|right|both]" >&2
+    echo "       handrail-record-hands sleeves [bare|normal|loose]" >&2
+    exit 2
+}
+
 prefix=
 options=()
-if [[ ${1:-} == curl ]]; then
-    prefix=curl-
-    options=(--curl)
+if [[ ${1:-} == sleeves ]]; then
+    prefix=sleeves-
+    options=(--sleeves)
     shift
+    case "${1:-}" in
+        bare | normal | loose) labels=("$1") ;;
+        '') labels=(bare loose) ;;
+        *) usage ;;
+    esac
+else
+    if [[ ${1:-} == curl ]]; then
+        prefix=curl-
+        options=(--curl)
+        shift
+    fi
+    case "${1:-both}" in
+        left | right) labels=("$1") ;;
+        both) labels=(left right) ;;
+        *) usage ;;
+    esac
 fi
-case "${1:-both}" in
-    left | right) hands=("$1") ;;
-    both) ;;
-    *)
-        echo "Usage: handrail-record-hands [curl] [left|right|both]" >&2; exit 2
-        ;;
-esac
-if (($# > 1)); then
-    echo "Choose one hand or both." >&2; exit 2
-fi
+if (($# > 1)); then usage; fi
 
 dir="${XDG_RUNTIME_DIR:?Run from your desktop session}/handrail-hands"
 mkdir -p "$dir"
@@ -39,23 +51,33 @@ trap 'exit 143' TERM HUP
 
 echo "Handrail · Leap only · Close the sandbox before recording."
 echo "Use one hand at a time, palm down, 20–30 cm above the centre of the Leap."
-if [[ -n $prefix ]]; then
+if [[ $prefix == curl- ]]; then
     echo "Each take saves 44 seconds of both infrared views and surroundings locally (~350 MiB)."
     echo "Keep thumb and index apart. Relax the other three fingers as you move sideways."
     echo "Curl them there, keep them curled on the way back to centre, then spread."
 else
     echo "Each take saves 32 seconds of both infrared views and surroundings locally (~255 MiB)."
     echo "Follow the prompts. Pinch thumb and index, keeping the other fingers extended."
-    echo "Use the same position and height for both hands."
+    if [[ $prefix == sleeves- ]]; then
+        echo "Use the same hand, height and position for each take. Keep the other hand away."
+        echo "At SWEEP, move your open palm slowly 5 cm left, then 5 cm right of centre."
+    else
+        echo "Use the same position and height for both hands."
+    fi
 fi
 echo "Ctrl+C cancels the current take."
-for hand in "${hands[@]}"; do
-    trial="$prefix$hand"
+for label in "${labels[@]}"; do
+    trial="$prefix$label"
     file="$dir/$trial.ir"
     while true; do
-        printf '\n=== %s HAND ONLY ===\n' "${hand^^}"
-        if [[ -n $prefix ]]; then
-            echo "At RELAX, move your palm 5 cm to your $hand, away from centre."
+        case "$label" in
+            bare) printf '\n=== BARE WRIST · Roll the sleeve well above your wrist ===\n' ;;
+            normal) printf '\n=== FITTED CUFF · Wear a cuff that stays close to your wrist ===\n' ;;
+            loose) printf '\n=== LOOSE SLEEVE · Wear it as usual, even if the cuff reaches your palm ===\n' ;;
+            left | right) printf '\n=== %s HAND ONLY ===\n' "${label^^}" ;;
+        esac
+        if [[ $prefix == curl- ]]; then
+            echo "At RELAX, move your palm 5 cm to your $label, away from centre."
         fi
         action=save
         if [[ -f "$file" ]]; then

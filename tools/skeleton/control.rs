@@ -1,7 +1,7 @@
 //! Shared motion, clutch and button policy. All times use the capture clock.
 use crate::{
     clutch::State,
-    hand::{Hand, Palm, Point, Preview},
+    hand::{Hand, PartialHand, PartialView, Preview},
     motion::{Motion, palm as palm_points},
 };
 
@@ -132,8 +132,7 @@ impl Control {
         self.park_cue_until.is_some()
     }
 
-    fn pointer_step(&mut self, t: u64, points: [Point; 5]) -> [i32; 3] {
-        let delta = self.motion.pointer_step(t, points, self.axes);
+    fn pointer_step(&mut self, delta: [f32; 2]) -> [i32; 3] {
         let mut step = [0; 3];
         for i in 0..2 {
             self.fraction[i] += delta[i];
@@ -143,12 +142,12 @@ impl Control {
         step
     }
 
-    pub fn observe_palm(&mut self, now: u64, palm: &Palm) -> (Option<bool>, [i32; 3]) {
-        // A clear opening contradicts a held pinch. Cancel without a
-        // scored drop instead of letting a later pinch resume that drag.
-        let invalid = !self.preview.matches_palm(now, palm) || (self.down && palm.open);
+    pub fn observe_partial(&mut self, now: u64, sample: &PartialHand) -> (Option<bool>, [i32; 3]) {
+        // A measured open palm contradicts a held pinch. Knuckles alone
+        // carry no release evidence, so a held pinch follows normal recovery.
+        let open = matches!(sample.view, PartialView::Palm { open: true, .. });
+        let invalid = !self.preview.matches_partial(now, sample) || (self.down && open);
         if invalid
-            || !palm.open
             || self.mode != State::Armed
             || self.down
             || !self.preview.can_move()
@@ -157,11 +156,17 @@ impl Control {
         {
             return self.observe(now, None, invalid);
         }
+        let Some(delta) = self
+            .motion
+            .partial_step(sample.captured_ms, &sample.view, self.axes)
+        else {
+            return self.observe(now, None, false);
+        };
         // This is a miss for every gesture timer. Keep the motion filter
         // only while both this measurement and the full hand are fresh.
         self.preview.update(now, None);
         self.tracked = false;
-        let step = self.pointer_step(palm.captured_ms, palm.points);
+        let step = self.pointer_step(delta);
         self.board.apply(step, false, false);
         (None, step)
     }
@@ -236,7 +241,12 @@ impl Control {
             step[2] = self.scroll.trunc() as i32;
             self.scroll -= step[2] as f32;
         } else {
-            step = self.pointer_step(hand.captured_ms(), palm_points(hand.joints_mm()));
+            let delta = self.motion.pointer_step(
+                hand.captured_ms(),
+                palm_points(hand.joints_mm()),
+                self.axes,
+            );
+            step = self.pointer_step(delta);
         }
         self.board.apply(step, was_down, self.down);
         (state, step)
@@ -453,24 +463,141 @@ mod tests {
         }
     }
 
-    fn palm(t: u64, x: f32) -> Palm {
-        Palm {
+    fn palm(t: u64, x: f32) -> PartialHand {
+        PartialHand {
             id: 1,
             captured_ms: t,
-            points: [[x, 0., 240.]; 5],
-            open: true,
+            view: PartialView::Palm {
+                points: [[x, 0., 240.]; 5],
+                open: true,
+            },
         }
+    }
+
+    fn knuckles(t: u64, x: f32) -> PartialHand {
+        PartialHand {
+            id: 1,
+            captured_ms: t,
+            view: PartialView::Knuckles([[x, 0., 240.]; 4]),
+        }
+    }
+
+    #[test]
+    fn knuckles_use_the_middle_two_displacements_without_a_synthetic_wrist() {
+        let mut c = aiming();
+        let mut reference = aiming();
+        let mut sample = knuckles(140, 0.);
+        sample.view = PartialView::Knuckles([
+            [4., -3., 250.],
+            [8., 10., 250.],
+            [16., 14., 250.],
+            [19., 17., 250.],
+        ]);
+        let expected = reference
+            .observe(140, Some(&pose(140, false, 12., 12.)), false)
+            .1;
+        assert!(expected[0] < 0 && expected[1] > 0);
+        assert_eq!(c.observe_partial(140, &sample).1, expected);
+    }
+
+    #[test]
+    fn knuckles_reject_unrelated_duplicates_future_and_outlier_measurements() {
+        for (id, t, x) in [(2, 140, 12.), (1, 105, 12.), (1, 141, 12.), (1, 140, 96.)] {
+            let mut c = aiming();
+            assert_eq!(
+                c.observe_partial(
+                    140,
+                    &PartialHand {
+                        id,
+                        ..knuckles(t, x)
+                    }
+                ),
+                (None, [0; 3])
+            );
+            assert_eq!(c.observe_partial(175, &knuckles(175, 30.)).1, [0; 3]);
+        }
+    }
+
+    #[test]
+    fn knuckles_continue_hover_only_while_the_last_complete_hand_is_fresh() {
+        let mut c = aiming();
+        for (t, x) in [(140, 8.), (175, 16.), (205, 24.)] {
+            let (state, [dx, dy, wheel]) = c.observe_partial(t, &knuckles(t, x));
+            assert!(dx < 0, "no horizontal travel at {t}");
+            assert_eq!((state, dy, wheel), (None, 0, 0));
+            assert!(!c.down && !c.tracked && !c.preview.armed());
+        }
+        assert_eq!(c.observe_partial(206, &knuckles(206, 30.)).1, [0; 3]);
+        assert!(!c.preview.fresh(206));
+        assert!(c.poll(256, State::Armed));
+        assert!(!c.preview.pointing());
+    }
+
+    #[test]
+    fn knuckles_cannot_acquire_reacquire_unpark_or_move_a_closing_pinch() {
+        for reason in 0..9 {
+            let mut c = aiming();
+            match reason {
+                0 => c.reset(),
+                1 => {
+                    c.observe(115, None, false);
+                }
+                2 => {
+                    c.observe(115, Some(&pose(115, true, 0., 0.)), false);
+                }
+                3 => {
+                    c.observe(115, Some(&relaxed(115, 0., 0.9)), false);
+                }
+                4 => {
+                    c.poll(115, State::Disarmed);
+                }
+                5 => {
+                    c.poll(115, State::Scroll);
+                }
+                6 => {
+                    c.observe(115, None, true);
+                }
+                7 => {
+                    c.observe(115, None, false);
+                    c.observe_partial(125, &palm(125, 5.));
+                }
+                _ => {
+                    c.observe(115, Some(&relaxed(115, 0., 0.9)), false);
+                    c.observe(175, Some(&relaxed(175, 0., 0.9)), false);
+                }
+            }
+            for (t, x) in [(180, 10.), (195, 22.)] {
+                assert_eq!(
+                    c.observe_partial(t, &knuckles(t, x)),
+                    (None, [0; 3]),
+                    "reason {reason}, at {t}"
+                );
+                assert!(!c.down && !c.preview.armed());
+            }
+        }
+    }
+
+    #[test]
+    fn knuckles_cannot_confirm_or_release_a_drag_or_extend_its_deadline() {
+        let mut c = dragging();
+        for t in [210, 245, 280, 315, 350, 375] {
+            assert_eq!(c.observe_partial(t, &knuckles(t, 15.)), (None, [0; 3]));
+            assert!(c.down && c.preview.frozen() && c.board.grab.is_some());
+        }
+        assert!(c.poll(376, State::Armed));
+        assert!(!c.down && c.board.grab.is_none());
+        assert_eq!(c.board.score, 0);
     }
 
     #[test]
     fn measured_palm_only_continues_recent_open_aim_and_never_arms() {
         let mut c = aiming();
-        let (state, [dx, dy, wheel]) = c.observe_palm(140, &palm(140, 12.));
+        let (state, [dx, dy, wheel]) = c.observe_partial(140, &palm(140, 12.));
         assert!(dx < 0);
         assert_eq!((state, dy, wheel), (None, 0, 0));
         assert!(!c.preview.armed() && !c.down);
         // Palm evidence cannot move the deadline or renew the desktop guard.
-        assert_eq!(c.observe_palm(210, &palm(210, 24.)).1, [0; 3]);
+        assert_eq!(c.observe_partial(210, &palm(210, 24.)).1, [0; 3]);
         assert!(c.poll(256, State::Armed));
         assert!(!c.preview.pointing());
         for t in [280, 315, 350] {
@@ -484,8 +611,11 @@ mod tests {
         for cause in 0..6 {
             let mut c = aiming();
             let mut sample = palm(140, 15.);
+            let PartialView::Palm { points, open } = &mut sample.view else {
+                unreachable!()
+            };
             match cause {
-                0 => sample.open = false,
+                0 => *open = false,
                 1 => sample.id = 2,
                 2 => sample.captured_ms = 105,
                 3 => sample.captured_ms = 141,
@@ -494,12 +624,12 @@ mod tests {
                 }
                 _ => {
                     c.mode = State::Scroll;
-                    for p in &mut sample.points {
+                    for p in points {
                         p[1] = 50.;
                     }
                 }
             }
-            assert_eq!(c.observe_palm(140, &sample), (None, [0; 3]));
+            assert_eq!(c.observe_partial(140, &sample), (None, [0; 3]));
             assert!(!c.down && !c.preview.armed());
             if matches!(cause, 1..=3) {
                 assert!(!c.preview.pointing());
@@ -507,11 +637,14 @@ mod tests {
         }
         let mut c = dragging();
         for t in [210, 245, 280, 315, 350] {
-            let unknown = Palm {
-                open: false,
+            let unknown = PartialHand {
+                view: PartialView::Palm {
+                    points: [[15., 0., 240.]; 5],
+                    open: false,
+                },
                 ..palm(t, 15.)
             };
-            assert_eq!(c.observe_palm(t, &unknown), (None, [0; 3]));
+            assert_eq!(c.observe_partial(t, &unknown), (None, [0; 3]));
             assert!(c.down && c.preview.frozen());
         }
         assert!(c.poll(376, State::Armed));
@@ -523,7 +656,7 @@ mod tests {
         let mut c = dragging();
         c.board.puck = c.board.target();
         c.observe(210, None, false);
-        assert_eq!(c.observe_palm(245, &palm(245, 20.)), (None, [0; 3]));
+        assert_eq!(c.observe_partial(245, &palm(245, 20.)), (None, [0; 3]));
         assert!(!c.down && !c.preview.frozen() && c.board.grab.is_none());
         for t in [280, 315, 350] {
             c.observe(t, Some(&pose(t, true, 0., 0.)), false);

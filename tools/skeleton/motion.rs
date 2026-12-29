@@ -1,5 +1,6 @@
 //! Relative motion in a 1000 × 600 reference space. X and Y follow the
 //! camera image. Control maps them to screen directions. Z does not steer.
+use crate::hand::PartialView;
 use handrail::filters::{OneEuroFilter, OneEuroParams};
 
 type Palm = [[f32; 2]; 5];
@@ -16,6 +17,8 @@ pub struct Motion {
 struct Track {
     at: u64,
     origin: Palm,
+    last_full: Palm,
+    full_offset: [f32; 2],
     raw: [f32; 2],
     velocity: [f32; 2],
     emitted: [f32; 2],
@@ -34,6 +37,8 @@ impl Track {
         Self {
             at,
             origin,
+            last_full: origin,
+            full_offset: [0.; 2],
             raw: [0.; 2],
             velocity: [0.; 2],
             emitted: [0.; 2],
@@ -51,9 +56,35 @@ impl Track {
         })
     }
 
-    fn advance(&mut self, ms: u64, offset: [f32; 2], pointer_axes: Option<[f32; 2]>) -> [f32; 2] {
+    fn knuckle_offset(&self, points: &[[f32; 3]; 4]) -> [f32; 2] {
+        // Rotation since acquisition can separate the four- and five-point
+        // medians. Keep the last full offset and measure only the subsequent
+        // knuckle travel. Partial frames never advance this reference.
+        [0, 1].map(|axis| {
+            let mut delta = [0, 1, 2, 3].map(|i| points[i][axis] - self.last_full[i + 1][axis]);
+            delta.sort_unstable_by(f32::total_cmp);
+            self.full_offset[axis] + (delta[1] + delta[2]) * 0.5
+        })
+    }
+
+    fn advance(
+        &mut self,
+        ms: u64,
+        offset: [f32; 2],
+        pointer_axes: Option<[f32; 2]>,
+    ) -> Option<[f32; 2]> {
         const DEADBAND_MM: f32 = 1.2;
-        let dt = (ms - self.at) as f32 / 1000.;
+        let elapsed = ms.saturating_sub(self.at);
+        let step = (offset[0] - self.raw[0]).hypot(offset[1] - self.raw[1]);
+        // Allow 1 m/s plus measurement noise. A rejected step needs a new
+        // full-hand reference so the return stroke cannot move the pointer.
+        if !(1..=100).contains(&elapsed)
+            || !step.is_finite()
+            || step > (elapsed as f32 + 6.).min(45.)
+        {
+            return None;
+        }
+        let dt = elapsed as f32 / 1000.;
         self.at = ms;
         let raw_step = [0, 1].map(|i| offset[i] - self.raw[i]);
         self.raw = offset;
@@ -61,7 +92,7 @@ impl Track {
         let distance = x.hypot(y);
         if distance <= DEADBAND_MM {
             self.velocity = [0.; 2];
-            return [0.; 2];
+            return Some([0.; 2]);
         }
         // Only consume travel outside the deadband. A slow movement of
         // many sub-millimetre steps can still cross it.
@@ -91,7 +122,7 @@ impl Track {
         // Discard excess travel instead of queuing a jump after the hand stops.
         let limit = (3500. * dt).min(100.);
         let scale = (limit / dx.hypot(dy)).min(1.);
-        [dx * scale, dy * scale]
+        Some([dx * scale, dy * scale])
     }
 }
 
@@ -108,6 +139,25 @@ impl Motion {
 
     pub fn pointer_step(&mut self, ms: u64, points: [[f32; 3]; 5], axes: [f32; 2]) -> [f32; 2] {
         self.translate(ms, points, Some(axes))
+    }
+
+    /// Partial measurements may only continue an existing reference. None
+    /// tells the controller to discard the reference and fractional travel.
+    pub fn partial_step(
+        &mut self,
+        ms: u64,
+        view: &PartialView,
+        axes: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        let track = self.track.as_mut()?;
+        let offset = match view {
+            PartialView::Palm { points, open: true } => {
+                track.offset(&points.map(|[x, y, _]| [x, y]))
+            }
+            PartialView::Knuckles(points) => track.knuckle_offset(points),
+            PartialView::Palm { open: false, .. } => return None,
+        };
+        track.advance(ms, offset, Some(axes))
     }
 
     /// Supply only verified joints in millimetres with their capture time.
@@ -135,14 +185,13 @@ impl Motion {
             return [0.; 2];
         }
         let offset = track.offset(&palm);
-        let step = (offset[0] - track.raw[0]).hypot(offset[1] - track.raw[1]);
-        // Allow 1 m/s plus a little measurement noise. Drop both the
-        // outlier and its return stroke by waiting for a new reference.
-        if step > (elapsed as f32 + 6.).min(45.) {
+        let Some(delta) = track.advance(ms, offset, pointer_axes) else {
             self.reset();
             return [0.; 2];
-        }
-        track.advance(ms, offset, pointer_axes)
+        };
+        track.last_full = palm;
+        track.full_offset = offset;
+        delta
     }
 }
 
@@ -162,6 +211,59 @@ mod tests {
             joints[i] = [x + dx, y + dy, 240.];
         }
         joints
+    }
+
+    #[test]
+    fn losing_the_wrist_after_a_rotation_does_not_move_a_stationary_pointer() {
+        let mut motion = Motion::default();
+        let axes = [-0.7, 0.7];
+        let initial = [
+            [0., 60., 240.],
+            [-30., 0., 240.],
+            [-10., 0., 240.],
+            [10., 0., 240.],
+            [30., 0., 240.],
+        ];
+        motion.pointer_step(0, initial, axes);
+        // Rotation shifts the five-point median by -5 mm on Y, while the
+        // four knuckles remain centred. Let the filter settle before loss.
+        let (s, c) = 30_f32.to_radians().sin_cos();
+        let rotated = initial.map(|[x, y, z]| [c * x - s * y, s * x + c * y, z]);
+        for i in 1..=100 {
+            motion.pointer_step(i * 40, rotated, axes);
+        }
+        let view = PartialView::Knuckles([1, 2, 3, 4].map(|i| rotated[i]));
+        for t in [4040, 4080] {
+            let [dx, dy] = motion.partial_step(t, &view, axes).unwrap();
+            assert!(dx.hypot(dy) < 0.001, "drift at {t} ms: {dx}, {dy}");
+        }
+        let [dx, dy] = motion.pointer_step(4120, rotated, axes);
+        assert!(dx.hypot(dy) < 0.001, "drift on return: {dx}, {dy}");
+    }
+
+    #[test]
+    fn missing_wrist_preserves_knuckle_correspondence_and_filter_history() {
+        let mut reference = Motion::default();
+        let mut subject = Motion::default();
+        let axes = [-0.7, 0.7];
+        for ms in [0, 35, 70, 105, 140] {
+            let sample = hand(ms as f32 * 0.15, ms as f32 * -0.08);
+            let expected = reference.pointer_step(ms, palm(&sample), axes);
+            let actual = if matches!(ms, 70 | 105) {
+                let points = [5, 9, 13, 17].map(|i| sample[i]);
+                subject
+                    .partial_step(ms, &PartialView::Knuckles(points), axes)
+                    .unwrap()
+            } else {
+                subject.pointer_step(ms, palm(&sample), axes)
+            };
+            for i in 0..2 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 0.001,
+                    "axis {i} at {ms} ms"
+                );
+            }
+        }
     }
 
     #[test]

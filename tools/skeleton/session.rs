@@ -22,6 +22,9 @@ const RELAX: (&str, &str) = ("RELAX", "Relax last 3, move palm 5 cm sideways fro
 const CURL: (&str, &str) = ("CURL", "Hold there. Slowly curl the last three fingers");
 const MOVE: (&str, &str) = ("MOVE", "Keep those 3 curled. Move palm back to centre");
 const SPREAD: (&str, &str) = ("SPREAD", "Spread all fingers and hold still");
+const SWEEP: (&str, &str) = ("SWEEP", "Open hand. Move 5 cm left, 5 cm right of centre");
+const HOLD: (&str, &str) = ("HOLD", "Hold your hand open and still at centre");
+const SLEEVE_STEPS: &[(&str, &str)] = &[CLEAR, OPEN, SWEEP, HOLD, PINCH, OPEN, SWEEP, CLEAR];
 const PINCH_STEPS: &[(&str, &str)] = &[CLEAR, OPEN, PINCH, OPEN, PINCH, OPEN, PINCH, CLEAR];
 const CURL_STEPS: &[(&str, &str)] = &[
     CLEAR, OPEN, RELAX, CURL, MOVE, SPREAD, RELAX, CURL, MOVE, SPREAD, CLEAR,
@@ -120,7 +123,13 @@ fn receive(
     }
 }
 
-pub fn record(path: &Path, curl: bool) -> Result<()> {
+pub enum Trial {
+    Pinch,
+    Curl,
+    Sleeves,
+}
+
+pub fn record(path: &Path, trial: Trial) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
         if let Err(e) = stream(&tx) {
@@ -136,19 +145,30 @@ pub fn record(path: &Path, curl: bool) -> Result<()> {
         .mode(0o600)
         .open(path)
         .context("Choose a new path for this private sample")?;
-    let steps = if curl { CURL_STEPS } else { PINCH_STEPS };
+    let steps = match trial {
+        Trial::Pinch => PINCH_STEPS,
+        Trial::Curl => CURL_STEPS,
+        Trial::Sleeves => SLEEVE_STEPS,
+    };
     println!(
         "Recording {} seconds of stereo infrared video to {}.",
         STEP.as_secs() * steps.len() as u64,
         path.display()
     );
     println!("Start with both hands away. Use one hand 20–30 cm above the centre of the Leap.");
-    if curl {
-        println!("Keep thumb and index apart. Curl only the middle, ring and little fingers.");
-        println!("Relax those fingers as you move your palm 5 cm sideways away from centre.");
-        println!("Curl them there. Keep them curled on the way back. Spread at centre.");
-    } else {
-        println!("Alternate an open palm and a thumb-to-index pinch three times, then move away.");
+    match trial {
+        Trial::Sleeves => {
+            println!("SWEEP slowly from centre to 5 cm left, then 5 cm right of centre.");
+            println!("At PINCH, keep the last three fingers extended. Release at OPEN.");
+        }
+        Trial::Curl => {
+            println!("Keep thumb and index apart. Curl only the middle, ring and little fingers.");
+            println!("Relax those fingers as you move your palm 5 cm sideways away from centre.");
+            println!("Curl them there. Keep them curled on the way back. Spread at centre.");
+        }
+        Trial::Pinch => println!(
+            "Alternate an open palm and a thumb-to-index pinch three times, then move away."
+        ),
     }
     println!(
         "Each step lasts {} seconds. Wait for the next line before changing.",
@@ -195,6 +215,12 @@ mod tests {
             PINCH_STEPS,
             &[
                 "CLEAR", "OPEN", "PINCH", "OPEN", "PINCH", "OPEN", "PINCH", "CLEAR",
+            ],
+        );
+        check_prompts(
+            SLEEVE_STEPS,
+            &[
+                "CLEAR", "OPEN", "SWEEP", "HOLD", "PINCH", "OPEN", "SWEEP", "CLEAR",
             ],
         );
         check_prompts(

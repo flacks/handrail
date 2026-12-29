@@ -7,7 +7,7 @@ handrail --leap-probe
 handrail-skeleton --seconds 30
 ```
 
-1. Hold one hand palm down, centred about 20–30 cm above the Leap. Spread the fingers until **Ready to pinch** appears.
+1. Leave both hands out of view for the first second. Hold one hand palm down, centred about 20–30 cm above the Leap. Spread the fingers until **Ready to pinch** appears.
 2. Bring thumb and index together, keeping the other fingers extended. Look for **Pinch candidate**. Keep touching for a moment, then open again to release and rearm.
 3. Repeat while moving your wrist slightly. A short interruption may show **Position frozen** followed by **Pinch resumed**. The hold timer continues through recovery.
 4. Take the hand away for half a second, then bring it back still pinched. The old gesture should be gone. Spread again to start another pinch.
@@ -28,7 +28,7 @@ handrail-skeleton --sandbox --replay "$XDG_RUNTIME_DIR/handrail-pinch2.ir" --gai
 
 The badge beside the prompt tells you which device to use. **LEAP** means the camera is watching your hand. **MYO** means the armband needs attention. **REPLAY** plays a recording with live controls off.
 
-1. Spread one hand palm down about 20–30 cm above the Leap. Move your palm parallel to the camera to aim the white cursor at the mint puck. Try a short brisk sweep, then slow down for fine adjustments.
+1. Keep both hands clear for the first second so the tracker can check the background. Spread one hand palm down about 20–30 cm above the Leap. Move your palm parallel to the camera to aim the white cursor at the mint puck. Try a short brisk sweep, then slow down for fine adjustments.
 2. Pinch thumb and **index** together to grab. Keep the other fingers extended. Drag to the gold ring and open thumb and index to score. The target moves after each successful drop.
 3. Between drags, curl your middle, ring and little fingers until **Pointer parked** appears. Bring your hand back over the centre of the camera, then spread to resume. Curling during a drag can release the puck.
 
@@ -75,6 +75,10 @@ A possible curl pauses movement immediately. Parking requires 55 ms of consisten
 A brief curl or missed frame clears click permission. If the hand returns within 150 ms with thumb and index apart, pointing can resume from the new position without replaying missed movement. The gold indicator can remain visible for up to 200 ms during a hand change. This display timer grants no control.
 
 If stereo verification fails for a finger joint, the tracker can still measure the wrist and four knuckles. It checks their positions against the last full hand in both views and in 3D. Only a clearly open hand can continue an existing pointing motion, and only while the last full hand is at most 100 ms old. A partial palm cannot start a pinch, scroll, confirm a drag or extend any recovery deadline. A clear opening on a partial hand cancels an active drag without scoring in the sandbox.
+
+When a cuff obscures the wrist, the tracker can briefly continue an existing pointing motion using only the four measured knuckles. In each camera view it fits translation, rotation and scale to the knuckles of the last complete hand. A joint's influence is limited by its weaker confidence across the two observations. The fitted wrist supplies a scale for checking the open hand. It never becomes a tracked joint, a position measurement or a new reference for the next frame.
+
+Both views must agree on the orientation of the visible fingers. All four knuckles and five fingertips must be reliable in stereo, with small motion relative to the last complete hand and a clear spread in both observations. The pointer measures travel from the last complete hand and uses the midpoint of the two central knuckle displacements on each axis. This path expires 100 ms after the last full hand. It cannot start or resume movement after a gap, rearm a pinch, unpark, scroll or confirm a drag. During a drag it counts as a missing frame.
 
 Motion pauses while a pinch is being confirmed and at the first sign of opening. A sudden thumb retreat can pause motion without ending the drag. The controller resets the motion reference on grab, release, recovery and ownership changes so the next movement starts from the current hand position. The same integer deltas drive the practice cursor and the opt-in mouse.
 
@@ -127,6 +131,20 @@ handrail-skeleton --sandbox --gain 70 --replay "$XDG_RUNTIME_DIR/handrail-hands/
 
 Look for two uninterrupted parks, a stationary cursor during each return and zero pinch candidates. The pointer summary counts entries into the displayed park state, frames without a full hand where aim or park was retained, and partial palm measurements. A partial palm can occur while parked and need not move the pointer.
 
+### Compare sleeve coverage
+
+Close the sandbox and run `handrail-record-hands sleeves`. Use the same hand, height, background and lighting for both takes. Start with your wrist exposed, then wear your loose sleeve as usual, even if the cuff reaches your palm. Each 32-second trial records both infrared views and their surroundings in a separate private file. Press Enter to start and again to accept, R to retry or S to skip before starting. To replace one take, append `bare` or `loose` to the command. An optional `handrail-record-hands sleeves normal` trial is available if you also have a fitted cuff. The direct recorder option is `handrail-skeleton --record NEW_FILE --sleeves`.
+
+Keep your hand out of view during **CLEAR**. Centre your open palm during **OPEN** and **HOLD**. For each **SWEEP**, move your open palm slowly to 5 cm left of centre, then 5 cm right of centre. Pinch thumb and index only during **PINCH**.
+
+```sh
+for cuff in bare loose; do
+    handrail-check-replay "$XDG_RUNTIME_DIR/handrail-hands/sleeves-$cuff.ir"
+done
+```
+
+Compare tracking losses during the two sweeps (8–12 s and 24–28 s), drift during the stationary hold (12–16 s), and whether the pinch begins and ends once. The first and last four seconds deliberately contain no hand. The pointer summary counts received knuckle frames even when the controller suppresses movement. Replay in the sandbox at the same gain to compare actual cursor travel.
+
 ### Reproduce an interruption or change the hand orientation
 
 On ruin, `handrail-check-replay` runs the installed tracker without opening the camera. It streams a transformed copy of a recording through a pipe. The original file and camera calibration stay unchanged.
@@ -159,11 +177,19 @@ handrail-check-replay "$take" --blank-ms 27870
 | Pinch resumed                    | Two fresh observations matched the old pinch. This continues one candidate.                               |
 | Pinch cancelled or Tracking lost | The gesture is cleared. Spread again to rearm.                                                            |
 
+## Handling a cluttered background
+
+Keep the camera still and both hands clear for the first second. If three dim, nearly stationary stereo pairs at startup all produce competing detector proposals, the tracker keeps the first pair of small detector images in memory for the session. The terminal reports `Stationary background filter active for this session`. The worker never updates the reference during tracking or after a loss. Bright or moving content at startup, a tracked hand or a lack of repeated competition leaves the normal detector in place. Restart the sandbox after moving the camera.
+
+With a background reference, the detector keeps bright pixels and regions that have brightened substantially. The landmark model still sees the original infrared crops. The worker also checks both unfiltered desk orientations for strong competing proposals with foreground in both eyes. A conflict blocks motion. This is a heuristic. Keep the second hand away. Use the sandbox to try new sleeves, lighting or camera placement.
+
+The filtered path prefers the same detector channel for either hand and checks the opposite view before accepting a rotated proposal on acquisition. This reduces changes in the palm crop while the thumb moves across it.
+
 ## Holding a pinch while moving
 
 The tracker measures new landmarks in both images for every accepted sample. It gives the model a hint from the last verified hand when the same detector slot stays nearby in both views. The worker transforms the previous positions into the new crop, including rotation and reflection. When the track is lost, time goes backwards, or the gap exceeds 100 ms, that hint expires. A weak second proposal cannot claim an existing track. Competing strong detections block acquisition.
 
-For the unrotated desk view, the worker compares detector boxes from the original and horizontally flipped images. When they agree on the same palm, it uses the same detector output channel for either hand and transforms the boxes back to camera coordinates. An established track already using that channel needs only one pass. The tracker rejects competing hands. It can ignore a second region on an existing track only if the region fails stereo alignment and the other pass strongly supports the original palm with no matching competitor.
+For the unrotated desk view, the worker compares detector boxes from the original and horizontally flipped images. When they agree on the same palm, it uses the same detector output channel for either hand and transforms the boxes back to camera coordinates. On the ordinary path, an established track already using that channel needs only one pass. The tracker rejects competing hands. It can ignore a second region on an existing track only if the region fails stereo alignment and the other pass strongly supports the original palm with no matching competitor.
 
 Both views share the crop height and scale, preserving horizontal disparity for depth. With a recent fit the knuckles must keep a consistent order in both eyes unless the palm turns edge-on. A stretched thumb or index segment can trigger a fresh fit without a hint. On reacquisition the worker can widen the crop to include more of the hand. A severely stretched segment invalidates that fit.
 
@@ -187,6 +213,20 @@ Both fresh observations must show the extended fingers and a closed pinch within
 Live mode includes inference time in the deadline. Replay uses the saved capture clock. The controller polls the clock and clutch during capture and inference waits. An expired hold cancels even if no further camera frame arrives. The independent desktop watchdog protects against a stalled controller.
 
 ## Replay results on ruin
+
+### Sleeve coverage
+
+Three 32-second tuning trials used one bare wrist trial and two takes with the same loose cuff. The table counts sandbox frames in **Lost** from 8 seconds up to 28 seconds at gain 70. This window includes both sweeps, the stationary hold and the pinch. It excludes the intentional entry and exit. The baseline was `aff747e`.
+
+| Trial                  | Baseline lost frames | Updated lost frames | Updated pinch duration |
+| ---------------------- | -------------------: | ------------------: | ---------------------: |
+| Bare wrist             |            267 / 520 |             0 / 520 |                 4.03 s |
+| Loose cuff, first take |             13 / 512 |            10 / 512 |                 4.49 s |
+| Loose cuff, repeat     |             16 / 654 |             1 / 654 |                 4.77 s |
+
+The baseline missed the first two pinches and cancelled the third after 0.40 s. All three updated replays and their stereo reflections produced one pinch candidate and one release with matching times. There was still an interruption when the hand moved out of view in the first cuff trial. The repeat had one new lost frame during the first sweep. The filter adds detector work on affected scenes. Check responsiveness in live practice.
+
+These trials exercised background rejection. They did not trigger the four-knuckle fallback. Separate tests simulated wrist loss after landmark inference. Reflected trials reuse the same images and provide no additional participants.
 
 ### Curl and recenter
 
@@ -306,6 +346,6 @@ The reader checks agreement and plausible intrinsics. It does not validate a ven
 
 ## Design and sources
 
-[The Rust example](../../examples/leap_skeleton.rs) accepts only complete stereo frames and passes a new frame over a private pipe when the worker is ready. The Rust example and Python worker must be updated together. Their private `stereo-4` protocol passes capture time before the pixels and distinguishes complete hands, partial palms, competing hands and ordinary misses. The recording format is unchanged. Python separates the interleaved infrared views, searches four orientations, tests mirrored crops and triangulates landmarks. [The preview state machine](hand.rs) uses capture time and a single hand identity. The 2D pointer path is separate.
+[The Rust example](../../examples/leap_skeleton.rs) accepts only complete stereo frames and passes a new frame over a private pipe when the worker is ready. The Rust example and Python worker must be updated together. Their private `stereo-5` protocol passes capture time before the pixels and distinguishes complete hands, partial palms, measured knuckles, competing hands and ordinary misses. The recording format is unchanged. Python separates the interleaved infrared views, searches four orientations, tests mirrored crops and triangulates landmarks. [The preview state machine](hand.rs) uses capture time and a single hand identity. The 2D pointer path is separate.
 
 The camera control layout is described in [LeapUVC](https://github.com/leapmotion/leapuvc/blob/master/Python/leapuvc.py). The tracker uses [Collabora and Monado's Mercury models](https://gitlab.freedesktop.org/monado/utilities/hand-tracking-models) with reference to [Monado's model code](https://gitlab.freedesktop.org/monado/monado/-/blob/main/src/xrt/tracking/hand/mercury/hg_model.cpp) and [OpenLeap's desk-camera experiments](https://github.com/julianjc84/OpenLeap/blob/dd7ccdc4a88df313645f69a230aad094d33566ee/tracking/FINDINGS.md). The desk view differs from the head-mounted perspective the models were designed for. This experiment uses its own crop and stereo geometry. Model files and proprietary software are excluded from this repository.

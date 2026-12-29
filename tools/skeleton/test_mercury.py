@@ -141,6 +141,72 @@ class PinchTest(unittest.TestCase):
         self.assertIsNone(value)
 
 
+class DeskBackgroundTest(unittest.TestCase):
+    def setUp(self):
+        self.scene = m.DeskBackground()
+        self.empty = [np.full((160, 160), 45, dtype=np.float32) for _ in range(2)]
+        self.boxes = np.array([[[0.94, -0.5, 0, 0.2], [0.85, 0.5, 0, 0.2]]] * 2)
+
+    def prepare(self, images, tracking=False):
+        return self.scene.prepare(images, lambda: iter([self.boxes]), tracking)
+
+    def prime(self):
+        for _ in range(3):
+            self.assertIs(self.prepare(self.empty), self.empty)
+
+    def test_only_repeated_conflicts_on_an_empty_desk_enable_filtering(self):
+        self.prime()
+        hand = [eye.copy() for eye in self.empty]
+        for eye in hand:
+            eye[64:96, 24:56] = 180
+        for _ in range(5):
+            filtered = self.prepare(hand, tracking=True)
+            for eye in filtered:
+                self.assertEqual(eye[80, 40], 180)
+                self.assertEqual(eye[80, 120], 0)
+        self.assertEqual(hand[0][80, 120], 45)
+        self.assertEqual(self.empty[0][80, 40], 45)
+
+    def test_startup_cannot_learn_a_hand_or_arm_later_on_a_miss(self):
+        for case in ("bright", "moving", "tracked", "weak", "single"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.prepare(self.empty)
+                frame = [eye.copy() for eye in self.empty]
+                if case == "bright":
+                    frame[1][80, 40] = 155
+                elif case == "moving":
+                    frame[0][50:90, 20:60] = 75
+                elif case == "weak":
+                    self.boxes[:, :, 0] = 0.6
+                elif case == "single":
+                    self.boxes[1, 1, 0] = 0.1
+                self.prepare(frame, tracking=case == "tracked")
+                self.boxes[:, :, 0] = 0.95
+                for _ in range(6):
+                    self.assertIs(self.prepare(self.empty), self.empty)
+
+    def test_competing_foreground_in_raw_stereo_still_vetoes_motion(self):
+        self.prime()
+        pair = [eye.copy() for eye in self.empty]
+        for eye in pair:
+            eye[64:96, 24:56] = 190
+            eye[64:96, 104:136] = 160
+        self.assertIsNone(self.prepare(pair, tracking=True))
+        # An out-of-frame competitor cannot be verified as background.
+        self.boxes[:, 1, 1] = 1.0
+        self.assertIsNone(self.prepare(pair))
+
+    def test_reflected_pass_can_block_a_missed_competitor(self):
+        self.prime()
+        pair = [np.full_like(eye, 145) for eye in self.empty]
+        weak = self.boxes.copy()
+        weak[:, 1, 0] = 0.1
+        self.assertIsNone(
+            self.scene.prepare(pair, lambda: iter([weak, self.boxes]), False)
+        )
+
+
 class StereoDetectorTest(unittest.TestCase):
     @staticmethod
     def reflect(pair):
@@ -162,6 +228,78 @@ class StereoDetectorTest(unittest.TestCase):
                 [[0.18, 0.38, 0.06, 0.13], [0.95, -0.10, 0.18, 0.22]],
                 [[0.21, 0.40, 0.08, 0.14], [0.97, 0.04, 0.19, 0.24]],
             ]
+        )
+
+    def test_filtered_reacquisition_uses_the_same_channel_for_either_hand(self):
+        # Only the second pass sees the palm confidently in channel 1.
+        self.native[:, 0, 0] = 0.67
+        self.native[:, 1, 0] = 0.1
+        slot, boxes, blocked = m.filtered_boxes(self.native, self.reflected, None)
+        self.assertEqual(slot, 0)
+        self.assertFalse(blocked)
+        np.testing.assert_allclose(boxes, m.unmirror_boxes(self.reflected)[:, 0])
+        slot, mirrored, blocked = m.filtered_boxes(
+            self.reflected[::-1], self.native[::-1], None
+        )
+        self.assertFalse(blocked)
+        self.assertEqual(slot, 1)
+        np.testing.assert_allclose(boxes[:, 1:], self.reflect(mirrored)[:, 1:])
+
+    def test_filtered_track_accepts_a_complete_stereo_fallback_in_either_direction(
+        self,
+    ):
+        class Detector(m.Tracker):
+            def __init__(self, native, reflected):
+                self.passes = [native, reflected]
+
+            def stereo_boxes(self, small, rot, flip):
+                return self.passes[int(flip)]
+
+        prior = ((0, 0), 0.99, 0.55, None, None, None)
+        for native, reflected in (
+            (None, self.reflected),
+            (m.unmirror_boxes(self.reflected), None),
+        ):
+            slot, boxes, conflict = Detector(native, reflected).detect_pair(
+                [], 0, prior, filtered=True
+            )
+            self.assertEqual(slot, 0)
+            self.assertFalse(conflict)
+            np.testing.assert_allclose(boxes, m.unmirror_boxes(self.reflected)[:, 0])
+        self.assertEqual(
+            Detector(None, None).detect_pair([], 0, prior, filtered=True),
+            (None, None, False),
+        )
+
+    def test_filtered_track_cannot_ignore_a_competing_hand_in_either_pass(self):
+        previous = ((0, 0), 0.99, 0.55, None, None, None)
+        self.native[:, 1, 0] = 0.91
+        self.assertTrue(m.filtered_boxes(self.native, self.reflected, previous)[2])
+        self.native[:, 1, 0] = 0.12
+        self.reflected[:, 0, 0] = 0.97
+        self.assertTrue(m.filtered_boxes(self.native, self.reflected, previous)[2])
+
+    def test_filtered_track_rejects_strong_disagreement_between_passes(self):
+        self.native[:, 1, 0] = 0.1
+        self.reflected[:, 1, 0] = 0.2
+        self.reflected[:, 0, 0] = 0.90
+        for slot in (0, 1):
+            previous = ((0, slot), 0.99, 0.55, None, None, None)
+            self.assertTrue(m.filtered_boxes(self.native, self.reflected, previous)[2])
+
+    def test_filtered_rotated_acquisition_requires_independent_confirmation(self):
+        class Detector(m.Tracker):
+            def __init__(self, reflected):
+                self.reflected = reflected
+
+            def stereo_boxes(self, small, rot, flip):
+                return self.reflected if flip else native
+
+        native = self.native.copy()
+        native[:, 1, 0] = 0.1
+        self.assertIsNone(Detector(None).detect_pair([], 1, None, filtered=True)[0])
+        self.assertEqual(
+            Detector(self.reflected).detect_pair([], 1, None, filtered=True)[0], 0
         )
 
     def test_corresponding_native_crops_follow_reflection_and_eye_exchange(self):
@@ -382,6 +520,115 @@ class PalmTest(unittest.TestCase):
         self.result[5][14] = self.result[4][14]
         self.assertIsNone(m.candidate_joints(self.result, self.cal))
 
+    def weak_wrist(self):
+        key, score, mean, quality, left, right = self.full
+        q = quality.copy()
+        q[0] = 0.06
+        a, b = left + [7, -2], right + [7, -2]
+        a[0], b[0] = [500, 70], [530, 250]
+        return key, score, mean, q, a, b
+
+    def test_occluded_wrist_keeps_only_measured_knuckles_for_open_aim(self):
+        hidden = self.weak_wrist()
+        self.assertIsNone(m.candidate_joints(hidden, self.cal))
+        for t in (135, 170, 200):
+            pts = self.track.knuckles(t, hidden, self.cal)
+            self.assertIsNotNone(pts)
+            np.testing.assert_allclose(pts, self.coords[[5, 9, 13, 17]] + [7, -2, 0])
+            self.assertIsNone(self.track.prior(t + 1))
+        self.assertIsNone(self.track.knuckles(201, hidden, self.cal))
+        self.assertEqual(self.identity, self.track.identity)
+        self.assertNotEqual(
+            self.track.accept(301, self.full, self.coords), self.identity
+        )
+
+    def test_stereo_wrist_failure_still_allows_small_measured_rotation(self):
+        key, score, mean, q, a, b = self.weak_wrist()
+        q[0] = 0.5
+        for eye in (a, b):
+            origin = eye[9].copy()
+            eye[:] = (eye - origin) @ np.array([[1.0, 0.08], [-0.08, 1.0]]) + origin
+        b[0] = a[0]
+        result = (key, score, mean, q, a, b)
+        self.assertIsNone(m.candidate_joints(result, self.cal))
+        actual = self.track.knuckles(133, result, self.cal)
+        self.assertIsNotNone(actual)
+        expected = m.triangulate(a[m.KNUCKLES], b[m.KNUCKLES], self.cal)
+        np.testing.assert_allclose(actual, expected)
+
+    def test_knuckle_fit_rejects_unverified_returns_and_incomplete_spread(self):
+        for failure in (
+            "no_anchor",
+            "ambiguous",
+            "same_time",
+            "slot",
+            "uncalibrated",
+            "low_score",
+            "weak_knuckle",
+            "weak_tip",
+            "bad_thumb_depth",
+            "relaxed",
+            "weak_anchor",
+            "stretch",
+            "reflection",
+            "rotation",
+            "far",
+            "depth",
+            "thumb",
+            "fold",
+            "edge",
+            "one_eye",
+        ):
+            with self.subTest(failure=failure):
+                track = m.Track()
+                if failure != "no_anchor":
+                    track.accept(100, self.full, self.coords)
+                key, score, mean, q, a, b = self.weak_wrist()
+                if failure == "ambiguous":
+                    track.miss(ambiguous=True)
+                if failure == "slot":
+                    key = (0, 0)
+                if failure == "low_score":
+                    score = 0.7
+                if failure == "weak_knuckle":
+                    q[9] = 0.1
+                if failure == "weak_tip":
+                    q[8] = np.nan
+                if failure == "weak_anchor":
+                    poor = self.full[3].copy()
+                    poor[0] = 0.14
+                    track = m.Track()
+                    track.accept(
+                        100, (*self.full[:3], poor, *self.full[4:]), self.coords
+                    )
+                if failure == "bad_thumb_depth":
+                    b[4, 0] += 20
+                if failure == "relaxed":
+                    a[[12, 16, 20], 1] = b[[12, 16, 20], 1] = 218
+                if failure == "depth":
+                    b[13, 0] = a[13, 0]
+                if failure == "one_eye":
+                    b[8] = b[4]
+                for eye in (a, b):
+                    if failure == "stretch":
+                        eye[9, 1] += 18
+                    if failure == "reflection":
+                        eye[:, 1] = 2 * eye[9, 1] - eye[:, 1]
+                    if failure == "rotation":
+                        eye[[5, 9, 13, 17]] = eye[[17, 13, 9, 5]]
+                    if failure == "far":
+                        eye[:, 0] += 45
+                    if failure == "thumb":
+                        eye[8] = eye[4]
+                    if failure == "fold":
+                        eye[[12, 16, 20], 1] = 270
+                    if failure == "edge":
+                        eye[12] = eye[9]
+                sample = (key, score, mean, q, a, b)
+                cal = None if failure == "uncalibrated" else self.cal
+                t = 100 if failure == "same_time" else 135
+                self.assertIsNone(track.knuckles(t, sample, cal))
+
     def test_measure_only_five_palm_points_when_a_finger_disappears(self):
         points, aiming = self.track.partial(135, self.result, self.cal)
         np.testing.assert_allclose(points, self.coords[[0, 5, 9, 13, 17]] + [5, 0, 0])
@@ -541,7 +788,7 @@ class ContinuityTest(unittest.TestCase):
     def test_two_hands_block_rotated_reacquisition(self):
         class Detector(m.Tracker):
             def __init__(self):
-                pass
+                self.background = m.DeskBackground()
 
             def locate(self, small, rotation):
                 if rotation == 2:

@@ -3,13 +3,17 @@
 
 pub type Point = [f32; 3];
 
-/// Stereo wrist and four knuckles from an incomplete skeleton. Never
-/// substitute these for fingertips or feed them to gesture recognition.
-pub struct Palm {
+/// Partial measurements can only continue motion from a full-hand origin.
+/// A wristless fit is never evidence of a gesture, including release.
+pub struct PartialHand {
     pub id: u64,
     pub captured_ms: u64,
-    pub points: [Point; 5],
-    pub open: bool,
+    pub view: PartialView,
+}
+
+pub enum PartialView {
+    Palm { points: [Point; 5], open: bool },
+    Knuckles([Point; 4]),
 }
 
 pub struct Hand {
@@ -274,11 +278,11 @@ impl Preview {
         now_ms.saturating_sub(anchor) > limit
     }
 
-    pub fn matches_palm(&self, now: u64, palm: &Palm) -> bool {
+    pub fn matches_partial(&self, now: u64, hand: &PartialHand) -> bool {
         self.last
-            .is_some_and(|(id, t)| id == palm.id && t < palm.captured_ms)
-            && palm.captured_ms <= now
-            && now - palm.captured_ms <= MAX_AGE_MS
+            .is_some_and(|(id, t)| id == hand.id && t < hand.captured_ms)
+            && hand.captured_ms <= now
+            && now - hand.captured_ms <= MAX_AGE_MS
     }
 
     pub fn replaced(&self, hand: &Hand) -> bool {

@@ -16,7 +16,7 @@ mod session;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use hand::{Hand, Palm};
+use hand::{Hand, PartialHand, PartialView};
 #[path = "../tools/skeleton/pilot.rs"]
 mod pilot;
 use handrail::leap::{LeapCapture, LeapConfig, resolve_device_path};
@@ -63,6 +63,9 @@ struct Cli {
         "seconds", "sandbox", "myo", "desktop", "gain", "invert_x", "invert_y", "replay"
     ])]
     curl: bool,
+    /// Record a 32 s sleeve comparison exercise with two slow sweeps and one pinch.
+    #[arg(long, requires = "record", conflicts_with = "curl")]
+    sleeves: bool,
     /// Run a recorded trial with the original timestamps, without opening a camera.
     #[arg(long, conflicts_with = "seconds")]
     replay: Option<PathBuf>,
@@ -84,38 +87,48 @@ impl Cli {
 )]
 enum Observation {
     Hand(Hand),
-    Palm(Palm),
+    Partial(PartialHand),
     Missing,
     Invalid,
 }
 
+fn partial_points<const N: usize>(
+    fields: &mut std::str::SplitWhitespace<'_>,
+) -> Result<[[f32; 3]; N]> {
+    let mut points = [[0_f32; 3]; N];
+    for value in points.iter_mut().flatten() {
+        *value = fields.next().context("short partial hand")?.parse()?;
+        ensure!(value.is_finite(), "invalid partial hand coordinate");
+    }
+    Ok(points)
+}
+
 fn decode(line: &str, captured: u64) -> Result<Observation> {
     let mut fields = line.split_whitespace();
-    let partial = match fields.next() {
+    let kind = match fields.next() {
         Some("none" | "pair") if fields.next().is_none() => return Ok(Observation::Missing),
         Some("ambiguous") => return Ok(Observation::Invalid),
-        Some("palm") => true,
-        Some("xyz") => false,
+        Some(kind @ ("palm" | "knuckles" | "xyz")) => kind,
         _ => bail!("Unrecognized tracker message"),
     };
     let id = fields.next().context("missing track id")?.parse()?;
-    if partial {
-        let mut points = [[0_f32; 3]; 5];
-        for value in points.iter_mut().flatten() {
-            *value = fields.next().context("short palm")?.parse()?;
-            ensure!(value.is_finite(), "invalid palm coordinate");
-        }
-        let open = match fields.next() {
-            Some("0") => false,
-            Some("1") => true,
-            _ => bail!("invalid palm pose"),
+    if kind != "xyz" {
+        let view = if kind == "knuckles" {
+            PartialView::Knuckles(partial_points(&mut fields)?)
+        } else {
+            let points = partial_points(&mut fields)?;
+            let open = match fields.next() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => bail!("invalid palm pose"),
+            };
+            PartialView::Palm { points, open }
         };
-        ensure!(fields.next().is_none(), "unexpected extra palm coordinates");
-        return Ok(Observation::Palm(Palm {
+        ensure!(fields.next().is_none(), "unexpected extra coordinates");
+        return Ok(Observation::Partial(PartialHand {
             id,
             captured_ms: captured,
-            points,
-            open,
+            view,
         }));
     }
     let mut joints = [[0.; 3]; 21];
@@ -162,7 +175,14 @@ fn main() -> Result<()> {
     let mut replay = args.replay.as_deref().map(session::open).transpose()?;
     let _camera_lock = replay.is_none().then(camera_lock).transpose()?;
     if let Some(path) = &args.record {
-        return session::record(path, args.curl);
+        let trial = if args.sleeves {
+            session::Trial::Sleeves
+        } else if args.curl {
+            session::Trial::Curl
+        } else {
+            session::Trial::Pinch
+        };
+        return session::record(path, trial);
     }
     let mut child = Command::new("python3")
         .args(["-B", "-u", "mercury.py"])
@@ -174,8 +194,8 @@ fn main() -> Result<()> {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let run = (|| -> Result<()> {
         ensure!(
-            lines.next().context("Tracker initialization failed")?? == "ready stereo-4",
-            "Expected the matching mercury.py stereo-4 worker"
+            lines.next().context("Tracker initialization failed")?? == "ready stereo-5",
+            "Expected the matching mercury.py stereo-5 worker"
         );
         // Only one inference request is outstanding. Keep both pipe operations
         // off the controller so a hung model cannot leave a button pressed.
@@ -221,7 +241,7 @@ fn main() -> Result<()> {
         let (mut processed, mut paired, mut valid, mut pinches) = (0, 0, 0, 0);
         let mut previous = None;
         let mut recoveries = 0;
-        let (mut palms, mut bridged, mut parks) = (0, 0, 0);
+        let (mut palms, mut knuckles, mut bridged, mut parks) = (0, 0, 0, 0);
         let mut last_usable = Duration::ZERO;
         let mut started = Duration::ZERO;
         let mut report = Duration::ZERO;
@@ -285,7 +305,7 @@ fn main() -> Result<()> {
             let observation = decode(&line, at.as_millis() as u64)?;
             paired += u32::from(
                 line == "pair"
-                    || matches!(observation, Observation::Hand(_) | Observation::Palm(_)),
+                    || matches!(observation, Observation::Hand(_) | Observation::Partial(_)),
             );
             let now = if replay.is_some() {
                 at
@@ -298,9 +318,12 @@ fn main() -> Result<()> {
             let now = now.as_millis() as u64;
             let (state, step) = match &observation {
                 Observation::Hand(hand) => pilot.control.observe(now, Some(hand), false),
-                Observation::Palm(palm) => {
-                    palms += 1;
-                    pilot.control.observe_palm(now, palm)
+                Observation::Partial(sample) => {
+                    match sample.view {
+                        PartialView::Palm { .. } => palms += 1,
+                        PartialView::Knuckles(_) => knuckles += 1,
+                    }
+                    pilot.control.observe_partial(now, sample)
                 }
                 Observation::Missing => pilot.control.observe(now, None, false),
                 Observation::Invalid => pilot.control.observe(now, None, true),
@@ -407,7 +430,7 @@ fn main() -> Result<()> {
             }
         }
         println!(
-            "Pointer summary  {parks} parks, {bridged} missing frames with aim or park retained, {palms} partial palms"
+            "Pointer summary  {parks} parks, {bridged} missing frames with aim or park retained, {palms} partial palms, {knuckles} knuckle frames"
         );
         println!(
             "Processed {processed} pairs in {:.2} s, {paired} paired detections, {valid} usable skeletons, {pinches} pinch candidates, {recoveries} recoveries",
@@ -458,6 +481,18 @@ mod tests {
         assert!(!valid(&["--myo", "--replay", "trial.ir"]));
         assert!(!valid(&["--record", "trial.ir", "--sandbox"]));
         assert!(valid(&["--record", "trial.ir", "--curl"]));
+        assert!(valid(&["--record", "trial.ir", "--sleeves"]));
+        assert!(!valid(&["--sleeves"]));
+        assert!(!valid(&["--sleeves", "--record", "trial.ir", "--curl"]));
+        assert!(!valid(&["--sleeves", "--record", "trial.ir", "--sandbox"]));
+        assert!(!valid(&["--sleeves", "--record", "trial.ir", "--myo"]));
+        assert!(!valid(&[
+            "--sleeves",
+            "--record",
+            "trial.ir",
+            "--replay",
+            "take.ir"
+        ]));
         assert!(!valid(&["--curl"]));
         assert!(!valid(&["--curl", "--replay", "trial.ir"]));
         assert!(!valid(&["--curl", "--desktop", "--myo"]));
@@ -470,15 +505,46 @@ mod tests {
     }
 
     #[test]
+    fn knuckle_messages_require_four_finite_points_without_a_pose_flag() {
+        let points = (0..12).map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+        let Observation::Partial(PartialHand {
+            id: 6,
+            captured_ms: 115,
+            view: PartialView::Knuckles(coords),
+        }) = decode(&format!("knuckles 6 {points}"), 115).unwrap()
+        else {
+            panic!("expected only the four measured knuckles");
+        };
+        assert_eq!(coords[0], [0., 1., 2.]);
+        assert_eq!(coords[3], [9., 10., 11.]);
+        for line in [
+            "knuckles 6 0 1 2".to_owned(),
+            format!("knuckles 6 {points} 1"),
+            format!("knuckles 6 {}", points.replace("11", "NaN")),
+            format!("knuckles 6 {}", points.replace("11", "inf")),
+        ] {
+            assert!(decode(&line, 115).is_err());
+        }
+    }
+
+    #[test]
     fn palm_messages_cannot_be_decoded_as_complete_hands() {
         let points = (0..15).map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
         for flag in [0, 1] {
-            let Observation::Palm(p) = decode(&format!("palm 4 {points} {flag}"), 10).unwrap()
+            let Observation::Partial(PartialHand {
+                id,
+                captured_ms,
+                view:
+                    PartialView::Palm {
+                        points: coords,
+                        open,
+                    },
+            }) = decode(&format!("palm 4 {points} {flag}"), 10).unwrap()
             else {
                 panic!("expected palm evidence");
             };
-            assert_eq!((p.id, p.captured_ms, p.open), (4, 10, flag == 1));
-            assert_eq!(p.points[4], [12., 13., 14.]);
+            assert_eq!((id, captured_ms, open), (4, 10, flag == 1));
+            assert_eq!(coords[4], [12., 13., 14.]);
         }
         for line in [
             "palm 4 1 2 3".to_owned(),

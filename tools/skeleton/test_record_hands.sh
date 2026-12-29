@@ -49,6 +49,23 @@ printf 's\n\n\n' | run_trial curl
 [[ $(<"$dir/curl.ir") == original && $(grep -cx -- --curl "$runtime/calls") == 7 ]]
 [[ $(<"$dir/left.ir") == 2 && $(<"$dir/right.ir") == 4 ]]
 
+# The same hand is used throughout the sleeve comparison, with one file per cuff.
+printf '\n\n\n\n' | run_trial sleeves
+[[ $(<"$dir/sleeves-bare.ir") == 12 && ! -e "$dir/sleeves-normal.ir" && $(<"$dir/sleeves-loose.ir") == 13 ]]
+grep -q 'same hand' "$runtime/output"
+grep -q 'BARE' "$runtime/output"
+grep -q 'LOOSE' "$runtime/output"
+grep -q 'palm' "$runtime/output"
+printf '\n\n' | run_trial sleeves normal
+grep -q 'FITTED' "$runtime/output"
+printf '\nr\n\n\n' | run_trial sleeves loose
+printf 's\n\nq\n' | run_trial sleeves
+[[ $(<"$dir/sleeves-bare.ir") == 12 && $(<"$dir/sleeves-normal.ir") == 14 && $(<"$dir/sleeves-loose.ir") == 16 ]]
+[[ $(stat -c %a "$dir/sleeves-loose.ir") == 600 ]]
+[[ $(grep -cx -- --sleeves "$runtime/calls") == 6 ]]
+if run_trial sleeves left </dev/null 2>"$runtime/error"; then exit 1; fi
+if run_trial sleeves bare normal </dev/null 2>"$runtime/error"; then exit 1; fi
+
 # A failed capture, quit at review, or closed terminal cannot replace a good file.
 if printf '\n' | FAIL=1 run_trial left; then exit 1; fi
 printf '\nq\n' | run_trial left

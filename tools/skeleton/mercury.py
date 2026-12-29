@@ -74,7 +74,8 @@ def triangulate(left, right, calibration):
 
 COMPETING = 0.75
 CONFIDENT = 0.90
-PALM = [0, 5, 9, 13, 17]
+KNUCKLES = [5, 9, 13, 17]
+PALM = [0, *KNUCKLES]
 TIPS = [4, 8, 12, 16, 20]
 
 
@@ -129,9 +130,9 @@ def refit_scale(coords, hinted):
     return 0.9 if unstable_depth(coords, limit=0.8 if wide else 1.10) else None
 
 
-def palm_order(points):
-    """Signed angle cue from wrist to index and little knuckles."""
-    a, b = points[5] - points[0], points[17] - points[0]
+def palm_order(points, origin=0):
+    """Signed angle from the wrist (or a visible tip) to the outer knuckles."""
+    a, b = points[5] - points[origin], points[17] - points[origin]
     area = a[0] * b[1] - a[1] * b[0]
     length = np.linalg.norm(a) * np.linalg.norm(b)
     if length == 0 or abs(area) < 0.35 * length:
@@ -256,6 +257,15 @@ def extends_track(previous, slot, boxes, alternate, competitor):
     )
 
 
+def different_proposals(native, other, proposed, alternate):
+    """Check that two strong passes represent the same palm in both eyes."""
+    a, b = native[:, proposed], other[:, proposed]
+    separation = np.linalg.norm(a[:, 1:3] - b[:, 1:3], axis=1)
+    return proposed != alternate or np.any(
+        separation > np.maximum(abs(a[:, 3]), abs(b[:, 3]))
+    )
+
+
 def native_boxes(native, reflected, previous):
     """Reconcile stereo proposals without pooling confidence between views."""
     slot, scores = choose_slot(native, 0, previous)
@@ -277,12 +287,9 @@ def native_boxes(native, reflected, previous):
         return fallback
 
     proposed = int(scores.argmax())
-    a, b = native[:, proposed], other[:, proposed]
-    separation = np.linalg.norm(a[:, 1:3] - b[:, 1:3], axis=1)
-    if proposed != strength.argmax() or np.any(
-        separation > np.maximum(abs(a[:, 3]), abs(b[:, 3]))
-    ):
+    if different_proposals(native, other, proposed, strength.argmax()):
         return conflict
+    a, b = native[:, proposed], other[:, proposed]
     if agreement < CONFIDENT or (slot is None and alt is None):
         return fallback
 
@@ -299,6 +306,37 @@ def native_boxes(native, reflected, previous):
     # Use detector channel 1 for both physical hands. Keep the track
     # slot and coordinates in the original camera frame.
     return proposed, a if proposed == 1 else b, False
+
+
+def filtered_boxes(native, reflected, previous):
+    """Use channel 1 in either orientation after suppressing desk clutter."""
+    if native is None:
+        if reflected is None:
+            return None, None, False
+        return native_boxes(unmirror_boxes(reflected), None, previous)
+    if reflected is None:
+        return native_boxes(native, None, previous)
+    if any(view[:, :, 0].min() >= COMPETING for view in (native, reflected)):
+        return None, None, True
+    # Once acquired, follow the same channel without switching crops when
+    # the scores fluctuate. The returned boxes stay in camera coordinates.
+    if previous is not None:
+        other = unmirror_boxes(reflected)
+        a, b = (view[:, :, 0].min(0) for view in (native, other))
+        if min(a.max(), b.max()) >= COMPETING and different_proposals(
+            native, other, a.argmax(), b.argmax()
+        ):
+            return None, None, True
+        preferred = other if previous[0] == (0, 0) else native
+        return native_boxes(preferred, None, previous)
+    if native[:, 1, 0].min() >= reflected[:, 1, 0].min():
+        return native_boxes(native, reflected, None)
+    slot, boxes, conflict = native_boxes(reflected, native, None)
+    if slot is None:
+        return None, None, conflict
+    boxes = boxes.copy()
+    boxes[:, 1] *= -1
+    return 1 - slot, boxes, False
 
 
 def fresh_prior(previous, last_ms, ms):
@@ -330,6 +368,34 @@ def visible(quality, left, right, indices):
             np.all((p >= 0) & (p < [640, 480])) for p in (left[indices], right[indices])
         )
     )
+
+
+def fit_wrist(before, after, weights):
+    """Map the old wrist into a current view using a weighted similarity fit.
+
+    Estimate only image-plane scale and orientation for the open-hand check.
+    The four measured MCP joints supply all cursor displacement.
+    """
+    old, new = before[KNUCKLES], after[KNUCKLES]
+    start = np.average(old, axis=0, weights=weights)
+    end = np.average(new, axis=0, weights=weights)
+    u, v = old - start, new - end
+    denom = np.sum(weights * np.sum(u * u, axis=1))
+    width = np.linalg.norm(old[0] - old[-1])
+    if denom <= 0 or width < 12:
+        return None
+    a = np.sum(weights * np.sum(u * v, axis=1)) / denom
+    b = np.sum(weights * (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])) / denom
+    transform = np.array([[a, b], [-b, a]])
+    if not (
+        0.85 <= np.hypot(a, b) <= 1.15
+        and a > 0
+        and abs(b) <= 0.35 * a
+        and np.max(np.linalg.norm(new - old, axis=1)) <= min(35, 0.65 * width)
+        and np.max(np.linalg.norm(u @ transform - v, axis=1)) <= min(6, 0.1 * width)
+    ):
+        return None
+    return (before[0] - start) @ transform + end
 
 
 class Track:
@@ -395,6 +461,73 @@ class Track:
             np.linalg.norm(tips - points, axis=1) < 150
         )
 
+    def knuckles(self, ms, result, calibration):
+        """Recover measured motion only, never a skeleton or a new reference."""
+        self.miss()
+        if self.anchor is None or calibration is None:
+            return None
+        last_ms, previous, coords = self.anchor
+        key, score, _, quality, left, right = result
+        if previous[0] != key or not 0 < ms - last_ms <= 100:
+            return None
+        if not (
+            score >= CONFIDENT
+            and visible(quality, left, right, KNUCKLES + TIPS)
+            and visible(previous[3], *previous[4:6], PALM + TIPS)
+        ):
+            return None
+        # An otherwise valid wrist cannot be discarded to bypass a conflict.
+        if (
+            visible(quality, left, right, [0])
+            and triangulate(left[:1], right[:1], calibration) is not None
+        ):
+            return None
+        weights = np.minimum(previous[3][KNUCKLES], quality[KNUCKLES])
+        order = palm_order(previous[4])
+        views = []
+        for old, eye in zip(previous[4:6], (left, right)):
+            # Check orientation using real tips, independently of the fit.
+            if (
+                not order
+                or palm_order(old) != order
+                or palm_order(old, 12) != -order
+                or palm_order(eye, 12) != -order
+            ):
+                return None
+            wrist = fit_wrist(old, eye, weights)
+            if wrist is None:
+                return None
+            view = eye.copy()
+            view[0] = wrist
+            views.append(view)
+        # Require a clear spread in both the measured anchor and the fit.
+        # Use the stricter unpark threshold to avoid following a relaxed curl.
+        for pair in (previous[4:6], views):
+            ratios = aperture(*pair)
+            if ratios is None or not (ratios[0] >= 0.85 and ratios[3] >= 1.50):
+                return None
+        indices = KNUCKLES + TIPS
+        measured = triangulate(left[indices], right[indices], calibration)
+        if measured is None:
+            return None
+        points, tips = measured[:4], measured[4:]
+        # The full hand's original position bounds every return. Neither
+        # inferred wrists nor intermediate observations move the search area.
+        displacement = points - coords[KNUCKLES]
+        width = np.linalg.norm(coords[5] - coords[17])
+        if not (
+            30 < np.linalg.norm(points[0] - points[-1]) < 120
+            and np.linalg.norm(displacement, axis=1).max() <= min(40, 0.65 * width)
+            and np.linalg.norm(
+                displacement - np.median(displacement, axis=0), axis=1
+            ).max()
+            < 0.3 * width
+            and np.linalg.norm(tips[0] - points[0]) < 150
+            and np.all(np.linalg.norm(tips[1:] - points, axis=1) < 150)
+        ):
+            return None
+        return points
+
     def matches(self, ms, result, coords):
         reference = self.anchor or self.latest
         if reference is None:
@@ -432,8 +565,73 @@ class Track:
         return self.identity
 
 
+class DeskBackground:
+    """Freeze a dim, stationary desk only if it repeatedly looks like two hands."""
+
+    def __init__(self):
+        self.reference = None
+        self.remaining = 3
+
+    @staticmethod
+    def competing(boxes):
+        scores = boxes[:, :, 0].min(0)
+        return scores.min() >= 0.4 and scores.max() >= COMPETING
+
+    @staticmethod
+    def foreground(box, image, reference):
+        # Check the centre half of a proposal in detector coordinates.
+        # A clipped or invalid region cannot establish background.
+        if not np.isfinite(box).all():
+            return True
+        x, y = np.rint((box[1:3] + 1) * 80).astype(int)
+        r = round(abs(float(box[3])) * 40)
+        if r < 5 or x - r < 0 or x + r > 160 or y - r < 20 or y + r > 140:
+            return True
+        patch = np.s_[y - r : y + r, x - r : x + r]
+        return np.mean(abs(image[patch] - reference[patch]) > 30) >= 0.25
+
+    def prepare(self, images, proposals, tracking):
+        if self.remaining:
+            if self.reference is None:
+                self.reference = images
+            if (
+                tracking
+                or any(
+                    image.max() >= 100 or np.mean(abs(image - ref) > 20) > 0.005
+                    for image, ref in zip(images, self.reference)
+                )
+                or not any(self.competing(boxes) for boxes in proposals())
+            ):
+                self.reference = None
+                self.remaining = 0
+            else:
+                self.remaining -= 1
+            return images
+        if self.reference is None:
+            return images
+
+        # Filter only the downsampled detector inputs. Keep current bright
+        # pixels even where the desk itself was reflective at startup.
+        filtered = [
+            np.where((image > ref + 30) | (image >= 100), image, 0)
+            for image, ref in zip(images, self.reference)
+        ]
+        if not all(image.any() for image in filtered):
+            return filtered
+        # Either unfiltered detector pass can veto a conflicting pair.
+        for boxes in proposals():
+            if boxes[:, :, 0].min() >= COMPETING and all(
+                self.foreground(box, image, ref)
+                for eye, image, ref in zip(boxes, images, self.reference)
+                for box in eye
+            ):
+                return None
+        return filtered
+
+
 class Tracker:
     def __init__(self, folder):
+        self.background = DeskBackground()
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
@@ -490,16 +688,26 @@ class Tracker:
             offsets[:, 0] *= -1
         return turn(offsets + center, -rotation) - [0, 80], confidence
 
-    def detect_pair(self, small, rot, previous):
-        def pair(flip):
-            left, right = (image[:, ::-1] for image in small) if flip else small
-            a = self.locate(left, rot)
-            if a is None or a[:, 0].max() < 0.4:
-                return None
-            b = self.locate(right, rot)
-            return None if b is None else np.stack([a, b])
+    def stereo_boxes(self, small, rot, flip):
+        left, right = (image[:, ::-1] for image in small) if flip else small
+        a = self.locate(left, rot)
+        if a is None or a[:, 0].max() < 0.4:
+            return None
+        b = self.locate(right, rot)
+        return None if b is None else np.stack([a, b])
 
-        detections = pair(False)
+    def desk_proposals(self, small):
+        for flip in (False, True):
+            boxes = self.stereo_boxes(small, 0, flip)
+            if boxes is not None:
+                yield unmirror_boxes(boxes) if flip else boxes
+
+    def detect_pair(self, small, rot, previous, *, filtered=False):
+        detections = self.stereo_boxes(small, rot, False)
+        if filtered and rot == 0:
+            return filtered_boxes(
+                detections, self.stereo_boxes(small, 0, True), previous
+            )
         if detections is None:
             return None, None, False
         if rot == 0:
@@ -507,7 +715,7 @@ class Tracker:
             # channel 0 retain the unreflected ambiguity and fallback checks.
             check = previous is None or previous[0] == (0, 0)
             reflected = (
-                pair(True)
+                self.stereo_boxes(small, rot, True)
                 if check and detections[:, :, 0].min(0).max() >= COMPETING
                 else None
             )
@@ -515,17 +723,39 @@ class Tracker:
         slot, scores = choose_slot(detections, rot, previous)
         if scores.min() >= COMPETING:
             return None, None, True
+        if filtered and slot is not None and previous is None:
+            # A cropped sleeve can look like a hand entering sideways.
+            # Mirror after rotation by rotating the reflection the other way.
+            reflected = self.stereo_boxes(small, -rot, True)
+            if reflected is None:
+                return None, None, False
+            alt, strength = choose_slot(unmirror_boxes(reflected), rot, None)
+            if strength.min() >= COMPETING:
+                return None, None, True
+            if alt != slot:
+                return None, None, False
         return slot, detections[:, slot] if slot is not None else None, False
 
     def estimate(self, eyes, rotations, calibration, previous=None):
         # Consider only a single matching detector slot seen by both eyes.
         self.ambiguous = False
         candidates = []
-        small = [self.downsample(eye) for eye in eyes]
-        if any(image is None for image in small):
+        raw_images = [self.downsample(eye) for eye in eyes]
+        if any(image is None for image in raw_images):
+            return None, None
+        small = self.background.prepare(
+            raw_images, lambda: self.desk_proposals(raw_images), previous is not None
+        )
+        if small is None:
+            self.ambiguous = True
+            return None, None
+        filtered = small is not raw_images
+        if filtered and not all(image.any() for image in small):
             return None, None
         for rot in rotations:
-            slot, raw, self.ambiguous = self.detect_pair(small, rot, previous)
+            slot, raw, self.ambiguous = self.detect_pair(
+                small, rot, previous, filtered=filtered
+            )
             if self.ambiguous:
                 return None, None
             if slot is not None:
@@ -639,7 +869,8 @@ def run():
     tracker = Tracker(Path("."))
     track = Track()
     rejected = Counter()
-    print("ready stereo-4", flush=True)
+    announced = False
+    print("ready stereo-5", flush=True)
     while True:
         timestamp = sys.stdin.buffer.read(8)
         if not timestamp:
@@ -659,17 +890,28 @@ def run():
         result, coords = tracker.estimate(
             stereo(packet), rotations, calibration, previous
         )
+        if (
+            not announced
+            and tracker.background.remaining == 0
+            and tracker.background.reference is not None
+        ):
+            print(
+                "Stationary background filter active for this session", file=sys.stderr
+            )
+            announced = True
         if result is None:
             track.miss(tracker.ambiguous)
             print("ambiguous" if tracker.ambiguous else "none", flush=True)
             continue
         if coords is None and candidate_joints(result, calibration, rejected) is None:
             partial = track.partial(ms, result, calibration)
-            if partial is None:
-                print("pair", flush=True)
-            else:
+            if partial is not None:
                 points, aiming = partial
                 print("palm", track.identity, *points.ravel(), int(aiming), flush=True)
+            elif (points := track.knuckles(ms, result, calibration)) is not None:
+                print("knuckles", track.identity, *points.ravel(), flush=True)
+            else:
+                print("pair", flush=True)
             continue
         ratios = aperture(result[4], result[5]) if coords is not None else None
         if ratios is None:
